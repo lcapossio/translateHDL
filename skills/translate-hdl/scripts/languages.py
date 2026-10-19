@@ -68,6 +68,10 @@ def _check_string_param(key: str, val: str) -> None:
     if '"' in val or "\\" in val or any(c.isspace() for c in val):
         raise ValueError(f"parameter {key}={val!r}: string values may not contain "
                          "quotes, backslashes or whitespace")
+    if not (val.isascii() and val.isprintable()):
+        # GHDL gets the value on its command line and Yosys in a script, in
+        # whatever encodings the platform picks: only ASCII is the same on both.
+        raise ValueError(f"parameter {key}={val!r}: string values must be printable ASCII")
 
 
 def vhdl_string_generics(root: Path, sources: list[str], top: str, std: str) -> set[str]:
@@ -99,9 +103,13 @@ def vhdl_string_generics(root: Path, sources: list[str], top: str, std: str) -> 
                   for t in u.iter("el")
                   if t.get("kind") == "type_declaration" and t.get("identifier") == "string"
                   for d in t.findall("type_definition")}
+    # A basic identifier only: GHDL stores it lower-case, while an extended
+    # top (\T\) is case-sensitive and could fold onto another entity.
     ents = [u for u in units
-            if u.get("kind") == "entity_declaration" and u.get("identifier") == top.lower()]
-    if len(string_ids) != 1 or None in string_ids or len(ents) != 1:
+            if u.get("kind") == "entity_declaration"
+            and (u.get("identifier") or "").lower() == top.lower()]
+    if (top.startswith("\\") or len(string_ids) != 1 or None in string_ids
+            or len(ents) != 1):
         return set()
     # Extended identifiers (\MODE\ and \mode\ are two generics) never count,
     # nor does any name that lower-cases onto another generic's.

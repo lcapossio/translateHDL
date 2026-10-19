@@ -431,7 +431,7 @@ def test_string_parameter_reaches_both_sides():
     assert _run(formal_equiv.prove, str(STRPARAM / "parity_bad.yml")) in (FAIL, SKIP)
 
 
-@pytest.mark.parametrize("val", ['A"B', "A B", "A\\B", 1.5, [1]])
+@pytest.mark.parametrize("val", ['A"B', "A B", "A\\B", "café", "A\x07", "A\x7f", 1.5, [1]])
 def test_unsafe_string_parameter_is_rejected(val):
     with pytest.raises((ValueError, TypeError)):
         languages.verilog_param_cmds("top", {"MODE": val, "TAG": "RUN"})
@@ -485,6 +485,10 @@ def test_vhdl_string_generics(tmp_path):
     # \mode\ (an integer). Neither counts.
     assert gens(b"entity t is generic (\\MODE\\ : string := \"x\"; \\mode\\ : integer := 0;"
                 b" S : string);" + tail) == {"s"}
+    # An extended top: nothing. The basic top t is not the extended \T\.
+    assert gens(b"entity t is generic (MODE : string);" + tail, "\\t\\") == set()
+    assert gens(b"entity \\T\\ is generic (MODE : integer := 0); port (y : out bit); end;\n"
+                b"entity t is generic (MODE : string);" + tail) == {"mode"}
     # A design GHDL rejects, or a missing top: nothing (only stricter).
     assert gens(b"entity t is generic (MODE : string) port;" + tail) == set()
     assert gens(b"entity t is generic (MODE : string);" + tail, "missing") == set()
