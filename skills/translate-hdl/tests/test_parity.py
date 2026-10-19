@@ -481,6 +481,10 @@ def test_vhdl_string_generics(tmp_path):
     # An unconstrained subtype of STRING is STRING to GHDL too.
     assert gens(b"package p is subtype s is string; end;\nuse work.p.all;\n"
                 b"entity t is generic (MODE : s);" + tail) == {"mode"}
+    # Extended identifiers are case-sensitive: \MODE\ (a string) is not
+    # \mode\ (an integer). Neither counts.
+    assert gens(b"entity t is generic (\\MODE\\ : string := \"x\"; \\mode\\ : integer := 0;"
+                b" S : string);" + tail) == {"s"}
     # A design GHDL rejects, or a missing top: nothing (only stricter).
     assert gens(b"entity t is generic (MODE : string) port;" + tail) == set()
     assert gens(b"entity t is generic (MODE : string);" + tail, "missing") == set()

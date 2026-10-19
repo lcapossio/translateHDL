@@ -103,12 +103,17 @@ def vhdl_string_generics(root: Path, sources: list[str], top: str, std: str) -> 
             if u.get("kind") == "entity_declaration" and u.get("identifier") == top.lower()]
     if len(string_ids) != 1 or None in string_ids or len(ents) != 1:
         return set()
+    # Extended identifiers (\MODE\ and \mode\ are two generics) never count,
+    # nor does any name that lower-cases onto another generic's.
+    gens = ents[0].findall("generic_chain/el")
+    folded = [(g.get("identifier") or "").lower() for g in gens]
     names = set()
-    for g in ents[0].findall("generic_chain/el"):
+    for g, name in zip(gens, folded):
         types = g.findall("type")
         if (g.get("kind") == "interface_constant_declaration" and len(types) == 1
-                and types[0].get("ref") in string_ids and g.get("identifier")):
-            names.add(g.get("identifier").lower())
+                and types[0].get("ref") in string_ids and name
+                and not name.startswith("\\") and folded.count(name) == 1):
+            names.add(name)
     return names
 
 
