@@ -107,7 +107,8 @@ Verdict exit codes: `0` PASS · `1` FAIL (divergence) · `77` BOUNDED
 | L4 synth | matched cell/wire/mem counts (sanity, not proof) |
 
 **Certainty:** L2 PASS means *formally proven equivalent* — a closed
-`equiv_induct` proof is unbounded, not a sample. **L2 BOUNDED** means induction
+`equiv_induct` proof, plus its base case checked from the declared initial
+values, is unbounded, not a sample. **L2 BOUNDED** means induction
 didn't close but no counterexample was found within `bounded_depth` solver steps
 (two per clock edge under the default `clk2fflogic` clock model, which also
 makes L2 catch registers placed on the wrong clock or edge)

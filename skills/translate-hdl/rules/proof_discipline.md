@@ -16,7 +16,11 @@ divergence into a silent one. Identify and match across sides:
   assignment is NOT compared - state that in the report.
 - **Reset & initial state**: kind, polarity, power-on values. Under
   `clk2fflogic` async resets are modelled as async; under `global`,
-  `async2sync` makes them comparable to synchronous ones.
+  `async2sync` makes them comparable to synchronous ones. `equiv_induct`
+  alone never looks at the initial state, so after it closes L2 checks the
+  base case: every paired point agrees for `induct_depth + 1` steps from the
+  declared initial values. A flop with no initial value starts at 0 on both
+  sides (FPGA power-up), so a dropped `= 0` initialiser is not reported.
 - **Black boxes / sub-IP**: cut them, or treat both sides as identical.
 - **Memory init**: RAM/ROM contents must match. Uninitialised state is only
   assumed equal once it is paired by name; both sides are `rename -unescape`d

@@ -15,6 +15,7 @@ Run: pytest tests/  (from the repo root)
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import tempfile
@@ -401,17 +402,52 @@ def test_string_parameter_reaches_both_sides():
     assert _run(formal_equiv.prove, str(STRPARAM / "parity_bad.yml")) in (FAIL, SKIP)
 
 
-@pytest.mark.parametrize("val", ['A"B', "A B", "A\\B"])
+@pytest.mark.parametrize("val", ['A"B', "A B", "A\\B", "1", "-3", 1.5, [1]])
 def test_unsafe_string_parameter_is_rejected(val):
     import languages
     with pytest.raises(ValueError):
-        languages.verilog_param_cmds("top", {"MODE": val})
+        languages.verilog_param_cmds("top", {"MODE": val, "TAG": "RUN"})
+    with pytest.raises(ValueError):
+        languages.ghdl_generic_args({"MODE": val})
+
+
+def test_string_parameter_is_never_coerced():
+    import languages
+    cmds, suffix = languages.verilog_param_cmds("top", {"MODE": "ADD", "W": 3})
+    assert cmds == ['chparam -set MODE "ADD" top', "chparam -set W 3 top"] and suffix == ""
+    assert languages.ghdl_generic_args({"MODE": "ADD", "W": 3}) == ["-gMODE=ADD", "-gW=3"]
+
+
+def test_numeric_looking_string_parameter_never_passes():
+    # MODE="1" used to reach Verilog as the integer 1 (never equal to "1") and
+    # VHDL as the string "1": the bad candidate matched the mis-set golden.
+    assert _run(formal_equiv.prove,
+                str(STRPARAM / "parity_numstr_bad.yml")) in (FAIL, SKIP)
 
 
 # --- unread submodule outputs (GHDL's dangling <inst>_<port> nets) ------------
 PORTNETS = ROOT / "tests" / "fixtures" / "portnets"
 
 
+def _ghdl_major() -> int:
+    try:
+        out = subprocess.run([formal_equiv.tool("ghdl"), "--version"], capture_output=True,
+                             text=True, check=False).stdout
+    except OSError:
+        return 0
+    m = re.match(r"GHDL (\d+)\.", out)
+    return int(m.group(1)) if m else 0
+
+
+# GHDL 6 names the flattened nets differently and they collide in `flatten`,
+# before the name pre-pass can see them: a false FAIL (BUG-042), never a false
+# PASS. The tested toolchain is GHDL 4.1.
+_GHDL6_PORTNETS = pytest.mark.xfail(
+    condition=_ghdl_major() >= 6, strict=False,
+    reason="BUG-042: GHDL 6 nets collide in flatten (false FAIL, not a false PASS)")
+
+
+@_GHDL6_PORTNETS
 def test_unread_submodule_output_still_pairs():
     # pn_mid never reads pn_leaf's cnt output. GHDL declares an undriven net
     # u_l_cnt for it, and `rename -unescape` used to hand that net the name of
@@ -420,6 +456,7 @@ def test_unread_submodule_output_still_pairs():
     assert _run(formal_equiv.prove, str(PORTNETS / "parity_mid.yml")) in (PASS, SKIP)
 
 
+@_GHDL6_PORTNETS
 def test_colliding_unescaped_names_do_not_crash_yosys():
     # One level further down (pn_top) both colliding names need unescaping
     # (u_m.u_l_cnt, u_m.u_l.cnt) and Yosys 0.63 asserted in `rename -unescape`.
@@ -464,7 +501,7 @@ def _fake_yosys(monkeypatch, outputs):
     # Drive _prove_yosys with canned yosys output, one entry per yosys run.
     outs = iter(outputs)
     monkeypatch.setattr(formal_equiv, "_read_cmds", lambda *a, **k: [])
-    monkeypatch.setattr(formal_equiv, "_list_names", lambda *a, **k: None)
+    monkeypatch.setattr(formal_equiv, "_list_names", lambda *a, **k: ([], set()))
     monkeypatch.setattr(formal_equiv, "run_output", lambda *a, **k: (0, next(outs)))
     return formal_equiv._prove_yosys(Path("."), {"golden": {}, "candidate": {}}, "t", "t",
                                      {}, {}, Path("."), None, 8, 0, "clk2fflogic")
@@ -484,6 +521,68 @@ def test_yosys_crash_verdicts(monkeypatch):
     st, _ = _fake_yosys(monkeypatch, ["Found a total of 3 unproven $equiv cells.",
                                       "SAT proof finished - model found: FAIL!"])
     assert st == FAIL
+
+
+# --- L2 base case: induction alone never checks the initial state -------------
+INITVAL = ROOT / "tests" / "fixtures" / "initval"
+_PROVEN = "Equivalence successfully proven!\n"
+_MARK = formal_equiv._BASE_MARK + "\n"
+_BASE_OK = "SAT proof finished - no model found: SUCCESS!\n"
+
+
+def test_base_case_verdicts(monkeypatch):
+    # Induction closed and the base case holds -> PASS.
+    st, _ = _fake_yosys(monkeypatch, [_PROVEN + _MARK + _BASE_OK])
+    assert st == PASS
+    # Induction closed but the sides disagree from the initial state -> FAIL.
+    st, detail = _fake_yosys(monkeypatch,
+                             [_PROVEN + _MARK + "SAT proof finished - model found: FAIL!"])
+    assert st == FAIL and "initial state" in detail
+    # Yosys died in or before the base check -> SKIP, never PASS.
+    st, _ = _fake_yosys(monkeypatch, [_PROVEN + _MARK + "ERROR: out of memory"])
+    assert st == SKIP
+    st, _ = _fake_yosys(monkeypatch, [_PROVEN + "ERROR: out of memory"])
+    assert st == SKIP
+    # A SAT verdict printed before the base check never counts for it.
+    st, _ = _fake_yosys(monkeypatch, [_PROVEN + _BASE_OK + _MARK + "ERROR: out of memory"])
+    assert st == SKIP
+    # "proven" printed after the marker is not the induction's verdict.
+    st, _ = _fake_yosys(monkeypatch, ["Found a total of 3 unproven $equiv cells.\n" + _MARK
+                                      + _PROVEN + _BASE_OK, _BASE_OK])
+    assert st != PASS
+
+
+def test_initial_values_good_passes():
+    assert _run(formal_equiv.prove, str(INITVAL / "parity_good.yml")) in (PASS, SKIP)
+
+
+def test_initial_value_mismatch_never_passes():
+    # Golden counter starts at 0, candidate at 1: y rises one clock early, 254
+    # clocks in. Induction closes at depth 4 because it assumes the paired
+    # counters already agree; only the base case sees that they never did.
+    assert _run(formal_equiv.prove, str(INITVAL / "parity_bad.yml")) in (FAIL, SKIP)
+
+
+# --- top-level ports are never renamed, and must correspond -------------------
+ESCPORT = ROOT / "tests" / "fixtures" / "escport"
+
+
+def test_escaped_port_is_never_demoted():
+    # The golden output \genblk1.g.a_b_c looks like a wrapper scope. Stripping
+    # it used to make it lose a collision to the internal wire \g_a.b.c, and
+    # the candidate's g_a_b_c was then compared with that wire: a PASS that
+    # never looked at the real output.
+    assert _run(formal_equiv.prove, str(ESCPORT / "parity_bad.yml")) in (FAIL, SKIP)
+
+
+def test_ports_are_never_renamed():
+    ports = {"genblk1.g.a_b_c"}
+    wires = ["genblk1.g.a_b_c", "g_a.b.c"]
+    ren = formal_equiv._prepass_renames((wires, ports), (["g_a_b_c"], {"g_a_b_c"}))
+    assert all(old not in ports for old, _ in ren)
+    assert formal_equiv._scope_renames(wires, ["g_a_b_c"], ports) == []
+    assert formal_equiv._port_mismatch((wires, ports), ([], {"g_a_b_c"}))
+    assert formal_equiv._port_mismatch((["a.b"], {"a.b", "y"}), ([], {"a_b", "y"})) == ""
 
 
 # --- Yosys's else-if wrapper scopes (genblk<N>) -------------------------------

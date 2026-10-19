@@ -54,14 +54,32 @@ def yosys_path(path: str | Path) -> str:
 
 
 def is_string_param(val) -> bool:
-    """A manifest parameter value that is a string, not a (quoted) integer."""
-    return isinstance(val, str) and not val.strip().lstrip("-").isdigit()
+    """A manifest parameter value that is a string (YAML quoted or bare word).
+
+    Never coerced: a string is set as a string on both sides, an integer as an
+    integer, so the two sides elaborate the same configuration.
+    """
+    return isinstance(val, str)
 
 
 def _check_string_param(key: str, val: str) -> None:
     if '"' in val or "\\" in val or any(c.isspace() for c in val):
         raise ValueError(f"parameter {key}={val!r}: string values may not contain "
                          "quotes, backslashes or whitespace")
+    if val.lstrip("-").isdigit():
+        # GHDL reads -gK=1 as an integer for an integer generic while Verilog
+        # gets the string "1", so the two sides could elaborate different
+        # configurations. Write an integer unquoted.
+        raise ValueError(f"parameter {key}={val!r}: a string that reads as an integer "
+                         "is ambiguous; write integers unquoted")
+
+
+def _int_param(key: str, val) -> int:
+    # bool is an int in Python (YAML true/false -> 1/0); anything else that is
+    # not an integer (a float, a list) would be truncated or garbled.
+    if not isinstance(val, int):
+        raise ValueError(f"parameter {key}={val!r}: only integers and strings are supported")
+    return int(val)
 
 
 def verilog_param_cmds(top: str, params: dict | None) -> tuple[list[str], str]:
@@ -73,14 +91,14 @@ def verilog_param_cmds(top: str, params: dict | None) -> tuple[list[str], str]:
     """
     params = params or {}
     if not any(is_string_param(v) for v in params.values()):
-        return [], "".join(f" -chparam {k} {int(v)}" for k, v in params.items())
+        return [], "".join(f" -chparam {k} {_int_param(k, v)}" for k, v in params.items())
     cmds = []
     for key, val in params.items():
         if is_string_param(val):
             _check_string_param(key, val)
             cmds.append(f'chparam -set {key} "{val}" {top}')
         else:
-            cmds.append(f"chparam -set {key} {int(val)} {top}")
+            cmds.append(f"chparam -set {key} {_int_param(key, val)} {top}")
     return cmds, ""
 
 
@@ -92,7 +110,7 @@ def ghdl_generic_args(params: dict | None) -> list[str]:
             _check_string_param(key, val)
             args.append(f"-g{key}={val}")
         else:
-            args.append(f"-g{key}={int(val)}")
+            args.append(f"-g{key}={_int_param(key, val)}")
     return args
 
 

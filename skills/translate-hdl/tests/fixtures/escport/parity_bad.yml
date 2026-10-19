@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT
+# translateHDL self-test: L2 must compare every output; a top-level port is
+# never renamed by the scope or collision rules. Needs ghdl + yosys.
+version: 1
+name: escport_bad_parity
+description: escport.v vs escport_bad.vhd
+
+golden:
+  language: verilog
+  top: escport
+  sources: [escport.v]
+
+candidate:
+  language: vhdl
+  std: "08"
+  top: escport
+  sources: [escport_bad.vhd]
+
+formal:
+  enabled: true
+  engine: yosys
+  induct_depth: 2
+  modules:
+    - name: escport

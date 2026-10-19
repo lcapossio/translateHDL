@@ -55,7 +55,7 @@ Yosys with `rename -unescape` (0.63 tested); without it L2 SKIPs.
 
 | Verdict | Exit | Meaning |
 | --- | --- | --- |
-| **PASS** | 0 | every executed layer agrees. A *closed* `equiv_induct` is **unbounded** — holds for all time. |
+| **PASS** | 0 | every executed layer agrees. A *closed* `equiv_induct` plus its base case (checked from the initial values) is **unbounded** — holds for all time. |
 | **BOUNDED** | 77 | induction did not close, but no counterexample within `formal.bounded_depth` solver steps (2 steps per clock edge under the default `clk2fflogic` clock model). Strong evidence, **not a full proof**. |
 | **FAIL** | 1 | a real divergence, with a concrete counterexample (cycle + input vectors). |
 | **INCOMPLETE** | 77 | a layer SKIPped (missing tool), or nothing was configured to run. Never a false PASS. |

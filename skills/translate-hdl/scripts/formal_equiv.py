@@ -13,8 +13,8 @@ Engines
 -------
 * ``yosys`` (default): built-in flow — read both sides into one session as
   modules ``gold``/``gate``, ``equiv_make``, then ``equiv_simple`` +
-  ``equiv_induct``, then ``equiv_status -assert``. No extra dependency beyond
-  Yosys (+ GHDL when a side is VHDL).
+  ``equiv_induct``, then ``equiv_status``, then the base case (below). No
+  extra dependency beyond Yosys (+ GHDL when a side is VHDL).
 * ``eqy``: emit an ``.eqy`` config and run YosysHQ's eqy, which partitions large
   modules for scalable SEC. Use for big modules where induction is slow.
 
@@ -32,11 +32,24 @@ and ``bounded_depth`` count half as many clock cycles. ``global`` (the old
 behaviour: ``async2sync`` and all flops on one implicit clock) is cheaper but
 does NOT check clock-domain or edge assignment; its verdicts say so.
 
+Base case
+---------
+``equiv_induct`` proves a weak equivalence: once every ``$equiv`` point has
+agreed for ``-seq`` steps, the sides cannot diverge. It never looks at the
+initial state, so two counters paired by name but starting at 0 and 1 "prove"
+equivalent. After induction closes, the same ``$equiv`` cells (saved before
+any was proven) are therefore checked with ``sat`` for ``induct_depth + 1``
+steps from the initial state. Declared initial values are used as they are; a
+flop with none starts at 0 on both sides (FPGA power-up). A base-case
+counterexample is a FAIL, and no SAT verdict is a SKIP, never a PASS.
+
 Both sides are also ``rename -unescape``d after flattening, so hierarchical
 names (``gen_x.mem`` from Yosys' Verilog front end, ``gen_x_mem`` from GHDL)
 pair up in ``equiv_make``. Without that, state inside generate blocks stays
-unpaired and gets independent free initial values on each side. A wrong pairing
-can only add unprovable points, never hide a divergence.
+unpaired and gets independent free initial values on each side. Pairing more
+state lets induction close more often, which is only sound together with the
+base case: a wrong pairing either fails to prove or disagrees from the
+initial state.
 
 Unescaping can make two wires want the same name. GHDL declares a parent-level
 net ``<inst>_<port>`` for every instance output, and leaves it undriven when
@@ -47,10 +60,12 @@ an unread output pairs against an undriven net. When both colliding names need
 unescaping (one hierarchy level further down), Yosys 0.63 asserts instead. A
 pre-pass therefore resolves every collision before ``rename -unescape``: the
 deepest name (most ``.`` separators, i.e. the wire inside the module that owns
-the port) keeps it, top-level ports are never demoted, and the losers get
+the port) keeps it, top-level ports are never renamed, and the losers get
 private ``$`` names that ``equiv_make`` ignores. The same rule runs on both
-sides. Demoting a name only drops a pairing point, so it cannot hide a
-divergence either; outputs are always compared.
+sides. Demoting a name only drops a pairing point. Outputs are compared by
+port name, so the two sides must have the same port names after unescaping;
+otherwise ``equiv_make`` could pair a port with an internal wire of the same
+name, and L2 FAILs instead.
 
 Generate scopes differ too. For ``if (A) begin : gen_a ... end else if (B)
 begin : gen_b ... end else begin : gen_c ... end``, Yosys 0.63 names the first
@@ -190,8 +205,13 @@ def _strip_plan(name: str) -> tuple[str, list[tuple[str, str]]]:
     return ".".join(kept), levels
 
 
-def _scope_renames(wires: list[str], other: list[str]) -> list[tuple[str, str]]:
+def _scope_renames(wires: list[str], other: list[str],
+                   ports: set[str] = frozenset()) -> list[tuple[str, str]]:
     """Renames that drop Yosys's else-if wrapper scopes (see the module docstring).
+
+    A top-level port is never renamed: it cannot live in a generate scope, so a
+    `genblk<N>.` in its name is part of an escaped identifier, and it is what
+    `equiv_make` pairs the outputs by.
 
     A level `src -> dst` is applied only if all of these hold:
       * no other scope maps to the same `dst` (two scopes are never merged);
@@ -222,7 +242,7 @@ def _scope_renames(wires: list[str], other: list[str]) -> list[tuple[str, str]]:
                        and seen_other(dst) and not seen_other(src))
           for dst, srcs in srcs_of.items() for src in srcs}
     ren = {w: new for w, (new, levels) in plans.items()
-           if levels and all(ok[lv] for lv in levels)
+           if levels and w not in ports and all(ok[lv] for lv in levels)
            and not _UNSAFE_NAME.search(w) and not _UNSAFE_NAME.search(new)}
     # A new name must not meet another new name or a wire left as it is.
     while True:
@@ -272,9 +292,23 @@ def _prepass_renames(own: tuple[list[str], set[str]] | None,
     if own is None:
         return []
     wires, ports = own
-    strip = _scope_renames(wires, other[0] if other else [])
+    strip = _scope_renames(wires, other[0] if other else [], ports)
     new = dict(strip)
-    return strip + _collision_renames([new.get(w, w) for w in wires], ports)
+    renames = strip + _collision_renames([new.get(w, w) for w in wires], ports)
+    # Both rules already keep every port as it is; never let one be renamed.
+    return [(old, n) for old, n in renames if old not in ports]
+
+
+def _port_mismatch(gold: tuple[list[str], set[str]],
+                   gate: tuple[list[str], set[str]]) -> str:
+    # equiv_make pairs ports by their (unescaped) name, and a gate port with no
+    # gold port of that name can pair with a gold internal wire instead. Refuse
+    # unless both sides have the same port names; "" when they match.
+    gp, cp = ({_unescaped(p) for p in side[1]} for side in (gold, gate))
+    if gp == cp:
+        return ""
+    return (f"port names differ after unescaping: golden only {sorted(gp - cp)}, "
+            f"candidate only {sorted(cp - gp)}")
 
 
 def _side_prep(cmds: list[str], top: str, name: str, clock_model: str,
@@ -308,6 +342,11 @@ def _combine() -> list[str]:
     ]
 
 
+# Logged between the induction and the base check, so a verdict line is only
+# ever read from the stage that printed it.
+_BASE_MARK = "TRANSLATEHDL_BASE_CHECK"
+
+
 def _yosys_equiv_script(gold_cmds: list[str], gate_cmds: list[str], gold_top: str,
                         gate_top: str, induct_depth: int, clock_model: str,
                         gold_renames: list | None = None,
@@ -324,9 +363,27 @@ def _yosys_equiv_script(gold_cmds: list[str], gate_cmds: list[str], gold_top: st
         # induction close designs whose state is encoded differently (e.g. a VHDL
         # enum FSM vs Verilog binary localparams) by relating the re-encoded state.
         "equiv_struct",
+        "design -save base",
         "equiv_simple",
         f"equiv_induct -seq {induct_depth}",
         "equiv_status",
+        # Base case. equiv_induct only proves the sides cannot diverge once
+        # every $equiv point has agreed for -seq steps; it never looks at the
+        # initial state. Check that agreement from the initial values, on the
+        # same $equiv cells the induction used (saved before any was proven).
+        # equiv_miter drops init attributes, so zinit first turns every
+        # declared initial value into an inverter around a zero-initialised
+        # flop; -set-init-zero then restores exactly those values. A flop with
+        # no initial value starts at 0 on both sides (FPGA power-up).
+        f"log {_BASE_MARK}",
+        "design -load base",
+        "zinit -all",
+        "equiv_miter -assert -undef basemiter equiv",
+        "hierarchy -top basemiter",
+        "flatten",
+        "opt_clean",
+        f"sat -prove-asserts -seq {induct_depth + 1} -set-init-zero -enable_undef "
+        "-set-def-inputs basemiter",
     ]) + "\n"
 
 
@@ -422,6 +479,11 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
     # Same scope and collision rules on both sides (see the module docstring).
     gold_names = _list_names(root, gold, gold_top, clock_model, tmp, "gold")
     gate_names = _list_names(root, gate, gate_top, clock_model, tmp, "gate")
+    if gold_names is None or gate_names is None:
+        return SKIP, "L2 could not run: yosys could not elaborate a side to list its names"
+    mismatch = _port_mismatch(gold_names, gate_names)
+    if mismatch:
+        return FAIL, mismatch
     gold_ren = _prepass_renames(gold_names, gate_names)
     gate_ren = _prepass_renames(gate_names, gold_names)
     script = _yosys_equiv_script(gold, gate, gold_top, gate_top, induct_depth, clock_model,
@@ -429,9 +491,20 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
     # Decide on OUTPUT, not exit code: equiv_status prints a definitive summary
     # and some yosys builds (yowasp) do not propagate a non-zero exit on assert
     # failure, so an exit-code-only check could mistake "not equivalent" for PASS.
-    _, out = run_output([tool("yosys"), "-"], root, input_text=script)
+    _, log = run_output([tool("yosys"), "-"], root, input_text=script)
+    out, mark, base = log.partition(_BASE_MARK)
     if "Equivalence successfully proven" in out:
-        return PASS, "equiv_induct + equiv_status: equivalence successfully proven"
+        if not mark:
+            return SKIP, f"L2 could not run: yosys stopped before the base check — {_error_tail(log)}"
+        if "SAT proof finished - no model found: SUCCESS" in base:
+            return PASS, (f"equiv_induct + equiv_status: equivalence successfully proven; "
+                          f"base case holds for {induct_depth + 1} steps from the initial state")
+        if "model found: FAIL" in base:
+            return FAIL, (f"induction closed, but the sides disagree at an $equiv point within "
+                          f"{induct_depth + 1} solver steps of the initial state "
+                          f"({_steps_note(induct_depth + 1, clock_model)}): initial values "
+                          f"differ, or uninitialised state is not reset the same way")
+        return SKIP, f"L2 base check could not run — {_error_tail(base)}"
     m = re.search(r"Found a total of (\d+) unproven", out) or re.search(r"(\d+) are unproven", out)
     if not m:
         # No equiv_status verdict at all: yosys stopped (ERROR, assert, crash)

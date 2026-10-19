@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT
+# translateHDL self-test: MODE="1" (a string that reads as an integer) beside
+# a plain string. The candidate is wrong for MODE="1", so this must never
+# PASS. Needs ghdl + yosys.
+version: 1
+name: numstr_bad_parity
+description: numstr.v vs numstr_bad.vhd with MODE="1"
+
+golden:
+  language: verilog
+  top: numstr
+  sources: [numstr.v]
+
+candidate:
+  language: vhdl
+  std: "08"
+  top: numstr
+  sources: [numstr_bad.vhd]
+
+formal:
+  enabled: true
+  engine: yosys
+  induct_depth: 2
+  modules:
+    - name: numstr
+      param_sets:
+        - {MODE: "1", TAG: "RUN"}
