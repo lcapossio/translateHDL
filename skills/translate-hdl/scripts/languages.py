@@ -98,11 +98,13 @@ def _last_word(out: list[str]) -> str | None:
     return "".join(reversed(chars))
 
 
-def _mask_vhdl(text: str) -> str | None:
-    # Drop comments and replace each string literal with "_" and each
-    # character literal with '_', so a ";" or "(" inside one is never read as
-    # syntax. None for anything this does not lex with certainty (an
-    # unterminated literal, extended identifiers, % string delimiters).
+def _mask_prefix(text: str) -> tuple[str, bool]:
+    # Lex `text` from a point known to be plain code: drop comments, replace
+    # each string literal with "_" and each character literal with '_', so a
+    # ";" or "(" inside one is never read as syntax. Stops at the first thing
+    # it does not lex with certainty (an unterminated literal, an extended
+    # identifier, a % delimiter, a ` tool directive): (masked text so far,
+    # whether the whole text was lexed).
     out: list[str] = []
     prev = ""  # last non-blank character emitted
     i, n = 0, len(text)
@@ -116,13 +118,13 @@ def _mask_vhdl(text: str) -> str | None:
         if text.startswith("/*", i):
             j = text.find("*/", i + 2)
             if j < 0:
-                return None
+                return "".join(out), False
             tok, i = " ", j + 2
         elif c == '"':
             j = i + 1
             while True:
                 if j >= n or text[j] == "\n":
-                    return None
+                    return "".join(out), False
                 if text[j] == '"':
                     if text.startswith('""', j):
                         j += 2
@@ -137,24 +139,32 @@ def _mask_vhdl(text: str) -> str | None:
             if prev.isalnum() or prev == "_":
                 word = _last_word(out)
                 if word is None:
-                    return None
+                    return "".join(out), False
                 name = word.lower() not in _VHDL_RESERVED
             else:
                 name = prev in ')]"'
             if not name and i + 2 < n and text[i + 2] == "'":
                 tok, i = "'_'", i + 3
             elif not name:
-                return None  # neither a tick nor a character literal
+                return "".join(out), False  # neither a tick nor a character literal
             else:
                 i += 1
-        elif c in "\\%":
-            return None
+        elif c in "\\%`":
+            return "".join(out), False
         else:
             i += 1
         out.append(tok)
         if not tok.isspace():
             prev = tok[-1]
-    return "".join(out)
+    return "".join(out), True
+
+
+def _mask_vhdl(text: str) -> str | None:
+    masked, whole = _mask_prefix(text)
+    return masked if whole else None
+
+
+_VHDL_GAP = r"(?:\s|--[^\n]*|/\*.*?\*/)*"
 
 
 def vhdl_string_generics(sources: list[str], top: str) -> set[str]:
@@ -163,30 +173,44 @@ def vhdl_string_generics(sources: list[str], top: str) -> set[str]:
     Anything this cannot read with certainty is left out, which only makes
     ghdl_generic_args stricter.
     """
-    text = _mask_vhdl("\n".join(
-        Path(s).read_text(encoding="utf-8", errors="ignore") for s in sources))
+    # VHDL source is ISO 8859-1: decode every byte, never drop one (a dropped
+    # letter could turn another identifier into this generic's name).
+    text = "\n".join(Path(s).read_bytes().decode("latin-1") for s in sources)
     # A source that declares its own `string` could change what the name means.
-    if text is None or re.search(r"\b(?:subtype|type|alias)\s+string\b", text, re.IGNORECASE):
+    if re.search(r"\b(?:subtype|type|alias)\s+string\b", text, re.IGNORECASE):
         return set()
-    ents =list(re.finditer(rf"\bentity\s+{re.escape(top)}\s+is\b", text, re.IGNORECASE))
+    # The header is searched in the raw text, so a copy inside a comment, a
+    # string or a skipped region also counts: anything but exactly one match
+    # gives up. The one match is then the real header, and lexing starts
+    # there in plain code, whatever comes before it (PSL, directives).
+    ents = list(re.finditer(rf"\bentity\b{_VHDL_GAP}{re.escape(top)}(?!\w){_VHDL_GAP}is\b",
+                            text, re.IGNORECASE | re.DOTALL))
     if len(ents) != 1:
         return set()
-    gm = re.match(r"\s*generic\s*\(", text[ents[0].end():], re.IGNORECASE)
+    masked, _ = _mask_prefix(text[ents[0].end():])
+    gm = re.match(r"\s*generic\s*\(", masked, re.IGNORECASE)
     if not gm:
         return set()
-    start = ents[0].end() + gm.end()
-    depth, i = 1, start
-    while i < len(text) and depth:
-        depth += {"(": 1, ")": -1}.get(text[i], 0)
+    depth, i, cuts = 1, gm.end(), [gm.end() - 1]
+    while i < len(masked) and depth:
+        ch = masked[i]
+        depth += {"(": 1, ")": -1}.get(ch, 0)
+        if ch == ";":
+            if depth != 1:
+                return set()  # a ";" inside parentheses: a subprogram generic
+            cuts.append(i)
         i += 1
-    # The clause must end with ");" and be followed by the port clause or the
-    # end of the entity header, or the parenthesis count went wrong.
-    if depth or not re.match(r"\s*;\s*(?:port\b|begin\b|end\b)", text[i:], re.IGNORECASE):
+    # The clause must close, end with ");" and be followed by the port clause
+    # or the end of the header, all within what was lexed.
+    if depth or not re.match(r"\s*;\s*(?:port|begin|end)\b", masked[i:], re.IGNORECASE):
         return set()
+    clause = masked[gm.end():i - 1]
+    if re.search(r"\b(?:function|procedure|impure|pure|package|type)\b", clause, re.IGNORECASE):
+        return set()  # VHDL-2008 subprogram, package or type generics
     names: set[str] = set()
-    for decl in text[start:i - 1].split(";"):
+    for lo, hi in zip(cuts, [*cuts[1:], i - 1]):
         m = re.fullmatch(r'\s*(?:constant\s+)?([\w\s,]+?)\s*:\s*(?:in\s+)?string\s*'
-                         r'(?::=\s*"_"\s*)?', decl, re.IGNORECASE)
+                         r'(?::=\s*"_"\s*)?', masked[lo + 1:hi], re.IGNORECASE)
         if m:
             names.update(n.strip().lower() for n in m.group(1).split(","))
     return names

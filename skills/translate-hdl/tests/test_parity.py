@@ -476,11 +476,36 @@ def test_vhdl_string_generics(tmp_path):
     assert mask("y <= a when b else 'z'; x'range") == "y <= a when b else '_'; x'range"
     # A tick that is neither: give up.
     assert mask("a := + 'b;") is None
-    # Anything not lexed with certainty, or a redeclared `string`: nothing.
-    for extra in ('constant c : string := "open', "\\ext\\", "subtype string is integer;"):
-        bad = tmp_path / "bad.vhd"
+    # Unlexable text after the header does not matter; a redeclared `string`
+    # anywhere does.
+    bad = tmp_path / "bad.vhd"
+    for extra, want in (('constant c : string := "open', {"a", "b", "note", "t"}),
+                        ("\\ext\\", {"a", "b", "note", "t"}),
+                        ("subtype string is integer;", set())):
         bad.write_text(src.read_text(encoding="utf-8") + extra + "\n", encoding="utf-8")
-        assert gens([str(bad)], "e") == set(), extra
+        assert gens([str(bad)], "e") == want, extra
+
+    def one(body: str) -> set[str]:
+        bad.write_bytes(body.encode("latin-1"))
+        return gens([str(bad)], "t")
+
+    # Inside the header, anything uncertain gives up: a tool directive, a
+    # subprogram generic (its parameters hold ";"), an unterminated string.
+    assert one("entity t is generic (S : string;\n`protect x; MODE : string;\n"
+               "MODE : integer := 0); port (y : out bit); end;\n") == set()
+    assert one("entity t is generic (function f(a : integer; MODE : string) return integer"
+               " is g; MODE : integer := 0); port (y : out bit); end;\n") == set()
+    assert one('entity t is generic (S : string := "x); port (y : out bit); end;\n') == set()
+    # A second header (in a string, a comment or a protected region): give up.
+    assert one('entity d is generic (N : string := "entity t is generic (MODE : string);");'
+               " end;\nentity t is generic (MODE : integer := 0); end;\n") == set()
+    # What precedes the header (PSL, directives) never changes how it reads.
+    assert one("architecture a of d is begin assert always '\"' = c; end;\n"
+               "entity t is generic (NOTE : string := \"x; MODE : string;y\";"
+               " MODE : integer := 0); port (y : out bit); end;\n") == {"note"}
+    # Latin-1 letters are kept, never dropped into another name.
+    assert one("entity t is generic (M\xe9ODE : string; MODE : integer := 0);"
+               " port (y : out bit); end;\n") == {"m\xe9ode"}
 
 
 def test_string_parameter_is_never_coerced():
