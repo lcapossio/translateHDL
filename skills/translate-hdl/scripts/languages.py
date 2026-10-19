@@ -30,8 +30,9 @@ synth_resource_compare.py); Verilog is read natively.
 
 from __future__ import annotations
 
-import re
 import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -69,151 +70,54 @@ def _check_string_param(key: str, val: str) -> None:
                          "quotes, backslashes or whitespace")
 
 
-_VHDL_RESERVED = frozenset("""
-abs access after alias all and architecture array assert assume assume_guarantee
-attribute begin block body buffer bus case component configuration constant
-context cover default disconnect downto else elsif end entity exit fairness file
-for force function generate generic group guarded if impure in inertial inout is
-label library linkage literal loop map mod nand new next nor not null of on open
-or others out package parameter port postponed procedure process property
-protected pure range record register reject release rem report restrict
-restrict_guarantee return rol ror select sequence severity signal shared sla sll
-sra srl strong subtype then to transport type unaffected units until use
-variable vmode vprop vunit wait when while with xnor xor
-""".split())
+def vhdl_string_generics(root: Path, sources: list[str], top: str, std: str) -> set[str]:
+    """Lower-case names of `top`'s generics whose type is exactly STD.STANDARD.STRING.
 
-
-def _last_word(out: list[str]) -> str | None:
-    # The identifier (or number) that `out` ends with, blanks skipped; None
-    # if it runs past the look-back limit.
-    k = len(out) - 1
-    while k >= 0 and out[k].isspace():
-        k -= 1
-    chars: list[str] = []
-    while k >= 0 and len(out[k]) == 1 and (out[k].isalnum() or out[k] == "_"):
-        chars.append(out[k])
-        k -= 1
-        if len(chars) > 256:
-            return None
-    return "".join(reversed(chars))
-
-
-def _mask_prefix(text: str) -> tuple[str, bool]:
-    # Lex `text` from a point known to be plain code: drop comments, replace
-    # each string literal with "_" and each character literal with '_', so a
-    # ";" or "(" inside one is never read as syntax. Stops at the first thing
-    # it does not lex with certainty (an unterminated literal, an extended
-    # identifier, a % delimiter, a ` tool directive): (masked text so far,
-    # whether the whole text was lexed).
-    out: list[str] = []
-    prev = ""  # last non-blank character emitted
-    i, n = 0, len(text)
-    while i < n:
-        c = text[i]
-        tok = c
-        if text.startswith("--", i):
-            j = text.find("\n", i)
-            i = n if j < 0 else j
-            continue
-        if text.startswith("/*", i):
-            j = text.find("*/", i + 2)
-            if j < 0:
-                return "".join(out), False
-            tok, i = " ", j + 2
-        elif c == '"':
-            j = i + 1
-            while True:
-                if j >= n or text[j] == "\n":
-                    return "".join(out), False
-                if text[j] == '"':
-                    if text.startswith('""', j):
-                        j += 2
-                        continue
-                    break
-                j += 1
-            tok, i = '"_"', j + 1
-        elif c == "'":
-            # A tick after a name, ")", "]" or a literal is an attribute or a
-            # qualifier; after a reserved word ("to", "else") or an operator
-            # it opens a character literal.
-            if prev.isalnum() or prev == "_":
-                word = _last_word(out)
-                if word is None:
-                    return "".join(out), False
-                name = word.lower() not in _VHDL_RESERVED
-            else:
-                name = prev in ')]"'
-            if not name and i + 2 < n and text[i + 2] == "'":
-                tok, i = "'_'", i + 3
-            elif not name:
-                return "".join(out), False  # neither a tick nor a character literal
-            else:
-                i += 1
-        elif c in "\\%`":
-            return "".join(out), False
-        else:
-            i += 1
-        out.append(tok)
-        if not tok.isspace():
-            prev = tok[-1]
-    return "".join(out), True
-
-
-def _mask_vhdl(text: str) -> str | None:
-    masked, whole = _mask_prefix(text)
-    return masked if whole else None
-
-
-_VHDL_GAP = r"(?:\s|--[^\n]*|/\*.*?\*/)*"
-
-
-def vhdl_string_generics(sources: list[str], top: str) -> set[str]:
-    """Lower-case names of `top`'s generics declared plainly as `string`.
-
-    Anything this cannot read with certainty is left out, which only makes
-    ghdl_generic_args stricter.
+    Read from GHDL's own analysed tree (`ghdl --file-to-xml`), so the answer
+    is the type GHDL resolved, not a reading of the source text. Anything
+    uncertain (GHDL error, no or several `top` entities, no unique STRING)
+    gives the empty set, which only makes ghdl_generic_args stricter.
     """
-    # VHDL source is ISO 8859-1: decode every byte, never drop one (a dropped
-    # letter could turn another identifier into this generic's name).
-    text = "\n".join(Path(s).read_bytes().decode("latin-1") for s in sources)
-    # A source that declares its own `string` could change what the name means.
-    if re.search(r"\b(?:subtype|type|alias)\s+string\b", text, re.IGNORECASE):
+    try:
+        with tempfile.TemporaryDirectory(prefix=".thdl_xml_") as tmp:
+            res = subprocess.run(
+                [tool("ghdl"), "--file-to-xml", f"--std={std}", "-fsynopsys",
+                 *(str((Path(root) / s).resolve()) for s in sources)],
+                cwd=tmp, capture_output=True, check=False)
+    except OSError:
         return set()
-    # The header is searched in the raw text, so a copy inside a comment, a
-    # string or a skipped region also counts: anything but exactly one match
-    # gives up. The one match is then the real header, and lexing starts
-    # there in plain code, whatever comes before it (PSL, directives).
-    ents = list(re.finditer(rf"\bentity\b{_VHDL_GAP}{re.escape(top)}(?!\w){_VHDL_GAP}is\b",
-                            text, re.IGNORECASE | re.DOTALL))
-    if len(ents) != 1:
+    if res.returncode:
         return set()
-    masked, _ = _mask_prefix(text[ents[0].end():])
-    gm = re.match(r"\s*generic\s*\(", masked, re.IGNORECASE)
-    if not gm:
+    try:
+        tree = ET.fromstring(res.stdout)
+    except ET.ParseError:
         return set()
-    depth, i, cuts = 1, gm.end(), [gm.end() - 1]
-    while i < len(masked) and depth:
-        ch = masked[i]
-        depth += {"(": 1, ")": -1}.get(ch, 0)
-        if ch == ";":
-            if depth != 1:
-                return set()  # a ";" inside parentheses: a subprogram generic
-            cuts.append(i)
-        i += 1
-    # The clause must close, end with ");" and be followed by the port clause
-    # or the end of the header, all within what was lexed.
-    if depth or not re.match(r"\s*;\s*(?:port|begin|end)\b", masked[i:], re.IGNORECASE):
+    units = list(tree.iter("library_unit"))
+    string_ids = {d.get("id")
+                  for u in units
+                  if u.get("kind") == "package_declaration" and u.get("identifier") == "standard"
+                  for t in u.iter("el")
+                  if t.get("kind") == "type_declaration" and t.get("identifier") == "string"
+                  for d in t.findall("type_definition")}
+    ents = [u for u in units
+            if u.get("kind") == "entity_declaration" and u.get("identifier") == top.lower()]
+    if len(string_ids) != 1 or None in string_ids or len(ents) != 1:
         return set()
-    clause = masked[gm.end():i - 1]
-    if re.search(r"\b(?:function|procedure|impure|pure|package|type)\b", clause, re.IGNORECASE):
-        return set()  # VHDL-2008 subprogram, package or type generics
-    names: set[str] = set()
-    for lo, hi in zip(cuts, [*cuts[1:], i - 1]):
-        m = re.fullmatch(r'\s*(?:constant\s+)?([\w\s,]+?)\s*:\s*(?:in\s+)?string\s*'
-                         r'(?::=\s*"_"\s*)?', masked[lo + 1:hi], re.IGNORECASE)
-        if m:
-            names.update(n.strip().lower() for n in m.group(1).split(","))
+    names = set()
+    for g in ents[0].findall("generic_chain/el"):
+        types = g.findall("type")
+        if (g.get("kind") == "interface_constant_declaration" and len(types) == 1
+                and types[0].get("ref") in string_ids and g.get("identifier")):
+            names.add(g.get("identifier").lower())
     return names
+
+
+def _string_generics_needed(root: Path, sources: list[str], top: str, std: str,
+                            params: dict | None) -> set[str]:
+    # Only ask GHDL when a string is actually being set.
+    if not any(is_string_param(v) for v in (params or {}).values()):
+        return set()
+    return vhdl_string_generics(root, sources, top, std)
 
 
 def _int_param(key: str, val) -> int:
@@ -390,7 +294,7 @@ class Vhdl(Language):
         """Emit a Verilog netlist for `top` via ghdl --synth (VHDL->Yosys bridge)."""
         require("ghdl")
         self._analyze(root, sources, std)
-        gen = ghdl_generic_args(params, vhdl_string_generics(sources, top))
+        gen = ghdl_generic_args(params, _string_generics_needed(root, sources, top, std, params))
         with out.open("w", encoding="utf-8") as handle:
             print(f"+ ghdl --synth --out=verilog {top} > {out}", flush=True)
             subprocess.run(
@@ -424,7 +328,7 @@ class Vhdl(Language):
         # order of the `ghdl --synth` call in netlist() above, which is the one
         # shape proven to work against the pinned toolchain.
         gen = "".join(" " + g for g in ghdl_generic_args(
-            params, vhdl_string_generics(sources, top)))
+            params, _string_generics_needed(root, sources, top, std, params)))
         return [f"ghdl --std={std} -fsynopsys -fpsl{gen} {files} -e {top}",
                 f"hierarchy -check -top {top}"]
 

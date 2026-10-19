@@ -36,7 +36,7 @@ import manifest as manifest_mod  # noqa: E402
 import parity  # noqa: E402
 import properties  # noqa: E402
 import synth_compare  # noqa: E402
-from _common import FAIL, N_A, PASS, SKIP  # noqa: E402
+from _common import FAIL, N_A, PASS, SKIP, have  # noqa: E402
 
 FIX = ROOT / "tests" / "fixtures" / "counter"
 GOOD = str(FIX / "parity_good.yml")
@@ -453,59 +453,37 @@ def test_string_needs_a_string_generic(val):
 
 
 def test_vhdl_string_generics(tmp_path):
-    src = tmp_path / "e.vhd"
-    src.write_text("library ieee; use ieee.std_logic_1164.all;\n"
-                   "entity other is generic (Q : string := \"x\"); end;\n"
-                   "entity e is\n  generic (\n    A, B : string := \"1;2\"\"\"; -- C : string\n"
-                   "    NOTE : string := \"x; M : string;y\"; M : integer := 0;\n"
-                   "    K : character := ';'; P : integer := t'(1) /* ; R : string */;\n"
-                   "    N : integer := f(1, 2);\n    S : string(1 to 3) := \"abc\";\n"
-                   "    T : string\n  );\n  port (y : out std_logic);\nend;\n",
-                   encoding="utf-8")
-    # Literals and comments never read as declarations; a constrained string
-    # is left out (only stricter).
-    gens = languages.vhdl_string_generics
-    assert gens([str(src)], "e") == {"a", "b", "note", "t"}
-    assert gens([str(src)], "other") == {"q"}
-    assert gens([str(src)], "missing") == set()
-    # A tick after a reserved word opens a character literal; after a name
-    # it is an attribute tick or a qualifier.
-    mask = languages._mask_vhdl
-    assert mask("""c : character range '!' to '"' := '"'; s'length; t'('a')""") == (
-        """c : character range '_' to '_' := '_'; s'length; t'('_')""")
-    assert mask("y <= a when b else 'z'; x'range") == "y <= a when b else '_'; x'range"
-    # A tick that is neither: give up.
-    assert mask("a := + 'b;") is None
-    # Unlexable text after the header does not matter; a redeclared `string`
-    # anywhere does.
-    bad = tmp_path / "bad.vhd"
-    for extra, want in (('constant c : string := "open', {"a", "b", "note", "t"}),
-                        ("\\ext\\", {"a", "b", "note", "t"}),
-                        ("subtype string is integer;", set())):
-        bad.write_text(src.read_text(encoding="utf-8") + extra + "\n", encoding="utf-8")
-        assert gens([str(bad)], "e") == want, extra
+    # The type comes from GHDL's analysed tree, never from reading the text:
+    # comments, literals, directives and odd line ends cannot fake one.
+    if not have("ghdl"):
+        pytest.skip("ghdl not present")
 
-    def one(body: str) -> set[str]:
-        bad.write_bytes(body.encode("latin-1"))
-        return gens([str(bad)], "t")
+    def gens(body: bytes, top: str = "t") -> set[str]:
+        src = tmp_path / "g.vhd"
+        src.write_bytes(body)
+        return languages.vhdl_string_generics(tmp_path, [src.name], top, "08")
 
-    # Inside the header, anything uncertain gives up: a tool directive, a
-    # subprogram generic (its parameters hold ";"), an unterminated string.
-    assert one("entity t is generic (S : string;\n`protect x; MODE : string;\n"
-               "MODE : integer := 0); port (y : out bit); end;\n") == set()
-    assert one("entity t is generic (function f(a : integer; MODE : string) return integer"
-               " is g; MODE : integer := 0); port (y : out bit); end;\n") == set()
-    assert one('entity t is generic (S : string := "x); port (y : out bit); end;\n') == set()
-    # A second header (in a string, a comment or a protected region): give up.
-    assert one('entity d is generic (N : string := "entity t is generic (MODE : string);");'
-               " end;\nentity t is generic (MODE : integer := 0); end;\n") == set()
-    # What precedes the header (PSL, directives) never changes how it reads.
-    assert one("architecture a of d is begin assert always '\"' = c; end;\n"
-               "entity t is generic (NOTE : string := \"x; MODE : string;y\";"
-               " MODE : integer := 0); port (y : out bit); end;\n") == {"note"}
-    # Latin-1 letters are kept, never dropped into another name.
-    assert one("entity t is generic (M\xe9ODE : string; MODE : integer := 0);"
-               " port (y : out bit); end;\n") == {"m\xe9ode"}
+    tail = b" port (y : out bit); end;\narchitecture a of t is begin y <= '0'; end;\n"
+    assert gens(b"entity t is generic (A, B : string := \"1;2\"; S : string(1 to 3) := \"abc\";"
+                b" N : integer := 0; T : string);" + tail) == {"a", "b", "t"}
+    # A ";" in a default, a character range, a comment ended by CR, VT or FF:
+    # MODE is the integer GHDL sees.
+    assert gens(b"entity t is generic (NOTE : string := \"x; MODE : string;y\";"
+                b" MODE : integer := 0);" + tail) == {"note"}
+    assert gens(b"entity t is generic (C : character range '!' to '\"' := '!'; NOTE : string :="
+                b" \"x; MODE : string;y\"; MODE : integer := 0);" + tail) == {"note"}
+    for eol in (b"\r", b"\x0b", b"\x0c"):
+        assert gens(b"entity t is generic (MODE : -- c" + eol + b"integer := 0; NOTE :\n"
+                    b"string := \"x\");" + tail) == {"note"}, eol
+    # A decoy header in a comment changes nothing.
+    assert gens(b"-- entity t is generic (MODE : string);\n"
+                b"entity t is generic (MODE : integer := 0);" + tail) == set()
+    # An unconstrained subtype of STRING is STRING to GHDL too.
+    assert gens(b"package p is subtype s is string; end;\nuse work.p.all;\n"
+                b"entity t is generic (MODE : s);" + tail) == {"mode"}
+    # A design GHDL rejects, or a missing top: nothing (only stricter).
+    assert gens(b"entity t is generic (MODE : string) port;" + tail) == set()
+    assert gens(b"entity t is generic (MODE : string);" + tail, "missing") == set()
 
 
 def test_string_parameter_is_never_coerced():
