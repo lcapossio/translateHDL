@@ -73,6 +73,7 @@ from _common import (
     FAIL,
     N_A,
     PASS,
+    SKIP,
     LayerResult,
     ToolMissing,
     cli_main,
@@ -301,6 +302,14 @@ def _format_ce(ce: dict) -> str:
     return f"counterexample at cycle {ce['cycle']}: {cols}"
 
 
+def _error_tail(out: str) -> str:
+    # The last ERROR line, else the last few non-blank lines (a crash or trap
+    # may print no ERROR line at all).
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    err = next((ln for ln in reversed(lines) if "ERROR" in ln), None)
+    return err or (" | ".join(lines[-3:]) if lines else "no output")
+
+
 def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
                  gparams: dict, cparams: dict, tmp: Path,
                  wrapper: str | None, induct_depth: int,
@@ -319,10 +328,13 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
     if "Equivalence successfully proven" in out:
         return PASS, "equiv_induct + equiv_status: equivalence successfully proven"
     m = re.search(r"Found a total of (\d+) unproven", out) or re.search(r"(\d+) are unproven", out)
-    n = m.group(1) if m else "?"
-    if not m and "ERROR" in out:
-        tail = next((ln for ln in reversed(out.splitlines()) if "ERROR" in ln), "")
-        return FAIL, f"equivalence not established — {tail}"
+    if not m:
+        # No equiv_status verdict at all: yosys stopped (ERROR, assert, crash)
+        # before the proof ran. That is no evidence either way, never a
+        # divergence: SKIP, which the orchestrator reports as INCOMPLETE and
+        # --strict refuses.
+        return SKIP, f"L2 could not run: yosys stopped before equiv_status — {_error_tail(out)}"
+    n = m.group(1)
 
     # Induction did not close. Always run a bounded miter to either dig out a
     # concrete counterexample (real bug, actionable) or attest bounded equivalence
@@ -345,7 +357,12 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
         return FAIL, (f"{n} unproven $equiv cell(s); no shallow counterexample within "
                       f"{probe_depth} solver steps (likely a proof limitation, not a bug). "
                       f"Set formal.bounded_depth to claim BOUNDED.")
-    return FAIL, f"equiv_status: {n} unproven and bounded check inconclusive"
+    if "model found" in bout and "FAIL" in bout:
+        # The solver found a divergence but its trace did not parse: still a FAIL.
+        return FAIL, f"{n} unproven $equiv cell(s); bounded miter found a counterexample"
+    # The bounded miter never reached a SAT verdict: it could not run.
+    return SKIP, (f"{n} unproven $equiv cell(s); bounded check could not run — "
+                  f"{_error_tail(bout)}")
 
 
 def _yosys_has_unescape(root: Path) -> bool:

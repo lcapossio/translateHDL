@@ -442,5 +442,48 @@ def test_collision_renames_rule():
     assert formal_equiv._collision_renames(["a.b", "a_b"], {"a.b", "a_b"}) == []
 
 
+
+# --- a yosys error in L2 is "could not run", never a divergence (BUG-037) ----
+YERROR = ROOT / "tests" / "fixtures" / "yerror" / "parity_yerror.yml"
+
+
+def test_yosys_error_is_incomplete_not_divergence():
+    # The golden does not parse, so yosys stops before equiv_status. That is
+    # no evidence either way: SKIP (INCOMPLETE, exit 77), not FAIL.
+    assert _run(formal_equiv.prove, str(YERROR)) == SKIP
+    r = subprocess.run([sys.executable, str(ROOT / "scripts" / "parity.py"), str(YERROR),
+                        "--only", "L2"], capture_output=True, text=True, check=False)
+    out = r.stdout + r.stderr
+    assert r.returncode == 77
+    assert "NOT equivalent" not in out
+    # --strict must still refuse it.
+    assert _parity(str(YERROR), "--only", "L2", "--strict") == 1
+
+
+def _fake_yosys(monkeypatch, outputs):
+    # Drive _prove_yosys with canned yosys output, one entry per yosys run.
+    outs = iter(outputs)
+    monkeypatch.setattr(formal_equiv, "_read_cmds", lambda *a, **k: [])
+    monkeypatch.setattr(formal_equiv, "_name_prepass", lambda *a, **k: [])
+    monkeypatch.setattr(formal_equiv, "run_output", lambda *a, **k: (0, next(outs)))
+    return formal_equiv._prove_yosys(Path("."), {"golden": {}, "candidate": {}}, "t", "t",
+                                     {}, {}, Path("."), None, 8, 0, "clk2fflogic")
+
+
+def test_yosys_crash_verdicts(monkeypatch):
+    # An assert (or a crash with no ERROR line) before equiv_status -> SKIP.
+    st, detail = _fake_yosys(monkeypatch, ["ERROR: Assert `count_id(wire->name) == 0' failed"])
+    assert st == SKIP and "could not run" in detail and "count_id" in detail
+    st, _ = _fake_yosys(monkeypatch, ["Segmentation fault"])
+    assert st == SKIP
+    # Unproven cells, then the bounded miter dies -> SKIP, not FAIL.
+    st, detail = _fake_yosys(monkeypatch, ["Found a total of 3 unproven $equiv cells.",
+                                           "ERROR: out of memory"])
+    assert st == SKIP and "bounded check could not run" in detail
+    # A real counterexample is still a FAIL, even if its trace does not parse.
+    st, _ = _fake_yosys(monkeypatch, ["Found a total of 3 unproven $equiv cells.",
+                                      "SAT proof finished - model found: FAIL!"])
+    assert st == FAIL
+
 if __name__ == "__main__":
     sys.exit(pytest.main([str(Path(__file__)), "-v"]))

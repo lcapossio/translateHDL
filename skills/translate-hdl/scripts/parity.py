@@ -11,7 +11,8 @@ Runs every layer against a manifest and prints a single verdict table.
 Exit codes:
     0  every executed layer PASSed and nothing equivalence-relevant was skipped
     1  at least one layer FAILed (a real divergence)
-    77 no FAILs, but a tool was missing so the proof is incomplete (SKIP)
+    77 no FAILs, but a tool was missing or could not run, so the proof is
+       incomplete (SKIP)
 
 ``--strict`` turns any SKIP into a failure (use in CI where all tools must be
 present, so a missing tool can never silently weaken the guarantee).
@@ -128,7 +129,8 @@ def main() -> int:
                                    "is not fully proven (see L2 detail). Stronger engine needed.")
     elif any_skip:
         verdict, msg = "incomplete", ("no divergence found, but some layers were skipped "
-                                      "(missing tools). Run in CI for a full proof.")
+                                      "or could not run (missing tools, or a tool error - "
+                                      "see the layer detail). Not a full proof.")
     elif not equiv:
         # e.g. `--only L2b`: a property-only run makes no equivalence claim at
         # all, and must not borrow the word "pass" from a layer that never ran.

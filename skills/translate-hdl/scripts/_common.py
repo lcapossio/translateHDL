@@ -11,7 +11,8 @@ status to a process exit code:
 
 * ``PASS``    -> 0   (verified)
 * ``FAIL``    -> 1   (a real divergence was found)
-* ``SKIP``    -> 77  (a required external tool is not installed)
+* ``SKIP``    -> 77  (a required external tool is not installed, or the tool
+  stopped before reaching a verdict: no evidence either way)
 * ``BOUNDED`` -> 77  (no divergence up to a depth; NOT a full proof)
 * ``N/A``     -> 0   (this layer had nothing to check for this manifest)
 

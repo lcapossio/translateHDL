@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT
+# translateHDL self-test: yosys stops with an ERROR before equiv_status.
+# L2 must be SKIP (INCOMPLETE), not FAIL; --strict must still fail.
+version: 1
+name: yerror_parity
+description: unreadable golden vs portnets.vhd, top pn_top
+
+golden:
+  language: verilog
+  top: pn_top
+  sources: [yerror.v]
+
+candidate:
+  language: vhdl
+  std: "08"
+  top: pn_top
+  sources: [../portnets/portnets.vhd]
+
+formal:
+  enabled: true
+  engine: yosys
+  induct_depth: 8
+  modules:
+    - name: pn_top
