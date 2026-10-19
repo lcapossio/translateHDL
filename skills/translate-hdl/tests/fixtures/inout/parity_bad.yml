@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT
+# translateHDL self-test: equiv_make leaves an inout's external drive as x, so
+# reading the pin was never compared and this used to PASS. Must never PASS.
+# Needs yosys.
+version: 1
+name: inout_bad_parity
+description: inout.v vs inout_bad.v
+
+golden:
+  language: verilog
+  top: inout_t
+  sources: [inout.v]
+
+candidate:
+  language: verilog
+  top: inout_t
+  sources: [inout_bad.v]
+
+formal:
+  enabled: true
+  engine: yosys
+  induct_depth: 4
+  modules:
+    - name: inout_t

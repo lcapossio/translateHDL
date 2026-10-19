@@ -387,6 +387,24 @@ def test_l4_counts_the_flattened_top():
                for item in res.items), res.items
 
 
+def test_l4_counts_kept_hierarchy():
+    # flatten keeps (* keep_hierarchy *) modules; L4 counted only the top's
+    # own cells (0 vs 0) and passed a 1-cell vs 3-cell leaf.
+    res = parity._run_layer(synth_compare.compare,
+                            str(ROOT / "tests" / "fixtures" / "l4kept" / "parity_bad.yml"),
+                            "compare")
+    if res.rollup() == SKIP:
+        pytest.skip("yosys not present")
+    assert res.rollup() == FAIL, res.items
+
+
+def test_l4_totals_add_kept_submodules():
+    mods = {"top": {"num_cells": 1, "num_wires": 2, "num_cells_by_type": {"leaf": 2, "$and": 1}},
+            "leaf": {"num_cells": 3, "num_wires": 4, "num_cells_by_type": {"$or": 3}}}
+    tot = synth_compare._totals(mods["top"], mods)
+    assert tot["cells"] == 7 and tot["wires"] == 10
+
+
 STRPARAM = ROOT / "tests" / "fixtures" / "strparam"
 
 
@@ -403,12 +421,39 @@ def test_string_parameter_reaches_both_sides():
     assert _run(formal_equiv.prove, str(STRPARAM / "parity_bad.yml")) in (FAIL, SKIP)
 
 
-@pytest.mark.parametrize("val", ['A"B', "A B", "A\\B", "1", "-3", 1.5, [1]])
+@pytest.mark.parametrize("val", ['A"B', "A B", "A\\B", 1.5, [1]])
 def test_unsafe_string_parameter_is_rejected(val):
     with pytest.raises((ValueError, TypeError)):
         languages.verilog_param_cmds("top", {"MODE": val, "TAG": "RUN"})
     with pytest.raises((ValueError, TypeError)):
+        languages.ghdl_generic_args({"MODE": val}, {"mode"})
+
+
+@pytest.mark.parametrize("val", ["1", "-3", "+1", "1_0", "1e1", "16#a#", ".5", "'1'", "",
+                                 "true", "False", "10_100"])
+def test_ambiguous_string_needs_a_string_generic(val):
+    # GHDL reads these by the generic's type (a number, a boolean); only a
+    # generic declared `string` takes them as written.
+    with pytest.raises(ValueError):
         languages.ghdl_generic_args({"MODE": val})
+    with pytest.raises(ValueError):
+        languages.ghdl_generic_args({"MODE": val}, {"other"})
+    assert languages.ghdl_generic_args({"MODE": val}, {"mode"}) == [f"-gMODE={val}"]
+
+
+def test_vhdl_string_generics(tmp_path):
+    src = tmp_path / "e.vhd"
+    src.write_text("library ieee; use ieee.std_logic_1164.all;\n"
+                   "entity other is generic (Q : string := \"x\"); end;\n"
+                   "entity e is\n  generic (\n    A, B : string := \"1;2\"; -- C : string\n"
+                   "    N : integer := f(1, 2);\n    S : string(1 to 3) := \"abc\";\n"
+                   "    T : string\n  );\n  port (y : out std_logic);\nend;\n",
+                   encoding="utf-8")
+    # A ";" inside a default splits that declaration: left out, which is
+    # only stricter. A constrained string is left out too.
+    assert languages.vhdl_string_generics([str(src)], "e") == {"t"}
+    assert languages.vhdl_string_generics([str(src)], "other") == {"q"}
+    assert languages.vhdl_string_generics([str(src)], "missing") == set()
 
 
 def test_string_parameter_is_never_coerced():
@@ -422,6 +467,14 @@ def test_numeric_looking_string_parameter_never_passes():
     # VHDL as the string "1": the bad candidate matched the mis-set golden.
     assert _run(formal_equiv.prove,
                 str(STRPARAM / "parity_numstr_bad.yml")) in (FAIL, SKIP)
+    # MODE="+1": GHDL reads the integer 1, Verilog gets a string.
+    assert _run(formal_equiv.prove,
+                str(STRPARAM / "parity_numplus_bad.yml")) in (FAIL, SKIP)
+
+
+def test_identifier_string_parameter_is_accepted():
+    for val in ("ADD", "_x", "RUN2", "a_1"):
+        languages.ghdl_generic_args({"MODE": val})
 
 
 # --- unread submodule outputs (GHDL's dangling <inst>_<port> nets) ------------
@@ -665,6 +718,13 @@ def test_colliding_ports_never_pass():
 def test_swapped_port_directions_never_pass():
     assert _run(formal_equiv.prove,
                 str(FIXTURES / "portdir" / "parity_bad.yml")) in (FAIL, SKIP)
+
+
+def test_inout_ports_never_pass():
+    # equiv_make treats an inout as an output and its external drive as x:
+    # y = a vs y = b used to PASS.
+    assert _run(formal_equiv.prove,
+                str(FIXTURES / "inout" / "parity_bad.yml")) in (FAIL, SKIP)
 
 
 def test_ports_are_never_renamed():

@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT
+# translateHDL self-test: L4 counted only the top's own cells, 0 vs 0, and
+# missed the kept leaf (1 vs 3 cells). Must FAIL at 5%. Needs yosys.
+version: 1
+name: l4kept_bad_parity
+description: l4kept.v vs l4kept_big.v, synth counts only
+
+golden:
+  language: verilog
+  top: l4kept
+  sources: [l4kept.v]
+
+candidate:
+  language: verilog
+  top: l4kept
+  sources: [l4kept_big.v]
+
+synth:
+  enabled: true
+  tolerance_pct: 5

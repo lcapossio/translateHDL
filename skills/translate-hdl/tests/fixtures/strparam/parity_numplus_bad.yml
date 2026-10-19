@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT
+# translateHDL self-test: MODE="+1" reaches GHDL as the integer 1 and Verilog
+# as a string (not 1), so the wrong candidate matched the golden and this
+# used to PASS. Must never PASS. Needs ghdl + yosys.
+version: 1
+name: numplus_bad_parity
+description: numplus.v vs numplus_bad.vhd with MODE="+1"
+
+golden:
+  language: verilog
+  top: numplus
+  sources: [numplus.v]
+
+candidate:
+  language: vhdl
+  std: "08"
+  top: numplus
+  sources: [numplus_bad.vhd]
+
+formal:
+  enabled: true
+  engine: yosys
+  induct_depth: 2
+  modules:
+    - name: numplus
+      param_sets:
+        - {MODE: "+1"}

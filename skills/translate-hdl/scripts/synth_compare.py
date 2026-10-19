@@ -75,10 +75,23 @@ def _stats(root: Path, side: dict, params: dict, tmp: Path, tag: str) -> dict:
     if top is None:
         raise RuntimeError(f"yosys stat for {tag}: top '{side['top']}' not among "
                            f"{sorted(k.lstrip(chr(92)) for k in mods)}")
-    return {"cells": top.get("num_cells", 0), "wires": top.get("num_wires", 0),
-            "wire_bits": top.get("num_wire_bits", 0),
-            "memories": top.get("num_memories", 0),
-            "memory_bits": top.get("num_memory_bits", 0)}
+    return _totals(top, {k.lstrip("\\"): v for k, v in mods.items()})
+
+
+_STAT_KEYS = {"cells": "num_cells", "wires": "num_wires", "wire_bits": "num_wire_bits",
+              "memories": "num_memories", "memory_bits": "num_memory_bits"}
+
+
+def _totals(mod: dict, mods: dict) -> dict:
+    # flatten keeps (* keep_hierarchy *) modules: add each kept submodule's
+    # own totals once per instance, or the top counts only its glue.
+    tot = {k: mod.get(key, 0) for k, key in _STAT_KEYS.items()}
+    for typ, n in mod.get("num_cells_by_type", {}).items():
+        sub = mods.get(typ.lstrip("\\"))
+        if sub is not None:
+            for k, v in _totals(sub, mods).items():
+                tot[k] += n * v
+    return tot
 
 
 def compare(manifest_path: str) -> LayerResult:

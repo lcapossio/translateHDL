@@ -593,6 +593,11 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
     mismatch = _port_mismatch(gold_names, gate_names)
     if mismatch:
         return FAIL, mismatch
+    # equiv_make treats an inout as an output and leaves its external drive
+    # undriven (x), so a side that reads the pin is never checked.
+    inouts = sorted(_unescaped(p) for p, d in gold_names[1].items() if d == "io")
+    if inouts:
+        return SKIP, f"L2 does not model inout ports ({', '.join(inouts)}); not proven"
     gold_ren = _prepass_renames(gold_names, gate_names)
     gate_ren = _prepass_renames(gate_names, gold_names)
     logs = {k: tmp / f"l2_{k}.txt" for k in _LOGS}

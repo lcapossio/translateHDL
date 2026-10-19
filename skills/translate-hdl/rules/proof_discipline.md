@@ -25,6 +25,9 @@ divergence into a silent one. Identify and match across sides:
   VHDL signal (`'U'` is a synthesis don't-care), which then has no zero start.
 - **Ports**: both sides must have the same port names (after unescaping, one
   to one) with the same directions, or L2 FAILs before proving anything.
+  `inout` ports are not modelled (equiv_make leaves their external drive
+  undriven): a design with one SKIPs L2; prove it through a wrapper that
+  splits each pin into in/out/enable.
 - **Black boxes / sub-IP**: cut them, or treat both sides as identical.
 - **Memory init**: RAM/ROM contents must match. Uninitialised state is only
   assumed equal once it is paired by name; both sides are `rename -unescape`d

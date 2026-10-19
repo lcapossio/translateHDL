@@ -30,6 +30,7 @@ synth_resource_compare.py); Verilog is read natively.
 
 from __future__ import annotations
 
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -66,12 +67,45 @@ def _check_string_param(key: str, val: str) -> None:
     if '"' in val or "\\" in val or any(c.isspace() for c in val):
         raise ValueError(f"parameter {key}={val!r}: string values may not contain "
                          "quotes, backslashes or whitespace")
-    if val.lstrip("-").isdigit():
-        # GHDL reads -gK=1 as an integer for an integer generic while Verilog
-        # gets the string "1", so the two sides could elaborate different
-        # configurations. Write an integer unquoted.
-        raise ValueError(f"parameter {key}={val!r}: a string that reads as an integer "
-                         "is ambiguous; write integers unquoted")
+
+
+def _plain_word(val: str) -> bool:
+    # A word GHDL can only read as a string or an enumeration literal.
+    return (val[:1].isalpha() or val[:1] == "_") and val.lower() not in ("true", "false")
+
+
+def _strip_vhdl_comments(text: str) -> str:
+    return re.sub(r"/\*.*?\*/", " ", re.sub(r"--[^\n]*", "", text), flags=re.DOTALL)
+
+
+def vhdl_string_generics(sources: list[str], top: str) -> set[str]:
+    """Lower-case names of `top`'s generics declared plainly as `string`.
+
+    Anything this cannot read with certainty is left out, which only makes
+    ghdl_generic_args stricter.
+    """
+    text = _strip_vhdl_comments("\n".join(
+        Path(s).read_text(encoding="utf-8", errors="ignore") for s in sources))
+    ents = list(re.finditer(rf"\bentity\s+{re.escape(top)}\s+is\b", text, re.IGNORECASE))
+    if len(ents) != 1:
+        return set()
+    gm = re.match(r"\s*generic\s*\(", text[ents[0].end():], re.IGNORECASE)
+    if not gm:
+        return set()
+    start = ents[0].end() + gm.end()
+    depth, i = 1, start
+    while i < len(text) and depth:
+        depth += {"(": 1, ")": -1}.get(text[i], 0)
+        i += 1
+    if depth:
+        return set()
+    names: set[str] = set()
+    for decl in text[start:i - 1].split(";"):
+        m = re.fullmatch(r"\s*(?:constant\s+)?([\w\s,]+?)\s*:\s*(?:in\s+)?string\s*"
+                         r"(?::=\s*\"[^\"]*\"\s*)?", decl, re.IGNORECASE)
+        if m:
+            names.update(n.strip().lower() for n in m.group(1).split(","))
+    return names
 
 
 def _int_param(key: str, val) -> int:
@@ -102,12 +136,24 @@ def verilog_param_cmds(top: str, params: dict | None) -> tuple[list[str], str]:
     return cmds, ""
 
 
-def ghdl_generic_args(params: dict | None) -> list[str]:
-    """`-g` overrides for ghdl; strings pass through unquoted (ghdl -gK=V)."""
+def ghdl_generic_args(params: dict | None,
+                      string_generics: set[str] | None = None) -> list[str]:
+    """`-g` overrides for ghdl; strings pass through unquoted (ghdl -gK=V).
+
+    GHDL reads -gK=V by the generic's type: "1", "+1", "1_0", "16#a#" become
+    numbers for a numeric generic and "true" a boolean, while Verilog gets a
+    string, so the two sides could elaborate different configurations. A
+    string that is not a plain word is accepted only for a generic declared
+    `string` (`string_generics`, lower-case names).
+    """
     args = []
     for key, val in (params or {}).items():
         if is_string_param(val):
             _check_string_param(key, val)
+            if not _plain_word(val) and key.lower() not in (string_generics or set()):
+                raise ValueError(f"parameter {key}={val!r}: GHDL could read this as a number "
+                                 "or boolean; only a generic declared `string` may take it "
+                                 "(write numbers and booleans unquoted)")
             args.append(f"-g{key}={val}")
         else:
             args.append(f"-g{key}={_int_param(key, val)}")
@@ -236,7 +282,7 @@ class Vhdl(Language):
         """Emit a Verilog netlist for `top` via ghdl --synth (VHDL->Yosys bridge)."""
         require("ghdl")
         self._analyze(root, sources, std)
-        gen = ghdl_generic_args(params)
+        gen = ghdl_generic_args(params, vhdl_string_generics(sources, top))
         with out.open("w", encoding="utf-8") as handle:
             print(f"+ ghdl --synth --out=verilog {top} > {out}", flush=True)
             subprocess.run(
@@ -269,7 +315,8 @@ class Vhdl(Language):
         # everything after `-e` is read as a unit name. This mirrors the option
         # order of the `ghdl --synth` call in netlist() above, which is the one
         # shape proven to work against the pinned toolchain.
-        gen = "".join(" " + g for g in ghdl_generic_args(params))
+        gen = "".join(" " + g for g in ghdl_generic_args(
+            params, vhdl_string_generics(sources, top)))
         return [f"ghdl --std={std} -fsynopsys -fpsl{gen} {files} -e {top}",
                 f"hierarchy -check -top {top}"]
 
