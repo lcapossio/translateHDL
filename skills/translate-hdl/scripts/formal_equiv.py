@@ -52,6 +52,22 @@ private ``$`` names that ``equiv_make`` ignores. The same rule runs on both
 sides. Demoting a name only drops a pairing point, so it cannot hide a
 divergence either; outputs are always compared.
 
+Generate scopes differ too. For ``if (A) begin : gen_a ... end else if (B)
+begin : gen_b ... end else begin : gen_c ... end``, Yosys 0.63 names the first
+branch ``gen_a.*`` but wraps every later branch in an implicit ``genblk<N>``
+scope (``genblk1.gen_b.*``, ``genblk1.gen_c.*``; one wrapper per nesting
+level), although IEEE 1364/1800 makes such an ``else if`` chain one scope.
+GHDL names the matching VHDL generates ``gen_b_*``. Before the collision
+pre-pass, a ``genblk<N>`` component directly followed by a named scope is
+therefore stripped: ``genblk1.gen_b.genblk1.gen_y.r`` becomes
+``gen_b.gen_y.r``. By name alone this cannot be told apart from a real unnamed
+block that holds a named one (``if (A) begin if (B) begin : g ...``), so a
+level is only stripped when the other side has names under the stripped scope
+and none under the original one. It is also never stripped when another scope
+maps to the same name or that name is already used on this side. So two scopes
+are never merged. Like the collision rule it only changes pairing points, and
+it is defined the same way for both sides.
+
 Interface note: ``equiv_make`` matches ports by name. When the two sides share
 port names (faithful leaf translations, and Verilog<->VHDL without records) this
 is automatic. For record-flattened interfaces whose names differ, supply a
@@ -147,10 +163,84 @@ def _collision_renames(wires: list[str], ports: set[str]) -> list[tuple[str, str
     return renames
 
 
-def _name_prepass(root: Path, cmds: list[str], top: str, clock_model: str,
-                  tmp: Path, tag: str) -> list[tuple[str, str]]:
-    # List the public wires and ports of the normalized side, then compute the
-    # collision renames. On any failure return [] and let the main script report.
+_GENBLK = re.compile(r"genblk\d+")
+
+
+def _strip_plan(name: str) -> tuple[str, list[tuple[str, str]]]:
+    """Name with Yosys's else-if wrapper scopes removed, and one (src, dst) per level.
+
+    A `genblk<N>` component is a wrapper when the next component is a named
+    scope (not another `genblk<N>`, and not the wire itself). `src` is the
+    scope prefix as Yosys named it, `dst` the same scope with every wrapper up
+    to that level removed:
+    `genblk1.gen_b.genblk1.gen_y.r` -> `gen_b.gen_y.r`, levels
+    (`genblk1.gen_b`, `gen_b`) and (`genblk1.gen_b.genblk1.gen_y`, `gen_b.gen_y`).
+    `genblk1.r` and the outer `genblk1` of `genblk1.genblk1.g2.r` (a real
+    unnamed scope) stay.
+    """
+    parts = name.split(".")
+    kept: list[str] = []
+    levels: list[tuple[str, str]] = []
+    for k, p in enumerate(parts):
+        nxt_is_scope = k + 1 < len(parts) - 1
+        if _GENBLK.fullmatch(p) and nxt_is_scope and not _GENBLK.fullmatch(parts[k + 1]):
+            levels.append((".".join(parts[:k + 2]), ".".join(kept + [parts[k + 1]])))
+            continue
+        kept.append(p)
+    return ".".join(kept), levels
+
+
+def _scope_renames(wires: list[str], other: list[str]) -> list[tuple[str, str]]:
+    """Renames that drop Yosys's else-if wrapper scopes (see the module docstring).
+
+    A level `src -> dst` is applied only if all of these hold:
+      * no other scope maps to the same `dst` (two scopes are never merged);
+      * no wire of this side already is `dst` or lives under `dst.`;
+      * the other side has names under `dst` and none under `src` (compared
+        unescaped), i.e. the strip is what lets the two sides pair.
+    A wire is renamed only if every level on its path is applied, and only if
+    its new name is unique on this side.
+    """
+    plans = {w: _strip_plan(w) for w in sorted(set(wires))}
+    srcs_of: dict[str, set[str]] = {}
+    for _, levels in plans.values():
+        for src, dst in levels:
+            srcs_of.setdefault(dst, set()).add(src)
+    if not srcs_of:
+        return []
+    orig = set(plans)
+    other_u = [_unescaped(o) for o in other]
+
+    def under(prefix: str, names) -> bool:
+        return any(n == prefix or n.startswith(prefix + ".") for n in names)
+
+    def seen_other(scope: str) -> bool:
+        u = _unescaped(scope) + "_"
+        return any(o.startswith(u) for o in other_u)
+
+    ok = {(src, dst): (len(srcs_of[dst]) == 1 and not under(dst, orig)
+                       and seen_other(dst) and not seen_other(src))
+          for dst, srcs in srcs_of.items() for src in srcs}
+    ren = {w: new for w, (new, levels) in plans.items()
+           if levels and all(ok[lv] for lv in levels)
+           and not _UNSAFE_NAME.search(w) and not _UNSAFE_NAME.search(new)}
+    # A new name must not meet another new name or a wire left as it is.
+    while True:
+        final: dict[str, list[str]] = {}
+        for w in orig:
+            final.setdefault(ren.get(w, w), []).append(w)
+        clash = {w for ws in final.values() if len(ws) > 1 for w in ws if w in ren}
+        if not clash:
+            break
+        for w in clash:
+            del ren[w]
+    return sorted(ren.items())
+
+
+def _list_names(root: Path, cmds: list[str], top: str, clock_model: str,
+                tmp: Path, tag: str) -> tuple[list[str], set[str]] | None:
+    # The public wires and ports of the normalized side, or None on any
+    # failure (the main script then reports it).
     wf, pf = tmp / f"{tag}_wires.txt", tmp / f"{tag}_ports.txt"
     # tmp is shared by every config of a run: never read a previous config's list.
     wf.unlink(missing_ok=True)
@@ -160,7 +250,7 @@ def _name_prepass(root: Path, cmds: list[str], top: str, clock_model: str,
                         f"tee -q -o {pf.as_posix()} select -list x:*"]) + "\n"
     run_output([tool("yosys"), "-q", "-"], root, input_text=script)
     if not (wf.exists() and pf.exists()):
-        return []
+        return None
 
     def names(path: Path) -> list[str]:
         out = []
@@ -172,7 +262,19 @@ def _name_prepass(root: Path, cmds: list[str], top: str, clock_model: str,
                 out.append(name)
         return out
 
-    return _collision_renames(names(wf), set(names(pf)))
+    return names(wf), set(names(pf))
+
+
+def _prepass_renames(own: tuple[list[str], set[str]] | None,
+                     other: tuple[list[str], set[str]] | None) -> list[tuple[str, str]]:
+    # Scope strips first, then collisions on the post-strip names. The rename
+    # commands run in this order, so each one names the wire as it is then.
+    if own is None:
+        return []
+    wires, ports = own
+    strip = _scope_renames(wires, other[0] if other else [])
+    new = dict(strip)
+    return strip + _collision_renames([new.get(w, w) for w in wires], ports)
 
 
 def _side_prep(cmds: list[str], top: str, name: str, clock_model: str,
@@ -183,7 +285,8 @@ def _side_prep(cmds: list[str], top: str, name: str, clock_model: str,
     #                       step, so clock-domain and edge assignment is compared
     #   async2sync       -> (clock_model: global) async resets made synchronous;
     #                       every flop then steps together and clocks are ignored
-    #   renames          -> from _name_prepass: demote collision losers so no two
+    #   renames          -> from _prepass_renames: drop Yosys's else-if wrapper
+    #                       scopes, then demote collision losers so no two
     #                       wires unescape to the same name
     #   rename -unescape -> `gen.mem` (Verilog front end) and `gen_mem` (GHDL)
     #                       become the same name, so equiv_make pairs that state
@@ -316,9 +419,11 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
                  bounded_depth: int, clock_model: str) -> tuple[str, str]:
     gold = _read_cmds(root, man["golden"], gold_top, gparams, tmp, wrapper)
     gate = _read_cmds(root, man["candidate"], gate_top, cparams, tmp, None)
-    # Same collision rule on both sides (see the module docstring).
-    gold_ren = _name_prepass(root, gold, gold_top, clock_model, tmp, "gold")
-    gate_ren = _name_prepass(root, gate, gate_top, clock_model, tmp, "gate")
+    # Same scope and collision rules on both sides (see the module docstring).
+    gold_names = _list_names(root, gold, gold_top, clock_model, tmp, "gold")
+    gate_names = _list_names(root, gate, gate_top, clock_model, tmp, "gate")
+    gold_ren = _prepass_renames(gold_names, gate_names)
+    gate_ren = _prepass_renames(gate_names, gold_names)
     script = _yosys_equiv_script(gold, gate, gold_top, gate_top, induct_depth, clock_model,
                                  gold_ren, gate_ren)
     # Decide on OUTPUT, not exit code: equiv_status prints a definitive summary

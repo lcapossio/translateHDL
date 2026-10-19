@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT
+# translateHDL self-test: L2 pairing of state in an if / else if / else chain
+# of named generates (Yosys genblk wrapper scopes). Needs ghdl + yosys.
+version: 1
+name: genscope_bad_parity
+description: genscope.v vs genscope_bad.vhd
+
+golden:
+  language: verilog
+  top: gs
+  sources: [genscope.v]
+
+candidate:
+  language: vhdl
+  std: "08"
+  top: gs
+  sources: [genscope_bad.vhd]
+
+formal:
+  enabled: true
+  engine: yosys
+  induct_depth: 8
+  modules:
+    - name: gs
+      param_sets:
+        - {SEL: 0, SUB: 0}
+        - {SEL: 1, SUB: 0}
+        - {SEL: 1, SUB: 1}
+        - {SEL: 2, SUB: 0}

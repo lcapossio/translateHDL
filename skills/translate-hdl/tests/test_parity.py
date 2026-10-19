@@ -464,7 +464,7 @@ def _fake_yosys(monkeypatch, outputs):
     # Drive _prove_yosys with canned yosys output, one entry per yosys run.
     outs = iter(outputs)
     monkeypatch.setattr(formal_equiv, "_read_cmds", lambda *a, **k: [])
-    monkeypatch.setattr(formal_equiv, "_name_prepass", lambda *a, **k: [])
+    monkeypatch.setattr(formal_equiv, "_list_names", lambda *a, **k: None)
     monkeypatch.setattr(formal_equiv, "run_output", lambda *a, **k: (0, next(outs)))
     return formal_equiv._prove_yosys(Path("."), {"golden": {}, "candidate": {}}, "t", "t",
                                      {}, {}, Path("."), None, 8, 0, "clk2fflogic")
@@ -484,6 +484,50 @@ def test_yosys_crash_verdicts(monkeypatch):
     st, _ = _fake_yosys(monkeypatch, ["Found a total of 3 unproven $equiv cells.",
                                       "SAT proof finished - model found: FAIL!"])
     assert st == FAIL
+
+
+# --- Yosys's else-if wrapper scopes (genblk<N>) -------------------------------
+GENSCOPE = ROOT / "tests" / "fixtures" / "genscope"
+
+
+def test_else_if_generate_state_pairs():
+    # Yosys names the later branches of an if / else if / else generate chain
+    # genblk1.gen_b.* (and genblk1.gen_b.genblk1.gen_y.* nested); GHDL names
+    # them gen_b_*. Without the scope rule cnt never paired and this
+    # equivalent design FAILed on every config but the first branch.
+    assert _run(formal_equiv.prove, str(GENSCOPE / "parity_good.yml")) in (PASS, SKIP)
+
+
+def test_scope_rule_still_catches_a_divergence():
+    # The bug sits in the nested gen_y branch, behind two wrapper scopes.
+    assert _run(formal_equiv.prove, str(GENSCOPE / "parity_bad.yml")) in (FAIL, SKIP)
+
+
+def test_scope_renames_rule():
+    gate = ["gen_a_r", "gen_b_gen_y_r", "gen_c_r", "gen_q_r", "genblk1_g2_r"]
+    ren = dict(formal_equiv._scope_renames(
+        ["gen_a.r",                      # first branch: no wrapper
+         "genblk1.gen_b.genblk1.gen_y.r",  # nested: both wrappers go
+         "genblk1.gen_c.r",
+         "genblk2.r",                    # unnamed block, no named scope inside
+         "genblk1.genblk1.g2.r",         # real unnamed scope + wrapper
+         "genblk3.gen_q.r",              # stripped only if the other side wants it
+         "genblk4.gen_z.r"],             # other side has no gen_z_*: left alone
+        gate))
+    assert ren == {"genblk1.gen_b.genblk1.gen_y.r": "gen_b.gen_y.r",
+                   "genblk1.gen_c.r": "gen_c.r",
+                   "genblk1.genblk1.g2.r": "genblk1.g2.r",
+                   "genblk3.gen_q.r": "gen_q.r"}
+    # Two scopes that would merge into one name: neither is stripped.
+    assert formal_equiv._scope_renames(["genblk1.gen_x.a", "genblk2.gen_x.b"],
+                                       ["gen_x_a", "gen_x_b"]) == []
+    # The stripped scope already exists on this side: left alone.
+    assert formal_equiv._scope_renames(["gen_x.a", "genblk1.gen_x.b"], ["gen_x_b"]) == []
+    # The other side uses the wrapper's name itself: left alone.
+    assert formal_equiv._scope_renames(["genblk1.gen_x.a"], ["genblk1_gen_x_a"]) == []
+    # Two wires that would end up with one name: neither is renamed.
+    assert formal_equiv._scope_renames(["genblk1.g.h.r", "genblk1.g.genblk1.h.r"],
+                                       ["g_h_r"]) == []
 
 if __name__ == "__main__":
     sys.exit(pytest.main([str(Path(__file__)), "-v"]))
