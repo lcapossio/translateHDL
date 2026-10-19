@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT
+# translateHDL self-test: a ";" inside a string default faked a `MODE : string`
+# declaration, so MODE="+1" reached the integer generic as 1. Must never
+# PASS. Needs ghdl + yosys.
+version: 1
+name: semicolon_bad_parity
+description: numplus.v vs semicolon_bad.vhd with MODE="+1"
+
+golden:
+  language: verilog
+  top: numplus
+  sources: [numplus.v]
+
+candidate:
+  language: vhdl
+  std: "08"
+  top: numplus
+  sources: [semicolon_bad.vhd]
+
+formal:
+  enabled: true
+  engine: yosys
+  induct_depth: 2
+  modules:
+    - name: numplus
+      param_sets:
+        - {MODE: "+1"}

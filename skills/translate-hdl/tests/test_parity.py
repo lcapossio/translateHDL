@@ -398,6 +398,16 @@ def test_l4_counts_kept_hierarchy():
     assert res.rollup() == FAIL, res.items
 
 
+def test_l4_top_matches_by_exact_name():
+    # A kept child `L4case` used to be taken for the top `l4case`.
+    res = parity._run_layer(synth_compare.compare,
+                            str(ROOT / "tests" / "fixtures" / "l4kept" / "parity_case_bad.yml"),
+                            "compare")
+    if res.rollup() == SKIP:
+        pytest.skip("yosys not present")
+    assert res.rollup() == FAIL, res.items
+
+
 def test_l4_totals_add_kept_submodules():
     mods = {"top": {"num_cells": 1, "num_wires": 2, "num_cells_by_type": {"leaf": 2, "$and": 1}},
             "leaf": {"num_cells": 3, "num_wires": 4, "num_cells_by_type": {"$or": 3}}}
@@ -430,10 +440,11 @@ def test_unsafe_string_parameter_is_rejected(val):
 
 
 @pytest.mark.parametrize("val", ["1", "-3", "+1", "1_0", "1e1", "16#a#", ".5", "'1'", "",
-                                 "true", "False", "10_100"])
-def test_ambiguous_string_needs_a_string_generic(val):
-    # GHDL reads these by the generic's type (a number, a boolean); only a
-    # generic declared `string` takes them as written.
+                                 "true", "False", "10_100", "LF", "Run", "ADD"])
+def test_string_needs_a_string_generic(val):
+    # GHDL reads -g values by the generic's type (a number, a boolean, a
+    # character, an enum literal); only a generic declared `string` takes
+    # them as written.
     with pytest.raises(ValueError):
         languages.ghdl_generic_args({"MODE": val})
     with pytest.raises(ValueError):
@@ -445,21 +456,30 @@ def test_vhdl_string_generics(tmp_path):
     src = tmp_path / "e.vhd"
     src.write_text("library ieee; use ieee.std_logic_1164.all;\n"
                    "entity other is generic (Q : string := \"x\"); end;\n"
-                   "entity e is\n  generic (\n    A, B : string := \"1;2\"; -- C : string\n"
+                   "entity e is\n  generic (\n    A, B : string := \"1;2\"\"\"; -- C : string\n"
+                   "    NOTE : string := \"x; M : string;y\"; M : integer := 0;\n"
+                   "    K : character := ';'; P : integer := t'(1) /* ; R : string */;\n"
                    "    N : integer := f(1, 2);\n    S : string(1 to 3) := \"abc\";\n"
                    "    T : string\n  );\n  port (y : out std_logic);\nend;\n",
                    encoding="utf-8")
-    # A ";" inside a default splits that declaration: left out, which is
-    # only stricter. A constrained string is left out too.
-    assert languages.vhdl_string_generics([str(src)], "e") == {"t"}
-    assert languages.vhdl_string_generics([str(src)], "other") == {"q"}
-    assert languages.vhdl_string_generics([str(src)], "missing") == set()
+    # Literals and comments never read as declarations; a constrained string
+    # is left out (only stricter).
+    gens = languages.vhdl_string_generics
+    assert gens([str(src)], "e") == {"a", "b", "note", "t"}
+    assert gens([str(src)], "other") == {"q"}
+    assert gens([str(src)], "missing") == set()
+    # Anything not lexed with certainty, or a redeclared `string`: nothing.
+    for extra in ('constant c : string := "open', "\\ext\\", "subtype string is integer;"):
+        bad = tmp_path / "bad.vhd"
+        bad.write_text(src.read_text(encoding="utf-8") + extra + "\n", encoding="utf-8")
+        assert gens([str(bad)], "e") == set(), extra
 
 
 def test_string_parameter_is_never_coerced():
     cmds, suffix = languages.verilog_param_cmds("top", {"MODE": "ADD", "W": 3})
     assert cmds == ['chparam -set MODE "ADD" top', "chparam -set W 3 top"] and suffix == ""
-    assert languages.ghdl_generic_args({"MODE": "ADD", "W": 3}) == ["-gMODE=ADD", "-gW=3"]
+    assert languages.ghdl_generic_args({"MODE": "ADD", "W": 3},
+                                       {"mode"}) == ["-gMODE=ADD", "-gW=3"]
 
 
 def test_numeric_looking_string_parameter_never_passes():
@@ -472,9 +492,11 @@ def test_numeric_looking_string_parameter_never_passes():
                 str(STRPARAM / "parity_numplus_bad.yml")) in (FAIL, SKIP)
 
 
-def test_identifier_string_parameter_is_accepted():
-    for val in ("ADD", "_x", "RUN2", "a_1"):
-        languages.ghdl_generic_args({"MODE": val})
+def test_string_parameter_tricks_never_pass():
+    # A ";" in a string default faked `MODE : string`; the plain word "LF"
+    # reached a VHDL character generic as LF (10).
+    for bad in ("parity_semicolon_bad.yml", "parity_char_bad.yml"):
+        assert _run(formal_equiv.prove, str(STRPARAM / bad)) in (FAIL, SKIP), bad
 
 
 # --- unread submodule outputs (GHDL's dangling <inst>_<port> nets) ------------

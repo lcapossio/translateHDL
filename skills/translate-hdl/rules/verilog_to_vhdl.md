@@ -63,9 +63,12 @@ stay identical**.
 String params become `string` generics; manifests can set them directly
 (`param_sets: [{MODE: "ADD"}]`), no wrapper needed. A quoted value is always
 a string and an unquoted one an integer. GHDL reads `-gK=V` by the
-generic's type, so a string that is not a plain word (`"1"`, `"+1"`,
-`"10_100"`, `"16#a#"`, `"true"`) is accepted only when the VHDL top declares
-that generic as unconstrained `string`; otherwise it is rejected as ambiguous.
+generic's type (`"+1"` or `"10_100"` would become a number, `"true"` a
+boolean, `"LF"` a character, `"Run"` the enum literal `RUN`), so a string is
+accepted only when the VHDL top declares that generic as unconstrained
+`string`; otherwise it is rejected as ambiguous. A Verilog string parameter
+that the port turns into a VHDL enumeration needs a wrapper with a `string`
+generic to be set from the manifest.
 Verilog params that were themselves precomputed from reals (translation
 artifacts) can stay integer generics; note it in the interface contract.
 

@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT
+# translateHDL self-test: the plain word "LF" reached a VHDL character
+# generic as LF (10) and Verilog as string bits. Must never PASS. Needs ghdl
+# + yosys.
+version: 1
+name: char_bad_parity
+description: numchar.v vs char_bad.vhd with MODE="LF"
+
+golden:
+  language: verilog
+  top: numplus
+  sources: [numchar.v]
+
+candidate:
+  language: vhdl
+  std: "08"
+  top: numplus
+  sources: [char_bad.vhd]
+
+formal:
+  enabled: true
+  engine: yosys
+  induct_depth: 2
+  modules:
+    - name: numplus
+      param_sets:
+        - {MODE: "LF"}

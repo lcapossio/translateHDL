@@ -69,13 +69,52 @@ def _check_string_param(key: str, val: str) -> None:
                          "quotes, backslashes or whitespace")
 
 
-def _plain_word(val: str) -> bool:
-    # A word GHDL can only read as a string or an enumeration literal.
-    return (val[:1].isalpha() or val[:1] == "_") and val.lower() not in ("true", "false")
-
-
-def _strip_vhdl_comments(text: str) -> str:
-    return re.sub(r"/\*.*?\*/", " ", re.sub(r"--[^\n]*", "", text), flags=re.DOTALL)
+def _mask_vhdl(text: str) -> str | None:
+    # Drop comments and replace each string literal with "_" and each
+    # character literal with '_', so a ";" or "(" inside one is never read as
+    # syntax. None for anything this does not lex with certainty (an
+    # unterminated literal, extended identifiers, % string delimiters).
+    out: list[str] = []
+    prev = ""  # last non-blank character emitted
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        tok = c
+        if text.startswith("--", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            if j < 0:
+                return None
+            tok, i = " ", j + 2
+        elif c == '"':
+            j = i + 1
+            while True:
+                if j >= n or text[j] == "\n":
+                    return None
+                if text[j] == '"':
+                    if text.startswith('""', j):
+                        j += 2
+                        continue
+                    break
+                j += 1
+            tok, i = '"_"', j + 1
+        elif c == "'":
+            # A tick after a name or ")" is an attribute or qualifier.
+            if i + 2 < n and text[i + 2] == "'" and not (prev.isalnum() or prev in "_)"):
+                tok, i = "'_'", i + 3
+            else:
+                i += 1
+        elif c in "\\%":
+            return None
+        else:
+            i += 1
+        out.append(tok)
+        if not tok.isspace():
+            prev = tok[-1]
+    return "".join(out)
 
 
 def vhdl_string_generics(sources: list[str], top: str) -> set[str]:
@@ -84,9 +123,12 @@ def vhdl_string_generics(sources: list[str], top: str) -> set[str]:
     Anything this cannot read with certainty is left out, which only makes
     ghdl_generic_args stricter.
     """
-    text = _strip_vhdl_comments("\n".join(
+    text = _mask_vhdl("\n".join(
         Path(s).read_text(encoding="utf-8", errors="ignore") for s in sources))
-    ents = list(re.finditer(rf"\bentity\s+{re.escape(top)}\s+is\b", text, re.IGNORECASE))
+    # A source that declares its own `string` could change what the name means.
+    if text is None or re.search(r"\b(?:subtype|type|alias)\s+string\b", text, re.IGNORECASE):
+        return set()
+    ents =list(re.finditer(rf"\bentity\s+{re.escape(top)}\s+is\b", text, re.IGNORECASE))
     if len(ents) != 1:
         return set()
     gm = re.match(r"\s*generic\s*\(", text[ents[0].end():], re.IGNORECASE)
@@ -97,12 +139,14 @@ def vhdl_string_generics(sources: list[str], top: str) -> set[str]:
     while i < len(text) and depth:
         depth += {"(": 1, ")": -1}.get(text[i], 0)
         i += 1
-    if depth:
+    # The clause must end with ");" and be followed by the port clause or the
+    # end of the entity header, or the parenthesis count went wrong.
+    if depth or not re.match(r"\s*;\s*(?:port\b|begin\b|end\b)", text[i:], re.IGNORECASE):
         return set()
     names: set[str] = set()
     for decl in text[start:i - 1].split(";"):
-        m = re.fullmatch(r"\s*(?:constant\s+)?([\w\s,]+?)\s*:\s*(?:in\s+)?string\s*"
-                         r"(?::=\s*\"[^\"]*\"\s*)?", decl, re.IGNORECASE)
+        m = re.fullmatch(r'\s*(?:constant\s+)?([\w\s,]+?)\s*:\s*(?:in\s+)?string\s*'
+                         r'(?::=\s*"_"\s*)?', decl, re.IGNORECASE)
         if m:
             names.update(n.strip().lower() for n in m.group(1).split(","))
     return names
@@ -140,20 +184,20 @@ def ghdl_generic_args(params: dict | None,
                       string_generics: set[str] | None = None) -> list[str]:
     """`-g` overrides for ghdl; strings pass through unquoted (ghdl -gK=V).
 
-    GHDL reads -gK=V by the generic's type: "1", "+1", "1_0", "16#a#" become
-    numbers for a numeric generic and "true" a boolean, while Verilog gets a
-    string, so the two sides could elaborate different configurations. A
-    string that is not a plain word is accepted only for a generic declared
-    `string` (`string_generics`, lower-case names).
+    GHDL reads -gK=V by the generic's type ("1", "+1", "16#a#" become numbers,
+    "true" a boolean, "LF" a character, "Run" the enum literal RUN) while
+    Verilog always gets the string, so the two sides could elaborate
+    different configurations. A string is accepted only for a generic
+    declared unconstrained `string` (`string_generics`, lower-case names).
     """
     args = []
     for key, val in (params or {}).items():
         if is_string_param(val):
             _check_string_param(key, val)
-            if not _plain_word(val) and key.lower() not in (string_generics or set()):
-                raise ValueError(f"parameter {key}={val!r}: GHDL could read this as a number "
-                                 "or boolean; only a generic declared `string` may take it "
-                                 "(write numbers and booleans unquoted)")
+            if key.lower() not in (string_generics or set()):
+                raise ValueError(f"parameter {key}={val!r}: a string needs a VHDL generic "
+                                 "declared `string` (GHDL reads -g values by the generic's "
+                                 "type); write numbers and booleans unquoted")
             args.append(f"-g{key}={val}")
         else:
             args.append(f"-g{key}={_int_param(key, val)}")

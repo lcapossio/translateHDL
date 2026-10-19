@@ -64,18 +64,21 @@ def _stats(root: Path, side: dict, params: dict, tmp: Path, tag: str) -> dict:
         raise RuntimeError(f"yosys synth failed for {tag}: {tail}")
     data = json.loads(stats_path.read_text(encoding="utf-8"))
     mods = data.get("modules", {})
-    # Pick the top by name; dict order is not the hierarchy order.
-    top = next((v for k, v in mods.items()
-                if k.lstrip("\\").lower() == side["top"].lower()), None)
-    blackboxes = ({ln.strip().lstrip("\\").lower() for ln in
+    # Pick the top by name; dict order is not the hierarchy order. The exact
+    # name first; ignoring case (GHDL lower-cases VHDL names) only when that
+    # matches exactly one module, never a same-named child of another case.
+    # A port-only module is a blackbox stat leaves out: it counts as empty.
+    names = {k.lstrip("\\"): v for k, v in mods.items()}
+    blackboxes = ({ln.strip().lstrip("\\") for ln in
                    bb_path.read_text(encoding="utf-8").splitlines() if "/" not in ln}
                   if bb_path.exists() else set())
-    if top is None and side["top"].lower() in blackboxes:
-        top = {}  # port-only: no cells, no wires
-    if top is None:
-        raise RuntimeError(f"yosys stat for {tag}: top '{side['top']}' not among "
-                           f"{sorted(k.lstrip(chr(92)) for k in mods)}")
-    return _totals(top, {k.lstrip("\\"): v for k, v in mods.items()})
+    every = {**{b: {} for b in blackboxes if b}, **names}
+    folded = [k for k in every if k.lower() == side["top"].lower()]
+    key = side["top"] if side["top"] in every else (folded[0] if len(folded) == 1 else None)
+    if key is None:
+        raise RuntimeError(f"yosys stat for {tag}: top '{side['top']}' not found once among "
+                           f"{sorted(every)}")
+    return _totals(every[key], names)
 
 
 _STAT_KEYS = {"cells": "num_cells", "wires": "num_wires", "wire_bits": "num_wire_bits",
