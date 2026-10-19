@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: MIT
+# translateHDL self-test: string parameter (MODE="ADD") plus an integer one,
+# Verilog golden vs VHDL candidate (bad: wrong only for MODE="ADD"). Needs ghdl + yosys.
+version: 1
+name: strparam_bad_parity
+description: strparam.v vs strparam_bad.vhd with MODE="ADD"
+
+golden:
+  language: verilog
+  top: strparam
+  sources: [strparam.v]
+
+candidate:
+  language: vhdl
+  std: "08"
+  top: strparam
+  sources: [strparam_bad.vhd]
+
+interface:
+  top: strparam
+
+formal:
+  enabled: true
+  engine: yosys
+  induct_depth: 4
+  modules:
+    - name: strparam
+      param_sets:
+        - {MODE: "ADD", W: 3}
+
+synth:
+  enabled: true
+  tolerance_pct: 10
+  param_sets:
+    - {MODE: "ADD", W: 8}

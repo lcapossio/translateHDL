@@ -52,6 +52,7 @@ formal:
       param_sets:
         - {}                 # default params
         # - {WIDTH: 16, MODE: 1}
+        # - {PHY: "RGMII"}   # string parameter/generic (no quotes/spaces inside)
 
     # Record-flattened interface? Use a wrapper in the GOLDEN side's language
     # (see rules/interface_contract.md). Example:

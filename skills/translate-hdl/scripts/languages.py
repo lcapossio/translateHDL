@@ -13,7 +13,7 @@ Each Language knows how to:
 * ``simulate_vcd``   — same, but also emit a VCD at a chosen path (Layer 3 wave)
 * ``lint``           — analyze/elaborate the sources clean (Layer 1)
 * ``yosys_read``     — yield Yosys commands that leave ``top`` loaded as the
-                       current/whole design, applying integer parameters
+                       current/whole design, applying integer or string parameters
                        (Layers 2 & 4: formal SEC and synth-stat)
 * ``yosys_read_formal`` — same, but preserving assertions and assumptions as
                        ``$assert``/``$assume`` cells (Layer 2b: property
@@ -51,6 +51,49 @@ def yosys_path(path: str | Path) -> str:
     """
     text = Path(path).as_posix()
     return f'"{text}"' if any(c.isspace() for c in text) else text
+
+
+def is_string_param(val) -> bool:
+    """A manifest parameter value that is a string, not a (quoted) integer."""
+    return isinstance(val, str) and not val.strip().lstrip("-").isdigit()
+
+
+def _check_string_param(key: str, val: str) -> None:
+    if '"' in val or "\\" in val or any(c.isspace() for c in val):
+        raise ValueError(f"parameter {key}={val!r}: string values may not contain "
+                         "quotes, backslashes or whitespace")
+
+
+def verilog_param_cmds(top: str, params: dict | None) -> tuple[list[str], str]:
+    """(commands before `hierarchy`, `-chparam` suffix for `hierarchy`).
+
+    `hierarchy -chparam` only decodes numbers, so when any value is a string
+    every parameter is set with `chparam -set` on the already-read top instead
+    (setting them all in one place keeps a later re-derive from dropping one).
+    """
+    params = params or {}
+    if not any(is_string_param(v) for v in params.values()):
+        return [], "".join(f" -chparam {k} {int(v)}" for k, v in params.items())
+    cmds = []
+    for key, val in params.items():
+        if is_string_param(val):
+            _check_string_param(key, val)
+            cmds.append(f'chparam -set {key} "{val}" {top}')
+        else:
+            cmds.append(f"chparam -set {key} {int(val)} {top}")
+    return cmds, ""
+
+
+def ghdl_generic_args(params: dict | None) -> list[str]:
+    """`-g` overrides for ghdl; strings pass through unquoted (ghdl -gK=V)."""
+    args = []
+    for key, val in (params or {}).items():
+        if is_string_param(val):
+            _check_string_param(key, val)
+            args.append(f"-g{key}={val}")
+        else:
+            args.append(f"-g{key}={int(val)}")
+    return args
 
 
 class Language:
@@ -110,10 +153,8 @@ class Verilog(Language):
     def yosys_read(self, root, top, sources, *, params=None, std="2001", workdir=None) -> list[str]:
         require("yosys")
         cmds = ["read_verilog " + " ".join(yosys_path(s) for s in sources)]
-        chparam = ""
-        for key, val in (params or {}).items():
-            chparam += f" -chparam {key} {int(val)}"
-        cmds.append(f"hierarchy -check -top {top}{chparam}")
+        pre, chparam = verilog_param_cmds(top, params)
+        cmds += [*pre, f"hierarchy -check -top {top}{chparam}"]
         return cmds
 
     def yosys_read_formal(self, root, top, sources, *, props=None, params=None,
@@ -126,8 +167,9 @@ class Verilog(Language):
         # to use for both the RTL and the property harness.
         require("yosys")
         files = " ".join(yosys_path(s) for s in [*sources, *(props or [])])
-        chparam = "".join(f" -chparam {k} {int(v)}" for k, v in (params or {}).items())
-        return [f"read_verilog -sv -formal {files}", f"hierarchy -check -top {top}{chparam}"]
+        pre, chparam = verilog_param_cmds(top, params)
+        return [f"read_verilog -sv -formal {files}", *pre,
+                f"hierarchy -check -top {top}{chparam}"]
 
 
 class Vhdl(Language):
@@ -176,9 +218,7 @@ class Vhdl(Language):
         """Emit a Verilog netlist for `top` via ghdl --synth (VHDL->Yosys bridge)."""
         require("ghdl")
         self._analyze(root, sources, std)
-        gen = []
-        for key, val in (params or {}).items():
-            gen += ["-g" + f"{key}={int(val)}"]
+        gen = ghdl_generic_args(params)
         with out.open("w", encoding="utf-8") as handle:
             print(f"+ ghdl --synth --out=verilog {top} > {out}", flush=True)
             subprocess.run(
@@ -211,7 +251,7 @@ class Vhdl(Language):
         # everything after `-e` is read as a unit name. This mirrors the option
         # order of the `ghdl --synth` call in netlist() above, which is the one
         # shape proven to work against the pinned toolchain.
-        gen = "".join(f" -g{k}={int(v)}" for k, v in (params or {}).items())
+        gen = "".join(" " + g for g in ghdl_generic_args(params))
         return [f"ghdl --std={std} -fsynopsys -fpsl{gen} {files} -e {top}",
                 f"hierarchy -check -top {top}"]
 

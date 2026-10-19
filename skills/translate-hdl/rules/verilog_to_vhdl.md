@@ -60,6 +60,8 @@ stay identical**.
 ## 4. Parameters → generics
 
 `parameter` → `generic` with matching name/default. Integer params map directly.
+String params become `string` generics; manifests can set them directly
+(`param_sets: [{MODE: "ADD"}]`), no wrapper needed.
 Verilog params that were themselves precomputed from reals (translation
 artifacts) can stay integer generics; note it in the interface contract.
 

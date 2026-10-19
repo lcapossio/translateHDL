@@ -40,8 +40,8 @@ def _yosys_check(root: Path, top: str, sources: list[str], params: dict | None) 
     # as_posix: yosys reads a backslash as an escape, so a Windows path must be
     # forward-slashed before it reaches read_verilog.
     cmds = ["read_verilog " + " ".join(Path(s).as_posix() for s in sources)]
-    chparam = "".join(f" -chparam {k} {int(v)}" for k, v in (params or {}).items())
-    cmds += [f"hierarchy -check -top {top}{chparam}", "proc", "check"]
+    pre, chparam = languages.verilog_param_cmds(top, params)
+    cmds += [*pre, f"hierarchy -check -top {top}{chparam}", "proc", "check"]
     _, out = run_output([tool("yosys"), "-"], root, input_text="\n".join(cmds) + "\n")
     m = re.search(r"Found and reported (\d+) problems", out)
     if m:

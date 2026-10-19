@@ -385,5 +385,28 @@ def test_l4_counts_the_flattened_top():
                for item in res.items), res.items
 
 
+STRPARAM = ROOT / "tests" / "fixtures" / "strparam"
+
+
+def test_string_parameter_good_passes_formal_and_synth():
+    # MODE="ADD" is not the default: it must reach `chparam -set` on the
+    # Verilog side and `-gMODE=ADD` on the GHDL side.
+    for fn in (formal_equiv.prove, synth_compare.compare):
+        assert _run(fn, str(STRPARAM / "parity_good.yml")) in (PASS, SKIP)
+
+
+def test_string_parameter_reaches_both_sides():
+    # The bad twin differs from the golden only when MODE="ADD". If either side
+    # fell back to the "XOR" default the two would agree and this would PASS.
+    assert _run(formal_equiv.prove, str(STRPARAM / "parity_bad.yml")) in (FAIL, SKIP)
+
+
+@pytest.mark.parametrize("val", ['A"B', "A B", "A\\B"])
+def test_unsafe_string_parameter_is_rejected(val):
+    import languages
+    with pytest.raises(ValueError):
+        languages.verilog_param_cmds("top", {"MODE": val})
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([str(Path(__file__)), "-v"]))
