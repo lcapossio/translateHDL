@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT
+# translateHDL self-test: character literals after "to" were read as
+# attribute ticks, so a string default faked `MODE : string`. Must never
+# PASS. Needs ghdl + yosys.
+version: 1
+name: charrange_bad_parity
+description: numplus.v vs charrange_bad.vhd with MODE="+1"
+
+golden:
+  language: verilog
+  top: numplus
+  sources: [numplus.v]
+
+candidate:
+  language: vhdl
+  std: "08"
+  top: numplus
+  sources: [charrange_bad.vhd]
+
+formal:
+  enabled: true
+  engine: yosys
+  induct_depth: 2
+  modules:
+    - name: numplus
+      param_sets:
+        - {MODE: "+1"}

@@ -69,6 +69,35 @@ def _check_string_param(key: str, val: str) -> None:
                          "quotes, backslashes or whitespace")
 
 
+_VHDL_RESERVED = frozenset("""
+abs access after alias all and architecture array assert assume assume_guarantee
+attribute begin block body buffer bus case component configuration constant
+context cover default disconnect downto else elsif end entity exit fairness file
+for force function generate generic group guarded if impure in inertial inout is
+label library linkage literal loop map mod nand new next nor not null of on open
+or others out package parameter port postponed procedure process property
+protected pure range record register reject release rem report restrict
+restrict_guarantee return rol ror select sequence severity signal shared sla sll
+sra srl strong subtype then to transport type unaffected units until use
+variable vmode vprop vunit wait when while with xnor xor
+""".split())
+
+
+def _last_word(out: list[str]) -> str | None:
+    # The identifier (or number) that `out` ends with, blanks skipped; None
+    # if it runs past the look-back limit.
+    k = len(out) - 1
+    while k >= 0 and out[k].isspace():
+        k -= 1
+    chars: list[str] = []
+    while k >= 0 and len(out[k]) == 1 and (out[k].isalnum() or out[k] == "_"):
+        chars.append(out[k])
+        k -= 1
+        if len(chars) > 256:
+            return None
+    return "".join(reversed(chars))
+
+
 def _mask_vhdl(text: str) -> str | None:
     # Drop comments and replace each string literal with "_" and each
     # character literal with '_', so a ";" or "(" inside one is never read as
@@ -102,9 +131,20 @@ def _mask_vhdl(text: str) -> str | None:
                 j += 1
             tok, i = '"_"', j + 1
         elif c == "'":
-            # A tick after a name or ")" is an attribute or qualifier.
-            if i + 2 < n and text[i + 2] == "'" and not (prev.isalnum() or prev in "_)"):
+            # A tick after a name, ")", "]" or a literal is an attribute or a
+            # qualifier; after a reserved word ("to", "else") or an operator
+            # it opens a character literal.
+            if prev.isalnum() or prev == "_":
+                word = _last_word(out)
+                if word is None:
+                    return None
+                name = word.lower() not in _VHDL_RESERVED
+            else:
+                name = prev in ')]"'
+            if not name and i + 2 < n and text[i + 2] == "'":
                 tok, i = "'_'", i + 3
+            elif not name:
+                return None  # neither a tick nor a character literal
             else:
                 i += 1
         elif c in "\\%":

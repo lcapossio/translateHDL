@@ -468,6 +468,14 @@ def test_vhdl_string_generics(tmp_path):
     assert gens([str(src)], "e") == {"a", "b", "note", "t"}
     assert gens([str(src)], "other") == {"q"}
     assert gens([str(src)], "missing") == set()
+    # A tick after a reserved word opens a character literal; after a name
+    # it is an attribute tick or a qualifier.
+    mask = languages._mask_vhdl
+    assert mask("""c : character range '!' to '"' := '"'; s'length; t'('a')""") == (
+        """c : character range '_' to '_' := '_'; s'length; t'('_')""")
+    assert mask("y <= a when b else 'z'; x'range") == "y <= a when b else '_'; x'range"
+    # A tick that is neither: give up.
+    assert mask("a := + 'b;") is None
     # Anything not lexed with certainty, or a redeclared `string`: nothing.
     for extra in ('constant c : string := "open', "\\ext\\", "subtype string is integer;"):
         bad = tmp_path / "bad.vhd"
@@ -495,7 +503,7 @@ def test_numeric_looking_string_parameter_never_passes():
 def test_string_parameter_tricks_never_pass():
     # A ";" in a string default faked `MODE : string`; the plain word "LF"
     # reached a VHDL character generic as LF (10).
-    for bad in ("parity_semicolon_bad.yml", "parity_char_bad.yml"):
+    for bad in ("parity_semicolon_bad.yml", "parity_char_bad.yml", "parity_charrange_bad.yml"):
         assert _run(formal_equiv.prove, str(STRPARAM / bad)) in (FAIL, SKIP), bad
 
 
