@@ -38,6 +38,20 @@ pair up in ``equiv_make``. Without that, state inside generate blocks stays
 unpaired and gets independent free initial values on each side. A wrong pairing
 can only add unprovable points, never hide a divergence.
 
+Unescaping can make two wires want the same name. GHDL declares a parent-level
+net ``<inst>_<port>`` for every instance output, and leaves it undriven when
+the parent never reads that output. After ``flatten`` it collides with the
+flattened port wire ``<inst>.<port>``. Yosys keeps the plain name for the
+parent net and gives the flattened wire a ``_1`` suffix, so a register behind
+an unread output pairs against an undriven net. When both colliding names need
+unescaping (one hierarchy level further down), Yosys 0.63 asserts instead. A
+pre-pass therefore resolves every collision before ``rename -unescape``: the
+deepest name (most ``.`` separators, i.e. the wire inside the module that owns
+the port) keeps it, top-level ports are never demoted, and the losers get
+private ``$`` names that ``equiv_make`` ignores. The same rule runs on both
+sides. Demoting a name only drops a pairing point, so it cannot hide a
+divergence either; outputs are always compared.
+
 Interface note: ``equiv_make`` matches ports by name. When the two sides share
 port names (faithful leaf translations, and Verilog<->VHDL without records) this
 is automatic. For record-flattened interfaces whose names differ, supply a
@@ -87,21 +101,94 @@ def _read_cmds(root: Path, side: dict, top: str, params: dict, tmp: Path,
 CLOCK_MODELS = ("clk2fflogic", "global")
 
 
-def _side_prep(cmds: list[str], top: str, name: str, clock_model: str) -> list[str]:
+def _normalize(cmds: list[str], top: str, clock_model: str) -> list[str]:
+    # Everything _side_prep does before renaming. Shared with the name pre-pass
+    # so the names it lists are exactly the ones `rename -unescape` will see.
+    clocks = "clk2fflogic" if clock_model == "clk2fflogic" else "async2sync"
+    return ["design -reset", *cmds, f"hierarchy -top {top}",
+            "proc", "flatten", "memory_map", clocks]
+
+
+def _unescaped(name: str) -> str:
+    # What `rename -unescape` (Yosys 0.63) turns a public name into: every
+    # character outside [A-Za-z0-9_] becomes `_`, and a leading digit gets `_`.
+    out = re.sub(r"[^A-Za-z0-9_]", "_", name)
+    return "_" + out if out[:1].isdigit() else out
+
+
+# Names a yosys script cannot pass to `rename` verbatim.
+_UNSAFE_NAME = re.compile(r'[\s;#"\\]')
+
+
+def _collision_renames(wires: list[str], ports: set[str]) -> list[tuple[str, str]]:
+    """Renames that leave no two public wires with the same unescaped name.
+
+    Per group of wires that unescape to one name, the winner is a top-level port
+    if there is one, else the deepest name (most `.`), ties broken by name. The
+    others are renamed to private `$` names, which `equiv_make` does not pair.
+    A group with two ports, or a loser whose name cannot be passed to `rename`,
+    is left to Yosys as before.
+    """
+    groups: dict[str, list[str]] = {}
+    for w in sorted(set(wires)):
+        groups.setdefault(_unescaped(w), []).append(w)
+    renames: list[tuple[str, str]] = []
+    for target in sorted(groups):
+        names = groups[target]
+        if len(names) < 2 or sum(n in ports for n in names) > 1:
+            continue
+        winner = max(names, key=lambda n: (n in ports, n.count(".")))
+        losers = [n for n in names if n != winner]
+        if any(_UNSAFE_NAME.search(n) for n in losers):
+            continue
+        renames += [(n, f"$translatehdl$alias${len(renames) + i}")
+                    for i, n in enumerate(losers)]
+    return renames
+
+
+def _name_prepass(root: Path, cmds: list[str], top: str, clock_model: str,
+                  tmp: Path, tag: str) -> list[tuple[str, str]]:
+    # List the public wires and ports of the normalized side, then compute the
+    # collision renames. On any failure return [] and let the main script report.
+    wf, pf = tmp / f"{tag}_wires.txt", tmp / f"{tag}_ports.txt"
+    script = "\n".join([*_normalize(cmds, top, clock_model),
+                        f"tee -q -o {wf.as_posix()} select -list w:*",
+                        f"tee -q -o {pf.as_posix()} select -list x:*"]) + "\n"
+    run_output([tool("yosys"), "-q", "-"], root, input_text=script)
+    if not (wf.exists() and pf.exists()):
+        return []
+
+    def names(path: Path) -> list[str]:
+        out = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            mod, _, name = line.strip().partition("/")
+            # Private names start with `$`; `select -list` strips the `\` of
+            # public ones.
+            if mod == top and name and not name.startswith("$"):
+                out.append(name)
+        return out
+
+    return _collision_renames(names(wf), set(names(pf)))
+
+
+def _side_prep(cmds: list[str], top: str, name: str, clock_model: str,
+               renames: list[tuple[str, str]] | None = None) -> list[str]:
     # Read one side and normalize it for SAT-based equivalence:
     #   memory_map       -> turn ROM/RAM ($mem) into logic the solver can reason about
     #   clk2fflogic      -> clocks/async resets become plain inputs on one global
     #                       step, so clock-domain and edge assignment is compared
     #   async2sync       -> (clock_model: global) async resets made synchronous;
     #                       every flop then steps together and clocks are ignored
+    #   renames          -> from _name_prepass: demote collision losers so no two
+    #                       wires unescape to the same name
     #   rename -unescape -> `gen.mem` (Verilog front end) and `gen_mem` (GHDL)
     #                       become the same name, so equiv_make pairs that state
     # All transforms are applied identically to gold and gate, so the comparison
     # stays faithful; each is a no-op when its feature is absent.
-    clocks = "clk2fflogic" if clock_model == "clk2fflogic" else "async2sync"
+    demote = ([f"cd {top}", *(f"rename {old} {new}" for old, new in renames), "cd .."]
+              if renames else [])
     return [
-        "design -reset", *cmds, f"hierarchy -top {top}",
-        "proc", "flatten", "memory_map", clocks, "rename -unescape", "opt -full",
+        *_normalize(cmds, top, clock_model), *demote, "rename -unescape", "opt -full",
         f"rename {top} {name}", f"design -stash {name}",
     ]
 
@@ -115,10 +202,12 @@ def _combine() -> list[str]:
 
 
 def _yosys_equiv_script(gold_cmds: list[str], gate_cmds: list[str], gold_top: str,
-                        gate_top: str, induct_depth: int, clock_model: str) -> str:
+                        gate_top: str, induct_depth: int, clock_model: str,
+                        gold_renames: list | None = None,
+                        gate_renames: list | None = None) -> str:
     return "\n".join([
-        *_side_prep(gold_cmds, gold_top, "gold", clock_model),
-        *_side_prep(gate_cmds, gate_top, "gate", clock_model),
+        *_side_prep(gold_cmds, gold_top, "gold", clock_model, gold_renames),
+        *_side_prep(gate_cmds, gate_top, "gate", clock_model, gate_renames),
         *_combine(),
         "equiv_make gold gate equiv",
         "hierarchy -top equiv",
@@ -135,15 +224,17 @@ def _yosys_equiv_script(gold_cmds: list[str], gate_cmds: list[str], gold_top: st
 
 
 def _bounded_miter_script(gold_cmds: list[str], gate_cmds: list[str], gold_top: str,
-                          gate_top: str, depth: int, clock_model: str) -> str:
+                          gate_top: str, depth: int, clock_model: str,
+                          gold_renames: list | None = None,
+                          gate_renames: list | None = None) -> str:
     # Bounded equivalence: prove no input sequence makes the designs differ within
     # `depth` cycles of reset. Not a full proof, but it tells "proof limitation"
     # (induction can't close, but no divergence exists) apart from a real bug
     # (a concrete counterexample trace). -show-inputs/-show-public expose the
     # per-cycle stimulus + the `trigger` wire so a counterexample is parseable.
     return "\n".join([
-        *_side_prep(gold_cmds, gold_top, "gold", clock_model),
-        *_side_prep(gate_cmds, gate_top, "gate", clock_model),
+        *_side_prep(gold_cmds, gold_top, "gold", clock_model, gold_renames),
+        *_side_prep(gate_cmds, gate_top, "gate", clock_model, gate_renames),
         *_combine(),
         "miter -equiv -make_assert -flatten gold gate miter",
         "hierarchy -top miter",
@@ -213,7 +304,11 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
                  bounded_depth: int, clock_model: str) -> tuple[str, str]:
     gold = _read_cmds(root, man["golden"], gold_top, gparams, tmp, wrapper)
     gate = _read_cmds(root, man["candidate"], gate_top, cparams, tmp, None)
-    script = _yosys_equiv_script(gold, gate, gold_top, gate_top, induct_depth, clock_model)
+    # Same collision rule on both sides (see the module docstring).
+    gold_ren = _name_prepass(root, gold, gold_top, clock_model, tmp, "gold")
+    gate_ren = _name_prepass(root, gate, gate_top, clock_model, tmp, "gate")
+    script = _yosys_equiv_script(gold, gate, gold_top, gate_top, induct_depth, clock_model,
+                                 gold_ren, gate_ren)
     # Decide on OUTPUT, not exit code: equiv_status prints a definitive summary
     # and some yosys builds (yowasp) do not propagate a non-zero exit on assert
     # failure, so an exit-code-only check could mistake "not equivalent" for PASS.
@@ -232,7 +327,8 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
     # value when the manifest does not set bounded_depth, so the verdict carries
     # actionable info without extra configuration.
     probe_depth = bounded_depth if bounded_depth > 0 else _CE_PROBE_DEPTH
-    bscript = _bounded_miter_script(gold, gate, gold_top, gate_top, probe_depth, clock_model)
+    bscript = _bounded_miter_script(gold, gate, gold_top, gate_top, probe_depth, clock_model,
+                                    gold_ren, gate_ren)
     _, bout = run_output([tool("yosys"), "-"], root, input_text=bscript)
     ce = _extract_ce(bout)
     if ce is not None:

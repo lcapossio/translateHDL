@@ -408,5 +408,39 @@ def test_unsafe_string_parameter_is_rejected(val):
         languages.verilog_param_cmds("top", {"MODE": val})
 
 
+# --- unread submodule outputs (GHDL's dangling <inst>_<port> nets) ------------
+PORTNETS = ROOT / "tests" / "fixtures" / "portnets"
+
+
+def test_unread_submodule_output_still_pairs():
+    # pn_mid never reads pn_leaf's cnt output. GHDL declares an undriven net
+    # u_l_cnt for it, and `rename -unescape` used to hand that net the name of
+    # the flattened register u_l.cnt: the register paired against nothing and
+    # this equivalent design FAILed with 5 unproven cells.
+    assert _run(formal_equiv.prove, str(PORTNETS / "parity_mid.yml")) in (PASS, SKIP)
+
+
+def test_colliding_unescaped_names_do_not_crash_yosys():
+    # One level further down (pn_top) both colliding names need unescaping
+    # (u_m.u_l_cnt, u_m.u_l.cnt) and Yosys 0.63 asserted in `rename -unescape`.
+    assert _run(formal_equiv.prove, str(PORTNETS / "parity_top.yml")) in (PASS, SKIP)
+
+
+def test_collision_fix_still_catches_a_divergence():
+    # The collision renames may only drop pairing points, never hide a bug.
+    assert _run(formal_equiv.prove, str(PORTNETS / "parity_top_bad.yml")) in (FAIL, SKIP)
+
+
+def test_collision_renames_rule():
+    # Deepest name wins, a top-level port always wins, losers go private.
+    ren = dict(formal_equiv._collision_renames(
+        ["u_l_cnt", "u_l.cnt", "u_m.u_l_q", "u_m.u_l.q", "u_q", "u.q", "solo"], {"u_q"}))
+    assert set(ren) == {"u_l_cnt", "u_m.u_l_q", "u.q"}
+    assert all(new.startswith("$") for new in ren.values())
+    assert len(set(ren.values())) == len(ren)
+    # Two ports in one group are left to Yosys untouched.
+    assert formal_equiv._collision_renames(["a.b", "a_b"], {"a.b", "a_b"}) == []
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([str(Path(__file__)), "-v"]))
