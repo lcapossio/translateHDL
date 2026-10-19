@@ -108,7 +108,9 @@ Verdict exit codes: `0` PASS · `1` FAIL (divergence) · `77` BOUNDED
 
 **Certainty:** L2 PASS means *formally proven equivalent* — a closed
 `equiv_induct` proof is unbounded, not a sample. **L2 BOUNDED** means induction
-didn't close but no counterexample was found within `bounded_depth` cycles
+didn't close but no counterexample was found within `bounded_depth` solver steps
+(two per clock edge under the default `clk2fflogic` clock model, which also
+makes L2 catch registers placed on the wrong clock or edge)
 (strong evidence, not a full proof — usually an encoding/reachability limit, see
 [skills/translate-hdl/examples/spwlink](skills/translate-hdl/examples/spwlink/parity.yml)). The other layers are the safety
 net and the only evidence for code formal can't reach (testbenches,

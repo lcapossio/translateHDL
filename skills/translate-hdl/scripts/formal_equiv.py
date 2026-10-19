@@ -21,6 +21,23 @@ Engines
 Bringing each side into Yosys goes through the language registry: Verilog reads
 natively; VHDL is converted to a Verilog netlist via ``ghdl --synth``.
 
+Clock model
+-----------
+``formal.clock_model`` (default ``clk2fflogic``) controls how clocks reach the
+solver. ``clk2fflogic`` turns every clock and async reset into an ordinary
+input sampled on one global step, so the proof covers every interleaving of
+every clock and a register moved to the wrong clock, edge, or reset domain is
+a divergence. One clock edge then costs two solver steps, so ``induct_depth``
+and ``bounded_depth`` count half as many clock cycles. ``global`` (the old
+behaviour: ``async2sync`` and all flops on one implicit clock) is cheaper but
+does NOT check clock-domain or edge assignment; its verdicts say so.
+
+Both sides are also ``rename -unescape``d after flattening, so hierarchical
+names (``gen_x.mem`` from Yosys' Verilog front end, ``gen_x_mem`` from GHDL)
+pair up in ``equiv_make``. Without that, state inside generate blocks stays
+unpaired and gets independent free initial values on each side. A wrong pairing
+can only add unprovable points, never hide a divergence.
+
 Interface note: ``equiv_make`` matches ports by name. When the two sides share
 port names (faithful leaf translations, and Verilog<->VHDL without records) this
 is automatic. For record-flattened interfaces whose names differ, supply a
@@ -67,15 +84,24 @@ def _read_cmds(root: Path, side: dict, top: str, params: dict, tmp: Path,
     return lang.yosys_read(root, top, sources, params=params, std=std, workdir=tmp)
 
 
-def _side_prep(cmds: list[str], top: str, name: str) -> list[str]:
+CLOCK_MODELS = ("clk2fflogic", "global")
+
+
+def _side_prep(cmds: list[str], top: str, name: str, clock_model: str) -> list[str]:
     # Read one side and normalize it for SAT-based equivalence:
-    #   memory_map  -> turn ROM/RAM ($mem) into logic the solver can reason about
-    #   async2sync  -> convert async-reset FFs ($adff) to a synchronous form
-    # Both transforms are applied identically to gold and gate, so the comparison
-    # stays faithful; both are no-ops when the feature is absent.
+    #   memory_map       -> turn ROM/RAM ($mem) into logic the solver can reason about
+    #   clk2fflogic      -> clocks/async resets become plain inputs on one global
+    #                       step, so clock-domain and edge assignment is compared
+    #   async2sync       -> (clock_model: global) async resets made synchronous;
+    #                       every flop then steps together and clocks are ignored
+    #   rename -unescape -> `gen.mem` (Verilog front end) and `gen_mem` (GHDL)
+    #                       become the same name, so equiv_make pairs that state
+    # All transforms are applied identically to gold and gate, so the comparison
+    # stays faithful; each is a no-op when its feature is absent.
+    clocks = "clk2fflogic" if clock_model == "clk2fflogic" else "async2sync"
     return [
         "design -reset", *cmds, f"hierarchy -top {top}",
-        "proc", "flatten", "memory_map", "async2sync", "opt -full",
+        "proc", "flatten", "memory_map", clocks, "rename -unescape", "opt -full",
         f"rename {top} {name}", f"design -stash {name}",
     ]
 
@@ -89,10 +115,10 @@ def _combine() -> list[str]:
 
 
 def _yosys_equiv_script(gold_cmds: list[str], gate_cmds: list[str], gold_top: str,
-                        gate_top: str, induct_depth: int) -> str:
+                        gate_top: str, induct_depth: int, clock_model: str) -> str:
     return "\n".join([
-        *_side_prep(gold_cmds, gold_top, "gold"),
-        *_side_prep(gate_cmds, gate_top, "gate"),
+        *_side_prep(gold_cmds, gold_top, "gold", clock_model),
+        *_side_prep(gate_cmds, gate_top, "gate", clock_model),
         *_combine(),
         "equiv_make gold gate equiv",
         "hierarchy -top equiv",
@@ -109,15 +135,15 @@ def _yosys_equiv_script(gold_cmds: list[str], gate_cmds: list[str], gold_top: st
 
 
 def _bounded_miter_script(gold_cmds: list[str], gate_cmds: list[str], gold_top: str,
-                          gate_top: str, depth: int) -> str:
+                          gate_top: str, depth: int, clock_model: str) -> str:
     # Bounded equivalence: prove no input sequence makes the designs differ within
     # `depth` cycles of reset. Not a full proof, but it tells "proof limitation"
     # (induction can't close, but no divergence exists) apart from a real bug
     # (a concrete counterexample trace). -show-inputs/-show-public expose the
     # per-cycle stimulus + the `trigger` wire so a counterexample is parseable.
     return "\n".join([
-        *_side_prep(gold_cmds, gold_top, "gold"),
-        *_side_prep(gate_cmds, gate_top, "gate"),
+        *_side_prep(gold_cmds, gold_top, "gold", clock_model),
+        *_side_prep(gate_cmds, gate_top, "gate", clock_model),
         *_combine(),
         "miter -equiv -make_assert -flatten gold gate miter",
         "hierarchy -top miter",
@@ -128,7 +154,15 @@ def _bounded_miter_script(gold_cmds: list[str], gate_cmds: list[str], gold_top: 
 
 # Default depth for the automatic counterexample probe when the manifest does
 # not set formal.bounded_depth. Small + fast; long enough to catch shallow bugs.
-_CE_PROBE_DEPTH = 20
+# Solver steps, not clock cycles: under clk2fflogic one clock edge is two steps.
+_CE_PROBE_DEPTH = 40
+
+
+def _steps_note(steps: int, clock_model: str) -> str:
+    # Under clk2fflogic each clock edge is a low step plus a high step.
+    if clock_model == "clk2fflogic":
+        return f"= {steps // 2} clock edges under clk2fflogic"
+    return f"= {steps} cycles of the single global clock"
 
 
 def _extract_ce(out: str) -> dict | None:
@@ -176,10 +210,10 @@ def _format_ce(ce: dict) -> str:
 def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
                  gparams: dict, cparams: dict, tmp: Path,
                  wrapper: str | None, induct_depth: int,
-                 bounded_depth: int) -> tuple[str, str]:
+                 bounded_depth: int, clock_model: str) -> tuple[str, str]:
     gold = _read_cmds(root, man["golden"], gold_top, gparams, tmp, wrapper)
     gate = _read_cmds(root, man["candidate"], gate_top, cparams, tmp, None)
-    script = _yosys_equiv_script(gold, gate, gold_top, gate_top, induct_depth)
+    script = _yosys_equiv_script(gold, gate, gold_top, gate_top, induct_depth, clock_model)
     # Decide on OUTPUT, not exit code: equiv_status prints a definitive summary
     # and some yosys builds (yowasp) do not propagate a non-zero exit on assert
     # failure, so an exit-code-only check could mistake "not equivalent" for PASS.
@@ -198,7 +232,7 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
     # value when the manifest does not set bounded_depth, so the verdict carries
     # actionable info without extra configuration.
     probe_depth = bounded_depth if bounded_depth > 0 else _CE_PROBE_DEPTH
-    bscript = _bounded_miter_script(gold, gate, gold_top, gate_top, probe_depth)
+    bscript = _bounded_miter_script(gold, gate, gold_top, gate_top, probe_depth, clock_model)
     _, bout = run_output([tool("yosys"), "-"], root, input_text=bscript)
     ce = _extract_ce(bout)
     if ce is not None:
@@ -206,12 +240,18 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
     if "no model found" in bout:
         if bounded_depth > 0:
             return BOUNDED, (f"{n} cell(s) not inductively closed, but bounded-equivalent "
-                             f"for {bounded_depth} cycles from reset (no counterexample); "
+                             f"for {bounded_depth} solver steps from reset "
+                             f"({_steps_note(bounded_depth, clock_model)}; no counterexample); "
                              f"full proof needs a stronger engine")
         return FAIL, (f"{n} unproven $equiv cell(s); no shallow counterexample within "
-                      f"{probe_depth} cycles (likely a proof limitation, not a bug). "
+                      f"{probe_depth} solver steps (likely a proof limitation, not a bug). "
                       f"Set formal.bounded_depth to claim BOUNDED.")
     return FAIL, f"equiv_status: {n} unproven and bounded check inconclusive"
+
+
+def _yosys_has_unescape(root: Path) -> bool:
+    _, out = run_output([tool("yosys"), "-h", "rename"], root)
+    return "-unescape" in out
 
 
 def _prove_eqy(root: Path, man: dict, module: str, params: dict, tmp: Path) -> tuple[str, str]:
@@ -254,6 +294,12 @@ def prove(manifest_path: str) -> LayerResult:
     engine = spec.get("engine", "yosys")
     induct_depth = int(spec.get("induct_depth", 20))
     bounded_depth = int(spec.get("bounded_depth", 0))
+    clock_model = str(spec.get("clock_model", "clk2fflogic")).lower()
+    if clock_model not in CLOCK_MODELS:
+        res.status = FAIL
+        res.detail = (f"formal.clock_model must be one of {', '.join(CLOCK_MODELS)}, "
+                      f"got {clock_model!r}")
+        return res
     # Tool availability up front so we SKIP cleanly rather than half-run.
     needs = {"yosys"}
     if "vhdl" in (man["golden"]["language"].lower(), man["candidate"]["language"].lower()):
@@ -263,6 +309,10 @@ def prove(manifest_path: str) -> LayerResult:
     missing = [t for t in needs if not have(t)]
     if missing:
         raise ToolMissing(missing)
+    if engine == "yosys" and not _yosys_has_unescape(root):
+        # Without it, generate-scope state silently stays unpaired. Refuse to
+        # run (SKIP -> INCOMPLETE) rather than prove a weaker statement.
+        raise ToolMissing(["yosys with `rename -unescape`"])
 
     with tempfile.TemporaryDirectory(prefix=".formal_", dir=root) as tmpname:
         tmp = Path(tmpname)
@@ -286,11 +336,14 @@ def prove(manifest_path: str) -> LayerResult:
                 else:
                     status, detail = _prove_yosys(root, man, gold_top, gate_top,
                                                   gparams, cparams, tmp, wrapper, induct_depth,
-                                                  bounded_depth)
+                                                  bounded_depth, clock_model)
+                if clock_model == "global":
+                    detail += " [clock model: global - clock-domain/edge NOT checked]"
                 res.add(tag, status, detail)
 
     res.status = res.rollup()
-    res.detail = f"engine={engine}, {len(res.items)} module/config proofs"
+    res.detail = (f"engine={engine}, clock_model={clock_model}, "
+                  f"{len(res.items)} module/config proofs")
     return res
 
 

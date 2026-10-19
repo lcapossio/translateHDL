@@ -30,7 +30,7 @@ formal:
   enabled: true
   engine: yosys
   induct_depth: 16
-  bounded_depth: 40        # if induction can't close, triage via a 40-cycle bounded miter
+  bounded_depth: 80        # if induction can't close, triage via an 80-step (40 clock edge) bounded miter
   modules:
     - name: spwlink
       golden_top: spwlink_flat       # synth the wrapper (flat ports) on the VHDL side

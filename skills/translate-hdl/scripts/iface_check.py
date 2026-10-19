@@ -71,6 +71,9 @@ def parse_verilog(text: str, top: str) -> tuple[dict[str, Port], dict[str, str]]
     if not m:
         raise ValueError(f"verilog module '{top}' not found")
     body = m.group(1)
+    # Function/task arguments are declared with input/output too; drop those
+    # bodies so they are not mistaken for module ports.
+    body = re.sub(r"\b(function|task)\b.*?\bend\1\b", "", body, flags=re.DOTALL)
 
     params: dict[str, str] = {}
     pm = re.search(r"#\s*\((.*?)\)\s*\(", body, re.DOTALL)

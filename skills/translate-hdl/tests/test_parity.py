@@ -313,5 +313,63 @@ def test_expect_flag_matches_and_mismatches():
     assert _parity(GOOD, "--only", "L3a", "--expect", "pass") == 0
 
 
+# --- two clocks + generate-scoped state (Verilog golden, VHDL candidate) ------
+TWOCLK = ROOT / "tests" / "fixtures" / "twoclk"
+TWOCLK_GOOD = str(TWOCLK / "parity_good.yml")
+TWOCLK_BADCLK = str(TWOCLK / "parity_badclk.yml")
+
+
+def _with_clock_model(path, model):
+    man = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    man["formal"]["clock_model"] = model
+    with tempfile.NamedTemporaryFile("w", suffix=".yml", dir=str(TWOCLK),
+                                     delete=False, encoding="utf-8") as fh:
+        yaml.safe_dump(man, fh)
+        return fh.name
+
+
+def test_function_inputs_are_not_ports():
+    # twoclk.v declares `function inv; input ...`. L0 used to count that
+    # `input` as a module port and SKIP the cross-language interface check.
+    assert _status(iface_check.check(TWOCLK_GOOD)) == PASS
+
+
+def test_twoclk_good_formal_never_fails():
+    # The RAM sits in generate block gen_b: Yosys names it gen_b.mem, GHDL
+    # gen_b_mem. Without `rename -unescape` the two never pair, start from
+    # independent contents, and this equivalent design FAILs.
+    assert _run(formal_equiv.prove, TWOCLK_GOOD) in (PASS, SKIP)
+
+
+def test_wrong_clock_domain_never_passes():
+    # The candidate writes the RAM on clk_a instead of clk_b. Same logic per
+    # flop, so only a proof that models clocks can see it.
+    assert _run(formal_equiv.prove, TWOCLK_BADCLK) in (FAIL, SKIP)
+
+
+def test_global_clock_model_is_labelled_unchecked():
+    # Ablation: under the opt-in `global` model the wrong-clock candidate is
+    # NOT caught (that was the default before) - so the clk2fflogic default is
+    # what catches it, and a global-model verdict must say clocks went unchecked.
+    path = _with_clock_model(TWOCLK_BADCLK, "global")
+    try:
+        res = parity._run_layer(formal_equiv.prove, path, "prove")
+        if res.rollup() == SKIP:
+            pytest.skip("formal toolchain not present")
+        assert res.rollup() == PASS
+        assert all("clock-domain/edge NOT checked" in item[2] for item in res.items), res.items
+    finally:
+        Path(path).unlink()
+
+
+def test_unknown_clock_model_is_rejected():
+    path = _with_clock_model(TWOCLK_GOOD, "bogus")
+    try:
+        assert _run(formal_equiv.prove, path) == FAIL
+    finally:
+        Path(path).unlink()
+
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([str(Path(__file__)), "-v"]))

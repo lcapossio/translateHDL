@@ -9,11 +9,19 @@ Sequential equivalence compares both designs under **all input sequences**.
 Never add input constraints just to make a proof close — that converts a real
 divergence into a silent one. Identify and match across sides:
 
-- **Clock/domain correspondence** (multi-clock designs).
-- **Reset & initial state**: kind, polarity, power-on values. `async2sync`
-  makes async resets comparable to synchronous ones.
+- **Clock/domain correspondence** (multi-clock designs). The default
+  `clk2fflogic` clock model makes clocks and async resets solver inputs, so a
+  register on the wrong clock, edge or reset is caught. Under
+  `clock_model: global` every flop steps on one implicit clock and clock
+  assignment is NOT compared - state that in the report.
+- **Reset & initial state**: kind, polarity, power-on values. Under
+  `clk2fflogic` async resets are modelled as async; under `global`,
+  `async2sync` makes them comparable to synchronous ones.
 - **Black boxes / sub-IP**: cut them, or treat both sides as identical.
-- **Memory init**: RAM/ROM contents must match.
+- **Memory init**: RAM/ROM contents must match. Uninitialised state is only
+  assumed equal once it is paired by name; both sides are `rename -unescape`d
+  so generate-scoped names (`gen.mem` vs GHDL's `gen_mem`) line up. State that
+  still does not pair starts from independent values on each side.
 - **X / undefined**: faithful synthesizable RTL must not depend on `x` / `'U'`.
 
 If a module only proves under constrained inputs, the divergence lives in

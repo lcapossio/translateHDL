@@ -38,8 +38,13 @@ formal:
                              # N/A, never PASS: a proof you switched off is not a
                              # proof. The run then says "NO formal proof ran".
   engine: yosys              # yosys (built-in equiv_induct); eqy = experimental/untested
-  induct_depth: 20           # equiv_induct -seq depth
-  bounded_depth: 0           # >0: if induction can't close, run an N-cycle miter
+  clock_model: clk2fflogic   # clk2fflogic (default): clocks/async resets are solver
+                             #   inputs, so clock-domain/edge mistakes are caught; one
+                             #   clock edge = 2 solver steps in the depths below.
+                             # global: one implicit clock + async2sync; cheaper, but
+                             #   clock assignment is NOT checked (verdicts say so).
+  induct_depth: 20           # equiv_induct -seq depth (solver steps)
+  bounded_depth: 0           # >0: if induction can't close, run an N-step miter
                              #     check -> BOUNDED (proof limitation) vs FAIL (real bug)
   modules:
     - name: mymod

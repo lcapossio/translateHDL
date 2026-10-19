@@ -45,12 +45,18 @@ Triggers: *"translate/port/convert this VHDL to Verilog"* (or the reverse),
 | L3b waveform | `compare_waveforms.py` | normalized VCDs of observables agree |
 | L4 synth | `synth_compare.py` | matched cell/wire/mem counts (sanity, not proof) |
 
+**Clock model.** L2 defaults to `formal.clock_model: clk2fflogic`: clocks and
+async resets become solver inputs, so a register on the wrong clock, edge or
+reset domain is a divergence. `global` (one implicit clock, `async2sync`) is
+cheaper but does not check clock assignment, and its verdicts say so. Needs a
+Yosys with `rename -unescape` (0.63 tested); without it L2 SKIPs.
+
 ## Verdicts
 
 | Verdict | Exit | Meaning |
 | --- | --- | --- |
 | **PASS** | 0 | every executed layer agrees. A *closed* `equiv_induct` is **unbounded** — holds for all time. |
-| **BOUNDED** | 77 | induction did not close, but no counterexample within `formal.bounded_depth` cycles. Strong evidence, **not a full proof**. |
+| **BOUNDED** | 77 | induction did not close, but no counterexample within `formal.bounded_depth` solver steps (2 steps per clock edge under the default `clk2fflogic` clock model). Strong evidence, **not a full proof**. |
 | **FAIL** | 1 | a real divergence, with a concrete counterexample (cycle + input vectors). |
 | **INCOMPLETE** | 77 | a layer SKIPped (missing tool), or nothing was configured to run. Never a false PASS. |
 | **N/A** | — | an *optional* layer had nothing configured. Carries no evidence, so it can never produce a PASS on its own. |

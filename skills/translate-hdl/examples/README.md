@@ -31,8 +31,9 @@ is a thin VHDL wrapper exposing flat `std_logic` ports with the Verilog names
 Result: `equiv_make` pairs all ports via the wrapper; k-induction proves **42 of
 49** cells. The remaining 7 are FSM/credit-state decodes whose proof is blocked
 by the timer-gated FSM + differing enum encoding (VHDL enum vs Verilog binary) —
-a known-hard case for plain `equiv_induct`. The `bounded_depth: 40` fallback then
-runs a miter SAT check: **no counterexample within 40 cycles of reset**, i.e. the
+a known-hard case for plain `equiv_induct`. The `bounded_depth: 80` fallback then
+runs a miter SAT check: **no counterexample within 80 solver steps (40 clock
+edges) of reset**, i.e. the
 designs are *bounded-equivalent* and the gap is a proof limitation, not a bug.
 Verdict: **BOUNDED**. Full unbounded closure needs a reachability-aware engine
 (`formal.engine: eqy`).

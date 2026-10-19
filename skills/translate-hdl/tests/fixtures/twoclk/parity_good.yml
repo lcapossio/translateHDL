@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT
+# translateHDL self-test: two clocks + generate-scoped state, Verilog golden vs
+# VHDL candidate (good). Formal only; needs ghdl + yosys.
+version: 1
+name: twoclk_good_parity
+description: twoclk.v vs twoclk_good.vhd
+
+golden:
+  language: verilog
+  top: twoclk
+  sources: [twoclk.v]
+
+candidate:
+  language: vhdl
+  std: "08"
+  top: twoclk
+  sources: [twoclk_good.vhd]
+
+interface:
+  top: twoclk
+
+formal:
+  enabled: true
+  engine: yosys
+  induct_depth: 8
+  modules:
+    - name: twoclk
+      param_sets:
+        - {W: 4}
