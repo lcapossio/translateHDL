@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MIT
+# translateHDL self-test: L4 on a hierarchical design (parameterized leaf).
+# Verilog golden vs VHDL candidate; needs ghdl + yosys.
+version: 1
+name: hier_l4_parity
+description: hier.v vs hier.vhd, L4 only
+
+golden:
+  language: verilog
+  top: hier
+  sources: [hier.v]
+
+candidate:
+  language: vhdl
+  std: "08"
+  top: hier
+  sources: [hier.vhd]
+
+interface:
+  top: hier
+
+synth:
+  enabled: true
+  tolerance_pct: 10
+  param_sets:
+    - {W: 8}

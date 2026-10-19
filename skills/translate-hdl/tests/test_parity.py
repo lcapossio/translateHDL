@@ -370,6 +370,20 @@ def test_unknown_clock_model_is_rejected():
         Path(path).unlink()
 
 
+HIER_L4 = str(ROOT / "tests" / "fixtures" / "hier" / "parity_l4.yml")
+
+
+def test_l4_counts_the_flattened_top():
+    # hier is pure glue around a parameterized leaf. L4 used to take the first
+    # module in `stat -json` - the $paramod leaf on the Verilog side, the
+    # cell-less top on the VHDL side - and FAIL an equivalent pair, or count 0.
+    res = parity._run_layer(synth_compare.compare, HIER_L4, "compare")
+    if res.rollup() == SKIP:
+        pytest.skip("ghdl/yosys not present")
+    assert res.rollup() == PASS, res.items
+    assert all("golden=0 " not in item[2] and "candidate=0 " not in item[2]
+               for item in res.items), res.items
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([str(Path(__file__)), "-v"]))

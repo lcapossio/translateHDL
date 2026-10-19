@@ -40,7 +40,13 @@ def _stats(root: Path, side: dict, params: dict, tmp: Path, tag: str) -> dict:
     std = str(side.get("std", "08" if side["language"] == "vhdl" else "2001"))
     read_cmds = lang.yosys_read(root, side["top"], sources, params=params, std=std, workdir=tmp)
     stats_path = tmp / f"{tag}.json"
-    script = "\n".join([*read_cmds, "proc", "memory", "opt",
+    # flatten: count the whole design, not just the top's own cells (a
+    # hierarchical golden vs a hierarchical candidate otherwise compares glue
+    # logic, or whichever module stat happens to list first).
+    # opt -full: implies opt_expr -mux_undef, which drops the undefined-arm
+    # muxes Yosys' Verilog front end leaves behind inlined functions; without
+    # it a function-heavy golden counts ~2x the cells of the same logic.
+    script = "\n".join([*read_cmds, "proc", "flatten", "memory", "opt -full",
                         f"tee -o {stats_path.as_posix()} stat -json"])
     # Decide on output, not exit code (yowasp-yosys may exit 0 on error): if
     # synth errored, refuse to report bogus stats.
@@ -50,7 +56,13 @@ def _stats(root: Path, side: dict, params: dict, tmp: Path, tag: str) -> dict:
                     "no stats produced")
         raise RuntimeError(f"yosys synth failed for {tag}: {tail}")
     data = json.loads(stats_path.read_text(encoding="utf-8"))
-    top = next(iter(data.get("modules", {}).values()), {})
+    mods = data.get("modules", {})
+    # Pick the top by name; dict order is not the hierarchy order.
+    top = next((v for k, v in mods.items()
+                if k.lstrip("\\").lower() == side["top"].lower()), None)
+    if top is None:
+        raise RuntimeError(f"yosys stat for {tag}: top '{side['top']}' not among "
+                           f"{sorted(k.lstrip(chr(92)) for k in mods)}")
     return {"cells": top.get("num_cells", 0), "wires": top.get("num_wires", 0),
             "wire_bits": top.get("num_wire_bits", 0),
             "memories": top.get("num_memories", 0),

@@ -161,6 +161,9 @@ simulation:
       candidate: {sources: [bench/mymod_tb.v]}
 
 # ---- Layer 4: synthesis resource sanity (not a proof) ------------------------
+# Counts the flattened `top` after `proc; flatten; memory; opt -full`. GHDL
+# lowers `case` to a one-hot decode, so FSM-heavy modules can sit 20-40% above
+# the Verilog in cells with identical flops; widen tolerance_pct and say why.
 synth:
   enabled: true
   tolerance_pct: 5.0
