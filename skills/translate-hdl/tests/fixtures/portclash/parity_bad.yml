@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT
+# translateHDL self-test: two golden ports unescape to one name. Must never PASS. Needs ghdl + yosys.
+version: 1
+name: portclash_bad_parity
+description: portclash.v vs portclash_bad.vhd
+
+golden:
+  language: verilog
+  top: portclash
+  sources: ["portclash.v"]
+
+candidate:
+  language: vhdl
+  std: "08"
+  top: portclash
+  sources: [portclash_bad.vhd]
+
+formal:
+  enabled: true
+  engine: yosys
+  induct_depth: 4
+
+  modules:
+    - name: portclash

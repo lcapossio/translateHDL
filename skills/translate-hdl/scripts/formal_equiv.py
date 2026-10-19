@@ -15,8 +15,8 @@ Engines
   modules ``gold``/``gate``, ``equiv_make``, then ``equiv_simple`` +
   ``equiv_induct``, then ``equiv_status``, then the base case (below). No
   extra dependency beyond Yosys (+ GHDL when a side is VHDL).
-* ``eqy``: emit an ``.eqy`` config and run YosysHQ's eqy, which partitions large
-  modules for scalable SEC. Use for big modules where induction is slow.
+* ``eqy``: disabled, every proof SKIPs. The old flow elaborated both sides
+  with the golden's parameters and had no base-case handling (BUG-046).
 
 Bringing each side into Yosys goes through the language registry: Verilog reads
 natively; VHDL is converted to a Verilog netlist via ``ghdl --synth``.
@@ -40,8 +40,13 @@ initial state, so two counters paired by name but starting at 0 and 1 "prove"
 equivalent. After induction closes, the same ``$equiv`` cells (saved before
 any was proven) are therefore checked with ``sat`` for ``induct_depth + 1``
 steps from the initial state. Declared initial values are used as they are; a
-flop with none starts at 0 on both sides (FPGA power-up). A base-case
-counterexample is a FAIL, and no SAT verdict is a SKIP, never a PASS.
+flop with none starts at 0 on both sides (FPGA power-up), made explicit with
+``zinit -all`` before any ``opt`` can fold such a flop into a constant. GHDL
+optimises its own netlist first and may already have folded an uninitialised
+VHDL signal (``'U'`` is a don't-care for synthesis); that signal then has no
+zero start. A base-case counterexample is a FAIL, and no SAT verdict is a
+SKIP, never a PASS. Every verdict is read from a ``tee -o`` file holding only
+the deciding command's output, never from the whole log.
 
 Both sides are also ``rename -unescape``d after flattening, so hierarchical
 names (``gen_x.mem`` from Yosys' Verilog front end, ``gen_x_mem`` from GHDL)
@@ -87,8 +92,7 @@ Interface note: ``equiv_make`` matches ports by name. When the two sides share
 port names (faithful leaf translations, and Verilog<->VHDL without records) this
 is automatic. For record-flattened interfaces whose names differ, supply a
 per-module ``wrapper`` source (a tiny Verilog module that adapts names) in the
-golden side, or switch that module to the ``eqy`` engine with a ``[match]``
-section. translateHDL deliberately favors faithful, name-preserving translation
+golden side. translateHDL deliberately favors faithful, name-preserving translation
 precisely so this layer stays push-button.
 """
 
@@ -112,14 +116,13 @@ from _common import (
     load_manifest,
     manifest_root,
     resolve_sources,
-    run_capture,
     run_output,
     tool,
 )
 
 
 def _read_cmds(root: Path, side: dict, top: str, params: dict, tmp: Path,
-               wrapper: str | None) -> list[str]:
+               wrapper: str | None, tag: str) -> list[str]:
     lang = languages.get(side["language"])
     sources = resolve_sources(root, side["sources"])
     if wrapper:
@@ -127,7 +130,11 @@ def _read_cmds(root: Path, side: dict, top: str, params: dict, tmp: Path,
         # before it, and GHDL analyzes in order.
         sources = sources + resolve_sources(root, [wrapper])
     std = str(side.get("std", "08" if side["language"] == "vhdl" else "2001"))
-    return lang.yosys_read(root, top, sources, params=params, std=std, workdir=tmp)
+    # One directory per side: two VHDL sides with the same top would otherwise
+    # write the same netlist file, and the golden would be the candidate.
+    workdir = tmp / tag
+    workdir.mkdir(exist_ok=True)
+    return lang.yosys_read(root, top, sources, params=params, std=std, workdir=workdir)
 
 
 CLOCK_MODELS = ("clk2fflogic", "global")
@@ -136,9 +143,13 @@ CLOCK_MODELS = ("clk2fflogic", "global")
 def _normalize(cmds: list[str], top: str, clock_model: str) -> list[str]:
     # Everything _side_prep does before renaming. Shared with the name pre-pass
     # so the names it lists are exactly the ones `rename -unescape` will see.
+    # zinit -all, before any opt: a flop with no initial value starts at 0
+    # (the base-case semantics) and opt may no longer fold it into a constant
+    # (`reg y; always @(posedge c) y <= 1;` is 0 for the first clock).
+    # Declared initial values become an inverter around a zero-init flop.
     clocks = "clk2fflogic" if clock_model == "clk2fflogic" else "async2sync"
     return ["design -reset", *cmds, f"hierarchy -top {top}",
-            "proc", "flatten", "memory_map", clocks]
+            "proc", "flatten", "memory_map", clocks, "zinit -all"]
 
 
 def _unescaped(name: str) -> str:
@@ -257,36 +268,49 @@ def _scope_renames(wires: list[str], other: list[str],
     return sorted(ren.items())
 
 
+def _select_names(path: Path, top: str) -> list[str]:
+    # Public names from a `tee -o <path> select -list ...` file.
+    return _select_names_text(path.read_text(encoding="utf-8"), top)
+
+
+def _select_names_text(text: str, top: str) -> list[str]:
+    out = []
+    for line in text.splitlines():
+        mod, _, name = line.strip().partition("/")
+        # Private names start with `$`; `select -list` strips the `\` of
+        # public ones.
+        if mod == top and name and not name.startswith("$"):
+            out.append(name)
+    return out
+
+
+def _port_dirs(inputs: list[str], outputs: list[str]) -> dict[str, str]:
+    # Port name -> "i", "o" or "io".
+    return {p: ("i" if p in inputs else "") + ("o" if p in outputs else "")
+            for p in {*inputs, *outputs}}
+
+
 def _list_names(root: Path, cmds: list[str], top: str, clock_model: str,
-                tmp: Path, tag: str) -> tuple[list[str], set[str]] | None:
-    # The public wires and ports of the normalized side, or None on any
-    # failure (the main script then reports it).
-    wf, pf = tmp / f"{tag}_wires.txt", tmp / f"{tag}_ports.txt"
+                tmp: Path, tag: str) -> tuple[list[str], dict[str, str]] | None:
+    # The public wires of the normalized side and its ports (name ->
+    # direction), or None on any failure.
+    files = [tmp / f"{tag}_{kind}.txt" for kind in ("wires", "inputs", "outputs")]
     # tmp is shared by every config of a run: never read a previous config's list.
-    wf.unlink(missing_ok=True)
-    pf.unlink(missing_ok=True)
+    for f in files:
+        f.unlink(missing_ok=True)
     script = "\n".join([*_normalize(cmds, top, clock_model),
-                        f"tee -q -o {wf.as_posix()} select -list w:*",
-                        f"tee -q -o {pf.as_posix()} select -list x:*"]) + "\n"
+                        *(f"tee -q -o {f.as_posix()} select -list {sel}"
+                          for f, sel in zip(files, ("w:*", "i:*", "o:*")))]) + "\n"
     run_output([tool("yosys"), "-q", "-"], root, input_text=script)
-    if not (wf.exists() and pf.exists()):
+    if not all(f.exists() for f in files):
         return None
-
-    def names(path: Path) -> list[str]:
-        out = []
-        for line in path.read_text(encoding="utf-8").splitlines():
-            mod, _, name = line.strip().partition("/")
-            # Private names start with `$`; `select -list` strips the `\` of
-            # public ones.
-            if mod == top and name and not name.startswith("$"):
-                out.append(name)
-        return out
-
-    return names(wf), set(names(pf))
+    wires, inputs, outputs = (_select_names(f, top) for f in files)
+    return wires, _port_dirs(inputs, outputs)
 
 
-def _prepass_renames(own: tuple[list[str], set[str]] | None,
-                     other: tuple[list[str], set[str]] | None) -> list[tuple[str, str]]:
+def _prepass_renames(own: tuple[list[str], set[str] | dict[str, str]] | None,
+                     other: tuple[list[str], set[str] | dict[str, str]] | None
+                     ) -> list[tuple[str, str]]:
     # Scope strips first, then collisions on the post-strip names. The rename
     # commands run in this order, so each one names the wire as it is then.
     if own is None:
@@ -299,16 +323,29 @@ def _prepass_renames(own: tuple[list[str], set[str]] | None,
     return [(old, n) for old, n in renames if old not in ports]
 
 
-def _port_mismatch(gold: tuple[list[str], set[str]],
-                   gate: tuple[list[str], set[str]]) -> str:
+def _port_mismatch(gold: tuple[list[str], dict[str, str]],
+                   gate: tuple[list[str], dict[str, str]]) -> str:
     # equiv_make pairs ports by their (unescaped) name, and a gate port with no
     # gold port of that name can pair with a gold internal wire instead. Refuse
-    # unless both sides have the same port names; "" when they match.
-    gp, cp = ({_unescaped(p) for p in side[1]} for side in (gold, gate))
+    # unless the unescaped names are one-to-one on each side and both sides
+    # have the same names with the same directions; "" when they match.
+    sides = []
+    for label, (_, ports) in (("golden", gold), ("candidate", gate)):
+        by_name: dict[str, list[str]] = {}
+        for p in ports:
+            by_name.setdefault(_unescaped(p), []).append(p)
+        clash = sorted(sorted(ns) for ns in by_name.values() if len(ns) > 1)
+        if clash:
+            return f"{label} ports collide after unescaping: {clash}"
+        sides.append({_unescaped(p): d for p, d in ports.items()})
+    gp, cp = sides
     if gp == cp:
         return ""
-    return (f"port names differ after unescaping: golden only {sorted(gp - cp)}, "
-            f"candidate only {sorted(cp - gp)}")
+    if gp.keys() != cp.keys():
+        return (f"port names differ after unescaping: golden only "
+                f"{sorted(gp.keys() - cp.keys())}, candidate only {sorted(cp.keys() - gp.keys())}")
+    return "port directions differ: " + ", ".join(
+        f"{p} (golden {gp[p]}, candidate {cp[p]})" for p in sorted(gp) if gp[p] != cp[p])
 
 
 def _side_prep(cmds: list[str], top: str, name: str, clock_model: str,
@@ -342,19 +379,27 @@ def _combine() -> list[str]:
     ]
 
 
-# Logged between the induction and the base check, so a verdict line is only
-# ever read from the stage that printed it.
-_BASE_MARK = "TRANSLATEHDL_BASE_CHECK"
+# Every verdict is read from a file that holds only the output of the command
+# that decides it (`tee -q -o`), never from the whole log: a source file name
+# or an elaboration-time $display can print any text there.
+_LOGS = ("induct", "status", "gold_i", "gold_o", "gate_i", "gate_o")
+
+
+def _tee(path: Path, cmd: str) -> str:
+    return f"tee -q -o {path.as_posix()} {cmd}"
 
 
 def _yosys_equiv_script(gold_cmds: list[str], gate_cmds: list[str], gold_top: str,
                         gate_top: str, induct_depth: int, clock_model: str,
-                        gold_renames: list | None = None,
-                        gate_renames: list | None = None) -> str:
+                        gold_renames: list | None, gate_renames: list | None,
+                        logs: dict[str, Path], base_miter: Path) -> str:
     return "\n".join([
         *_side_prep(gold_cmds, gold_top, "gold", clock_model, gold_renames),
         *_side_prep(gate_cmds, gate_top, "gate", clock_model, gate_renames),
         *_combine(),
+        # The ports equiv_make will pair, as they really are after every rename.
+        *(_tee(logs[f"{m}_{d}"], f"select -list {m}/{d}:*")
+          for m in ("gold", "gate") for d in ("i", "o")),
         "equiv_make gold gate equiv",
         "hierarchy -top equiv",
         "clean -purge",
@@ -365,32 +410,64 @@ def _yosys_equiv_script(gold_cmds: list[str], gate_cmds: list[str], gold_top: st
         "equiv_struct",
         "design -save base",
         "equiv_simple",
-        f"equiv_induct -seq {induct_depth}",
-        "equiv_status",
-        # Base case. equiv_induct only proves the sides cannot diverge once
-        # every $equiv point has agreed for -seq steps; it never looks at the
-        # initial state. Check that agreement from the initial values, on the
-        # same $equiv cells the induction used (saved before any was proven).
-        # equiv_miter drops init attributes, so zinit first turns every
-        # declared initial value into an inverter around a zero-initialised
-        # flop; -set-init-zero then restores exactly those values. A flop with
-        # no initial value starts at 0 on both sides (FPGA power-up).
-        f"log {_BASE_MARK}",
+        _tee(logs["induct"], f"equiv_induct -seq {induct_depth}"),
+        _tee(logs["status"], "equiv_status"),
+        # Base case (checked by _base_script). equiv_induct only proves the
+        # sides cannot diverge once every $equiv point has agreed for k steps;
+        # it never looks at the initial state. Save a miter over the same
+        # $equiv cells the induction used (saved before any was proven).
+        # Every flop is zero-initialised by now (zinit -all in _normalize; run
+        # again in case opt left any): equiv_miter drops init attributes, and
+        # -set-init-zero restores exactly those values.
         "design -load base",
         "zinit -all",
         "equiv_miter -assert -undef basemiter equiv",
         "hierarchy -top basemiter",
         "flatten",
         "opt_clean",
-        f"sat -prove-asserts -seq {induct_depth + 1} -set-init-zero -enable_undef "
-        "-set-def-inputs basemiter",
+        f"write_rtlil {base_miter.as_posix()}",
     ]) + "\n"
+
+
+def _base_script(base_miter: Path, depth: int, log: Path) -> str:
+    # Every $equiv point agrees for `depth` steps from the initial state.
+    return "\n".join([
+        f"read_rtlil {base_miter.as_posix()}",
+        _tee(log, f"sat -prove-asserts -seq {depth} -set-init-zero -enable_undef "
+                  "-set-def-inputs basemiter"),
+    ]) + "\n"
+
+
+_INDUCT_STEP_RE = re.compile(r"^\s*Proving induction step (\d+)\.", re.MULTILINE)
+_INDUCT_DONE_RE = re.compile(
+    r"^\s*Proof for induction step holds\. Entire workset of \d+ cells proven!\s*$",
+    re.MULTILINE)
+_INDUCT_NONE_RE = re.compile(r"^No selected unproven \$equiv cells found in ", re.MULTILINE)
+
+
+def _induct_steps(text: str | None, induct_depth: int) -> int:
+    """Time steps equiv_induct assumed agreeing (Yosys 0.63 equiv_induct.cc).
+
+    Closing at step k means steps 1..k were assumed equal and k+1 proven. The
+    per-cell fallback after a failed last step assumes all `induct_depth`
+    steps, and anything unrecognised is taken as that too. With no unproven
+    cell left for it (equiv_simple proved them all, one step) it is 1.
+    """
+    if text is None:
+        return induct_depth
+    done = _INDUCT_DONE_RE.search(text)
+    if done:
+        steps = [int(m.group(1)) for m in _INDUCT_STEP_RE.finditer(text, 0, done.start())]
+        return steps[-1] if steps else induct_depth
+    if _INDUCT_NONE_RE.search(text) and not _INDUCT_STEP_RE.search(text):
+        return 1
+    return induct_depth
 
 
 def _bounded_miter_script(gold_cmds: list[str], gate_cmds: list[str], gold_top: str,
                           gate_top: str, depth: int, clock_model: str,
-                          gold_renames: list | None = None,
-                          gate_renames: list | None = None) -> str:
+                          gold_renames: list | None, gate_renames: list | None,
+                          log: Path) -> str:
     # Bounded equivalence: prove no input sequence makes the designs differ within
     # `depth` cycles of reset. Not a full proof, but it tells "proof limitation"
     # (induction can't close, but no divergence exists) apart from a real bug
@@ -403,7 +480,7 @@ def _bounded_miter_script(gold_cmds: list[str], gate_cmds: list[str], gold_top: 
         "miter -equiv -make_assert -flatten gold gate miter",
         "hierarchy -top miter",
         "opt -full",
-        f"sat -seq {depth} -prove-asserts -show-inputs -show-public",
+        _tee(log, f"sat -seq {depth} -prove-asserts -show-inputs -show-public"),
     ]) + "\n"
 
 
@@ -470,12 +547,44 @@ def _error_tail(out: str) -> str:
     return err or (" | ".join(lines[-3:]) if lines else "no output")
 
 
+# Verdict lines, matched as whole lines of a `tee -o` file (see _LOGS).
+_STATUS_RE = re.compile(r"^\s*Of those cells (\d+) are proven and (\d+) are unproven\.\s*$", re.MULTILINE)
+_PROVEN_RE = re.compile(r"^\s*Equivalence successfully proven!\s*$", re.MULTILINE)
+_SAT_OK_RE = re.compile(r"^\s*SAT proof finished - no model found: SUCCESS!\s*$", re.MULTILINE)
+_SAT_FAIL_RE = re.compile(r"^\s*SAT proof finished - model found: FAIL!\s*$", re.MULTILINE)
+
+
+def _run_logged(root: Path, script: str, logs: dict[str, Path]) -> tuple[str, dict[str, str | None]]:
+    # Run one yosys script; return its whole log (for error messages only) and
+    # the text of each `tee -o` file, None for one the run never reached.
+    for f in logs.values():
+        f.unlink(missing_ok=True)
+    _, log = run_output([tool("yosys"), "-"], root, input_text=script)
+    return log, {k: f.read_text(encoding="utf-8") if f.exists() else None
+                 for k, f in logs.items()}
+
+
+def _final_port_mismatch(got: dict[str, str | None]) -> str | None:
+    # The ports equiv_make actually paired, after every rename: "" when gold
+    # and gate have the same names with the same directions, None when the
+    # run stopped before they were listed.
+    if any(got[k] is None for k in ("gold_i", "gold_o", "gate_i", "gate_o")):
+        return None
+    gold, gate = (_port_dirs(_select_names_text(got[f"{m}_i"], m),
+                             _select_names_text(got[f"{m}_o"], m))
+                  for m in ("gold", "gate"))
+    if gold == gate:
+        return ""
+    return (f"ports do not correspond after renaming: golden {sorted(gold.items())}, "
+            f"candidate {sorted(gate.items())}")
+
+
 def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
                  gparams: dict, cparams: dict, tmp: Path,
                  wrapper: str | None, induct_depth: int,
                  bounded_depth: int, clock_model: str) -> tuple[str, str]:
-    gold = _read_cmds(root, man["golden"], gold_top, gparams, tmp, wrapper)
-    gate = _read_cmds(root, man["candidate"], gate_top, cparams, tmp, None)
+    gold = _read_cmds(root, man["golden"], gold_top, gparams, tmp, wrapper, "gold")
+    gate = _read_cmds(root, man["candidate"], gate_top, cparams, tmp, None, "gate")
     # Same scope and collision rules on both sides (see the module docstring).
     gold_names = _list_names(root, gold, gold_top, clock_model, tmp, "gold")
     gate_names = _list_names(root, gate, gate_top, clock_model, tmp, "gate")
@@ -486,33 +595,45 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
         return FAIL, mismatch
     gold_ren = _prepass_renames(gold_names, gate_names)
     gate_ren = _prepass_renames(gate_names, gold_names)
+    logs = {k: tmp / f"l2_{k}.txt" for k in _LOGS}
+    base_miter = tmp / "l2_basemiter.il"
+    base_miter.unlink(missing_ok=True)
     script = _yosys_equiv_script(gold, gate, gold_top, gate_top, induct_depth, clock_model,
-                                 gold_ren, gate_ren)
-    # Decide on OUTPUT, not exit code: equiv_status prints a definitive summary
-    # and some yosys builds (yowasp) do not propagate a non-zero exit on assert
-    # failure, so an exit-code-only check could mistake "not equivalent" for PASS.
-    _, log = run_output([tool("yosys"), "-"], root, input_text=script)
-    out, mark, base = log.partition(_BASE_MARK)
-    if "Equivalence successfully proven" in out:
-        if not mark:
-            return SKIP, f"L2 could not run: yosys stopped before the base check — {_error_tail(log)}"
-        if "SAT proof finished - no model found: SUCCESS" in base:
-            return PASS, (f"equiv_induct + equiv_status: equivalence successfully proven; "
-                          f"base case holds for {induct_depth + 1} steps from the initial state")
-        if "model found: FAIL" in base:
-            return FAIL, (f"induction closed, but the sides disagree at an $equiv point within "
-                          f"{induct_depth + 1} solver steps of the initial state "
-                          f"({_steps_note(induct_depth + 1, clock_model)}): initial values "
-                          f"differ, or uninitialised state is not reset the same way")
-        return SKIP, f"L2 base check could not run — {_error_tail(base)}"
-    m = re.search(r"Found a total of (\d+) unproven", out) or re.search(r"(\d+) are unproven", out)
+                                 gold_ren, gate_ren, logs, base_miter)
+    # Decide on OUTPUT, not exit code: some yosys builds (yowasp) do not
+    # propagate a non-zero exit on assert failure.
+    log, got = _run_logged(root, script, logs)
+    ports = _final_port_mismatch(got)
+    if ports:
+        return FAIL, ports
+    status = got["status"]
+    m = _STATUS_RE.search(status) if status is not None and ports is not None else None
     if not m:
         # No equiv_status verdict at all: yosys stopped (ERROR, assert, crash)
         # before the proof ran. That is no evidence either way, never a
         # divergence: SKIP, which the orchestrator reports as INCOMPLETE and
         # --strict refuses.
-        return SKIP, f"L2 could not run: yosys stopped before equiv_status — {_error_tail(out)}"
-    n = m.group(1)
+        return SKIP, f"L2 could not run: yosys stopped before equiv_status — {_error_tail(log)}"
+    n = int(m.group(2))
+    if n == 0 and _PROVEN_RE.search(status):
+        if not base_miter.exists():
+            return SKIP, f"L2 base check could not run: no miter — {_error_tail(log)}"
+        # Agreement for every step the induction assumed, plus the one it proved.
+        depth = _induct_steps(got["induct"], induct_depth) + 1
+        blog = {"base": tmp / "l2_base.txt"}
+        bfull, bgot = _run_logged(root, _base_script(base_miter, depth, blog["base"]), blog)
+        base = bgot["base"] or ""
+        if _SAT_OK_RE.search(base):
+            return PASS, (f"equiv_induct + equiv_status: equivalence successfully proven; "
+                          f"base case holds for {depth} steps from the initial state")
+        if _SAT_FAIL_RE.search(base):
+            return FAIL, (f"induction closed, but the sides disagree at an $equiv point within "
+                          f"{depth} solver steps of the initial state "
+                          f"({_steps_note(depth, clock_model)}): initial values "
+                          f"differ, or uninitialised state is not reset the same way")
+        return SKIP, f"L2 base check could not run — {_error_tail(bfull)}"
+    if n == 0:
+        return SKIP, f"L2: equiv_status reported no unproven cells but no proof — {_error_tail(status)}"
 
     # Induction did not close. Always run a bounded miter to either dig out a
     # concrete counterexample (real bug, actionable) or attest bounded equivalence
@@ -520,13 +641,15 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
     # value when the manifest does not set bounded_depth, so the verdict carries
     # actionable info without extra configuration.
     probe_depth = bounded_depth if bounded_depth > 0 else _CE_PROBE_DEPTH
+    blog = {"bounded": tmp / "l2_bounded.txt"}
     bscript = _bounded_miter_script(gold, gate, gold_top, gate_top, probe_depth, clock_model,
-                                    gold_ren, gate_ren)
-    _, bout = run_output([tool("yosys"), "-"], root, input_text=bscript)
-    ce = _extract_ce(bout)
+                                    gold_ren, gate_ren, blog["bounded"])
+    bfull, bgot = _run_logged(root, bscript, blog)
+    bout = bgot["bounded"] or ""
+    ce = _extract_ce(bout) if _SAT_FAIL_RE.search(bout) else None
     if ce is not None:
         return FAIL, f"{n} unproven $equiv cell(s); {_format_ce(ce)}"
-    if "no model found" in bout:
+    if _SAT_OK_RE.search(bout):
         if bounded_depth > 0:
             return BOUNDED, (f"{n} cell(s) not inductively closed, but bounded-equivalent "
                              f"for {bounded_depth} solver steps from reset "
@@ -535,38 +658,17 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
         return FAIL, (f"{n} unproven $equiv cell(s); no shallow counterexample within "
                       f"{probe_depth} solver steps (likely a proof limitation, not a bug). "
                       f"Set formal.bounded_depth to claim BOUNDED.")
-    if "model found" in bout and "FAIL" in bout:
+    if _SAT_FAIL_RE.search(bout):
         # The solver found a divergence but its trace did not parse: still a FAIL.
         return FAIL, f"{n} unproven $equiv cell(s); bounded miter found a counterexample"
     # The bounded miter never reached a SAT verdict: it could not run.
     return SKIP, (f"{n} unproven $equiv cell(s); bounded check could not run — "
-                  f"{_error_tail(bout)}")
+                  f"{_error_tail(bfull)}")
 
 
 def _yosys_has_unescape(root: Path) -> bool:
     _, out = run_output([tool("yosys"), "-h", "rename"], root)
     return "-unescape" in out
-
-
-def _prove_eqy(root: Path, man: dict, module: str, params: dict, tmp: Path) -> tuple[str, str]:
-    if not have("eqy"):
-        raise ToolMissing(["eqy"])
-    # Minimal eqy config: gold/gate are yosys scripts produced via the registry.
-    gold = "\n".join(_read_cmds(root, man["golden"], module, params, tmp, None))
-    gate = "\n".join(_read_cmds(root, man["candidate"], module, params, tmp, None))
-    cfg = tmp / f"{module}.eqy"
-    cfg.write_text(
-        f"[gold]\n{gold}\nprep -top {module}\n\n"
-        f"[gate]\n{gate}\nprep -top {module}\n\n"
-        f"[strategy simple]\nuse sby\ndepth 10\nengine smtbmc\n",
-        encoding="utf-8",
-    )
-    try:
-        out = run_capture([tool("eqy"), "-f", str(cfg)], root)
-    except Exception as exc:  # noqa: BLE001
-        return FAIL, f"eqy failed: {exc}"
-    return (PASS, "eqy: equivalent") if "Equivalence successfully proven" in out \
-        else (FAIL, "eqy: not proven")
 
 
 def prove(manifest_path: str) -> LayerResult:
@@ -598,8 +700,6 @@ def prove(manifest_path: str) -> LayerResult:
     needs = {"yosys"}
     if "vhdl" in (man["golden"]["language"].lower(), man["candidate"]["language"].lower()):
         needs.add("ghdl")
-    if engine == "eqy":
-        needs.add("eqy")
     missing = [t for t in needs if not have(t)]
     if missing:
         raise ToolMissing(missing)
@@ -626,7 +726,10 @@ def prove(manifest_path: str) -> LayerResult:
                 tag = name + ("[" + ",".join(f"{k}={v}" for k, v in merged.items()) + "]"
                               if merged else "")
                 if engine == "eqy":
-                    status, detail = _prove_eqy(root, man, name, gparams, tmp)
+                    # Never verified: it elaborated both sides with the golden
+                    # params and had no base case (BUG-046). No evidence.
+                    status, detail = SKIP, ("engine eqy is disabled until verified "
+                                            "(BUG-046); use engine: yosys")
                 else:
                     status, detail = _prove_yosys(root, man, gold_top, gate_top,
                                                   gparams, cparams, tmp, wrapper, induct_depth,

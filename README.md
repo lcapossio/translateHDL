@@ -6,7 +6,7 @@ is equivalent to the original.**
 VHDL ↔ Verilog-2001 today, architected for more languages. The translation is
 authored to be faithful and human-readable; equivalence is established by a
 layered **parity ladder** whose centerpiece is **formal sequential equivalence
-checking** (Yosys / eqy). A translation that can't be proven equivalent isn't
+checking** (Yosys `equiv_induct`). A translation that can't be proven equivalent isn't
 done.
 
 This repo is both a standalone toolset and a portable **agent skill**: plain
@@ -193,7 +193,7 @@ harness actually detects divergence instead of rubber-stamping.
 ## Toolchain
 
 GHDL · Icarus Verilog · Yosys (with ghdl-yosys-plugin for VHDL/PSL properties) ·
-(optional) eqy + SMT solver. All bundled in the
+(eqy is not used: its engine is disabled until verified). All bundled in the
 [OSS CAD Suite](https://github.com/YosysHQ/oss-cad-suite-build) for Linux and
 Windows. A simulator-only machine still runs L0/L1(Verilog)/L3; the formal proof
 runs in CI ([skills/translate-hdl/templates/parity_ci.yml](skills/translate-hdl/templates/parity_ci.yml)) or after

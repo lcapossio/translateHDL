@@ -31,6 +31,7 @@ import compare_traces  # noqa: E402
 import compare_waveforms  # noqa: E402
 import formal_equiv  # noqa: E402
 import iface_check  # noqa: E402
+import languages  # noqa: E402
 import manifest as manifest_mod  # noqa: E402
 import parity  # noqa: E402
 import properties  # noqa: E402
@@ -404,15 +405,13 @@ def test_string_parameter_reaches_both_sides():
 
 @pytest.mark.parametrize("val", ['A"B', "A B", "A\\B", "1", "-3", 1.5, [1]])
 def test_unsafe_string_parameter_is_rejected(val):
-    import languages
-    with pytest.raises(ValueError):
+    with pytest.raises((ValueError, TypeError)):
         languages.verilog_param_cmds("top", {"MODE": val, "TAG": "RUN"})
-    with pytest.raises(ValueError):
+    with pytest.raises((ValueError, TypeError)):
         languages.ghdl_generic_args({"MODE": val})
 
 
 def test_string_parameter_is_never_coerced():
-    import languages
     cmds, suffix = languages.verilog_param_cmds("top", {"MODE": "ADD", "W": 3})
     assert cmds == ['chparam -set MODE "ADD" top', "chparam -set W 3 top"] and suffix == ""
     assert languages.ghdl_generic_args({"MODE": "ADD", "W": 3}) == ["-gMODE=ADD", "-gW=3"]
@@ -497,59 +496,119 @@ def test_yosys_error_is_incomplete_not_divergence():
     assert _parity(str(YERROR), "--only", "L2", "--strict") == 1
 
 
-def _fake_yosys(monkeypatch, outputs):
-    # Drive _prove_yosys with canned yosys output, one entry per yosys run.
-    outs = iter(outputs)
+_PORTS = {"gold_i": "gold/a\n", "gold_o": "gold/y\n", "gate_i": "gate/a\n", "gate_o": "gate/y\n"}
+_PROVEN = ("Found 3 $equiv cells in equiv:\n  Of those cells 3 are proven and 0 are unproven.\n"
+           "  Equivalence successfully proven!\n")
+_UNPROVEN = "Found 3 $equiv cells in equiv:\n  Of those cells 0 are proven and 3 are unproven.\n"
+_SAT_OK = "SAT proof finished - no model found: SUCCESS!\n"
+_SAT_FAIL = "SAT proof finished - model found: FAIL!\n"
+
+
+_INDUCT_K2 = ("Found 3 unproven $equiv cells in module equiv:\n"
+              "  Proving existence of base case for step 1. (10 clauses over 4 variables)\n"
+              "  Proving induction step 1. (20 clauses over 8 variables)\n"
+              "  Induction step failed. Incrementing number of time steps.\n"
+              "  Proving existence of base case for step 2. (10 clauses over 4 variables)\n"
+              "  Proving induction step 2. (20 clauses over 8 variables)\n"
+              "  Proof for induction step holds. Entire workset of 3 cells proven!\n")
+
+
+def _main_run(status=None, base=None, ports=_PORTS, log="", induct=_INDUCT_K2, miter=True):
+    # One canned main yosys run (the whole log and each `tee -o` file's text,
+    # None where the run never got), followed by the base run if `base` is set.
+    got = dict.fromkeys(formal_equiv._LOGS)
+    got.update(ports or {})
+    got.update(status=status, induct=induct)
+    runs = [(log, got, miter)]
+    if base is not None:
+        runs.append((log, {"base": base}, False))
+    return runs
+
+
+def _fake_yosys(monkeypatch, tmp_path, runs):
+    # Drive _prove_yosys with canned yosys runs, in order. A main run with
+    # `miter` leaves the base miter file behind, as the real one does.
+    it = iter([r for group in runs for r in (group if isinstance(group, list) else [group])])
+    scripts = []
+
+    def run_logged(root, script, logs):
+        scripts.append(script)
+        log, got, miter = next(it)
+        if miter:
+            (tmp_path / "l2_basemiter.il").write_text("", encoding="utf-8")
+        return log, got
+
     monkeypatch.setattr(formal_equiv, "_read_cmds", lambda *a, **k: [])
-    monkeypatch.setattr(formal_equiv, "_list_names", lambda *a, **k: ([], set()))
-    monkeypatch.setattr(formal_equiv, "run_output", lambda *a, **k: (0, next(outs)))
-    return formal_equiv._prove_yosys(Path("."), {"golden": {}, "candidate": {}}, "t", "t",
-                                     {}, {}, Path("."), None, 8, 0, "clk2fflogic")
+    monkeypatch.setattr(formal_equiv, "_list_names",
+                        lambda *a, **k: ([], {"a": "i", "y": "o"}))
+    monkeypatch.setattr(formal_equiv, "_run_logged", run_logged)
+    st, detail = formal_equiv._prove_yosys(Path("."), {"golden": {}, "candidate": {}}, "t", "t",
+                                           {}, {}, tmp_path, None, 8, 0, "clk2fflogic")
+    _fake_yosys.scripts = scripts
+    return st, detail
 
 
-def test_yosys_crash_verdicts(monkeypatch):
+def _bounded(text, log=""):
+    return (log, {"bounded": text}, False)
+
+
+def test_yosys_crash_verdicts(monkeypatch, tmp_path):
     # An assert (or a crash with no ERROR line) before equiv_status -> SKIP.
-    st, detail = _fake_yosys(monkeypatch, ["ERROR: Assert `count_id(wire->name) == 0' failed"])
+    st, detail = _fake_yosys(monkeypatch, tmp_path, [_main_run(
+        ports=None, log="ERROR: Assert `count_id(wire->name) == 0' failed", miter=False)])
     assert st == SKIP and "could not run" in detail and "count_id" in detail
-    st, _ = _fake_yosys(monkeypatch, ["Segmentation fault"])
+    st, _ = _fake_yosys(monkeypatch, tmp_path,
+                        [_main_run(ports=None, log="Segmentation fault", miter=False)])
     assert st == SKIP
     # Unproven cells, then the bounded miter dies -> SKIP, not FAIL.
-    st, detail = _fake_yosys(monkeypatch, ["Found a total of 3 unproven $equiv cells.",
-                                           "ERROR: out of memory"])
+    st, detail = _fake_yosys(monkeypatch, tmp_path, [_main_run(_UNPROVEN),
+                                                     _bounded(None, "ERROR: out of memory")])
     assert st == SKIP and "bounded check could not run" in detail
     # A real counterexample is still a FAIL, even if its trace does not parse.
-    st, _ = _fake_yosys(monkeypatch, ["Found a total of 3 unproven $equiv cells.",
-                                      "SAT proof finished - model found: FAIL!"])
+    st, _ = _fake_yosys(monkeypatch, tmp_path, [_main_run(_UNPROVEN), _bounded(_SAT_FAIL)])
     assert st == FAIL
 
 
 # --- L2 base case: induction alone never checks the initial state -------------
-INITVAL = ROOT / "tests" / "fixtures" / "initval"
-_PROVEN = "Equivalence successfully proven!\n"
-_MARK = formal_equiv._BASE_MARK + "\n"
-_BASE_OK = "SAT proof finished - no model found: SUCCESS!\n"
+FIXTURES = ROOT / "tests" / "fixtures"
+INITVAL = FIXTURES / "initval"
 
 
-def test_base_case_verdicts(monkeypatch):
-    # Induction closed and the base case holds -> PASS.
-    st, _ = _fake_yosys(monkeypatch, [_PROVEN + _MARK + _BASE_OK])
-    assert st == PASS
+def test_base_case_verdicts(monkeypatch, tmp_path):
+    fy = _fake_yosys
+    # Induction closed at step 2 and the base case holds for 3 steps -> PASS.
+    st, detail = fy(monkeypatch, tmp_path, [_main_run(_PROVEN, _SAT_OK)])
+    assert st == PASS and "3 steps" in detail and "-seq 3 " in fy.scripts[-1]
     # Induction closed but the sides disagree from the initial state -> FAIL.
-    st, detail = _fake_yosys(monkeypatch,
-                             [_PROVEN + _MARK + "SAT proof finished - model found: FAIL!"])
+    st, detail = fy(monkeypatch, tmp_path, [_main_run(_PROVEN, _SAT_FAIL)])
     assert st == FAIL and "initial state" in detail
-    # Yosys died in or before the base check -> SKIP, never PASS.
-    st, _ = _fake_yosys(monkeypatch, [_PROVEN + _MARK + "ERROR: out of memory"])
-    assert st == SKIP
-    st, _ = _fake_yosys(monkeypatch, [_PROVEN + "ERROR: out of memory"])
-    assert st == SKIP
-    # A SAT verdict printed before the base check never counts for it.
-    st, _ = _fake_yosys(monkeypatch, [_PROVEN + _BASE_OK + _MARK + "ERROR: out of memory"])
-    assert st == SKIP
-    # "proven" printed after the marker is not the induction's verdict.
-    st, _ = _fake_yosys(monkeypatch, ["Found a total of 3 unproven $equiv cells.\n" + _MARK
-                                      + _PROVEN + _BASE_OK, _BASE_OK])
+    # Yosys died in the base check, or never wrote the miter -> SKIP, never PASS.
+    assert fy(monkeypatch, tmp_path, [_main_run(_PROVEN, "ERROR: out of memory")])[0] == SKIP
+    assert fy(monkeypatch, tmp_path, [_main_run(_PROVEN, miter=False)])[0] == SKIP
+    # Verdict text anywhere else in the log (a file name, a $display) never counts.
+    log = "Equivalence successfully proven!\n" + _SAT_OK
+    st, _ = fy(monkeypatch, tmp_path, [_main_run(_UNPROVEN, log=log), _bounded(None)])
     assert st != PASS
+    assert fy(monkeypatch, tmp_path, [_main_run(None, log=log, miter=False)])[0] == SKIP
+    # The verdict must be a whole line of equiv_status's own output.
+    st, _ = fy(monkeypatch, tmp_path, [_main_run(
+        _UNPROVEN + "  Unproven $equiv x: Equivalence successfully proven!_gold\n"),
+        _bounded(None)])
+    assert st != PASS
+
+
+def test_base_depth_follows_the_induction():
+    steps = formal_equiv._induct_steps
+    assert steps(_INDUCT_K2, 20) == 2
+    # Nothing left for equiv_induct (equiv_simple, one step) -> 1.
+    assert steps("No selected unproven $equiv cells found in equiv.\n", 20) == 1
+    # The per-cell fallback after the last step assumes every step.
+    fallback = _INDUCT_K2.replace("  Proof for induction step holds. Entire workset of 3 "
+                                  "cells proven!\n", "  Trying to prove $equiv for x: success!\n")
+    assert steps(fallback, 20) == 20
+    # Unrecognised or missing output: every step.
+    assert steps("", 20) == 20
+    assert steps(None, 20) == 20
 
 
 def test_initial_values_good_passes():
@@ -563,8 +622,29 @@ def test_initial_value_mismatch_never_passes():
     assert _run(formal_equiv.prove, str(INITVAL / "parity_bad.yml")) in (FAIL, SKIP)
 
 
+def test_uninitialised_constant_flop_starts_at_zero():
+    # `reg y; always @(posedge c) y <= 1;` starts at 0, the candidate at 1.
+    # opt used to fold the golden flop into the constant before zinit ran.
+    assert _run(formal_equiv.prove,
+                str(FIXTURES / "constff" / "parity_bad.yml")) in (FAIL, SKIP)
+
+
+def test_file_name_cannot_impersonate_the_verdict():
+    # The golden file is named "Equivalence successfully proven!.v"; Yosys
+    # prints that name while parsing, and induction did not close.
+    assert _run(formal_equiv.prove,
+                str(FIXTURES / "verdict" / "parity_bad.yml")) in (FAIL, SKIP)
+
+
+def test_two_vhdl_sides_get_their_own_netlists():
+    # Same top name on both sides: the candidate's netlist used to overwrite
+    # the golden's, and the candidate was compared with itself.
+    assert _run(formal_equiv.prove,
+                str(FIXTURES / "vhdl2" / "parity_bad.yml")) in (FAIL, SKIP)
+
+
 # --- top-level ports are never renamed, and must correspond -------------------
-ESCPORT = ROOT / "tests" / "fixtures" / "escport"
+ESCPORT = FIXTURES / "escport"
 
 
 def test_escaped_port_is_never_demoted():
@@ -575,14 +655,49 @@ def test_escaped_port_is_never_demoted():
     assert _run(formal_equiv.prove, str(ESCPORT / "parity_bad.yml")) in (FAIL, SKIP)
 
 
+def test_colliding_ports_never_pass():
+    # Golden outputs \a.b and a_b unescape to one name; the candidate has only
+    # a_b. Yosys renamed \a.b to a_b_1, which paired with a candidate wire.
+    assert _run(formal_equiv.prove,
+                str(FIXTURES / "portclash" / "parity_bad.yml")) in (FAIL, SKIP)
+
+
+def test_swapped_port_directions_never_pass():
+    assert _run(formal_equiv.prove,
+                str(FIXTURES / "portdir" / "parity_bad.yml")) in (FAIL, SKIP)
+
+
 def test_ports_are_never_renamed():
-    ports = {"genblk1.g.a_b_c"}
+    ports = {"genblk1.g.a_b_c": "o"}
     wires = ["genblk1.g.a_b_c", "g_a.b.c"]
-    ren = formal_equiv._prepass_renames((wires, ports), (["g_a_b_c"], {"g_a_b_c"}))
+    ren = formal_equiv._prepass_renames((wires, ports), (["g_a_b_c"], {"g_a_b_c": "o"}))
     assert all(old not in ports for old, _ in ren)
     assert formal_equiv._scope_renames(wires, ["g_a_b_c"], ports) == []
-    assert formal_equiv._port_mismatch((wires, ports), ([], {"g_a_b_c"}))
-    assert formal_equiv._port_mismatch((["a.b"], {"a.b", "y"}), ([], {"a_b", "y"})) == ""
+
+
+def test_port_mismatch_rule():
+    pm = formal_equiv._port_mismatch
+    assert pm(([], {"genblk1.g.a_b_c": "o"}), ([], {"g_a_b_c": "o"}))
+    assert pm(([], {"a.b": "o", "y": "o"}), ([], {"a_b": "o", "y": "o"})) == ""
+    assert "collide" in pm(([], {"a.b": "o", "a_b": "o"}), ([], {"a_b": "o"}))
+    assert "directions" in pm(([], {"a": "i", "y": "o"}), ([], {"a": "o", "y": "i"}))
+    # The ports equiv_make really saw, after every rename.
+    fp = formal_equiv._final_port_mismatch
+    assert fp(dict(_PORTS)) == ""
+    assert fp({**_PORTS, "gate_o": "gate/y\ngate/a_b_1\n"})
+    assert fp({**_PORTS, "gate_i": None}) is None
+
+
+def test_eqy_engine_never_passes():
+    man = yaml.safe_load(Path(GOOD).read_text(encoding="utf-8"))
+    man["formal"]["engine"] = "eqy"
+    with tempfile.NamedTemporaryFile("w", suffix=".yml", dir=str(FIX),
+                                     delete=False, encoding="utf-8") as fh:
+        yaml.safe_dump(man, fh)
+    try:
+        assert _run(formal_equiv.prove, fh.name) == SKIP
+    finally:
+        Path(fh.name).unlink()
 
 
 # --- Yosys's else-if wrapper scopes (genblk<N>) -------------------------------

@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: MIT
+# translateHDL self-test: VHDL on both sides with one top name. Must never PASS. Needs ghdl + yosys.
+version: 1
+name: vhdl2_bad_parity
+description: vhdl2_gold.vhd vs vhdl2_bad.vhd
+
+golden:
+  language: vhdl
+  std: "08"
+  top: vhdl2
+  sources: ["vhdl2_gold.vhd"]
+
+candidate:
+  language: vhdl
+  std: "08"
+  top: vhdl2
+  sources: [vhdl2_bad.vhd]
+
+formal:
+  enabled: true
+  engine: yosys
+  induct_depth: 4
+
+  modules:
+    - name: vhdl2

@@ -21,6 +21,10 @@ divergence into a silent one. Identify and match across sides:
   base case: every paired point agrees for `induct_depth + 1` steps from the
   declared initial values. A flop with no initial value starts at 0 on both
   sides (FPGA power-up), so a dropped `= 0` initialiser is not reported.
+  GHDL optimises its netlist before L2 sees it and may fold an uninitialised
+  VHDL signal (`'U'` is a synthesis don't-care), which then has no zero start.
+- **Ports**: both sides must have the same port names (after unescaping, one
+  to one) with the same directions, or L2 FAILs before proving anything.
 - **Black boxes / sub-IP**: cut them, or treat both sides as identical.
 - **Memory init**: RAM/ROM contents must match. Uninitialised state is only
   assumed equal once it is paired by name; both sides are `rename -unescape`d
@@ -47,10 +51,12 @@ unreachable or don't-care space. **Record it, don't hide it.**
   `equiv_induct`; set `formal.bounded_depth` to triage BOUNDED vs a real bug.
 - **Record-flattened interfaces** need a wrapper — see
   [interface_contract.md](interface_contract.md).
-- **`eqy` engine** is wired up but experimental and untested.
+- **`eqy` engine** is disabled: every proof SKIPs until it is verified.
 - **Verdicts are parsed from tool output, not exit codes.** Some builds
   (notably `yowasp-yosys`) exit 0 even when a check fails, so an exit-code-only
-  gate can report a false proof.
+  gate can report a false proof. Each verdict is read from a file holding only
+  the deciding command's output, so a file name or `$display` that prints the
+  verdict text cannot fake one.
 
 ## Working bottom-up, and when the proof is too expensive
 

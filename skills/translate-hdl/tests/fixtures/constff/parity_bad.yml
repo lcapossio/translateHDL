@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT
+# translateHDL self-test: uninitialised constant-D flop vs one that starts at 1. Must never PASS. Needs ghdl + yosys.
+version: 1
+name: constff_bad_parity
+description: constff.v vs constff_bad.vhd
+
+golden:
+  language: verilog
+  top: constff
+  sources: ["constff.v"]
+
+candidate:
+  language: vhdl
+  std: "08"
+  top: constff
+  sources: [constff_bad.vhd]
+
+formal:
+  enabled: true
+  engine: yosys
+  induct_depth: 4
+  clock_model: global
+  modules:
+    - name: constff

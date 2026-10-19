@@ -40,13 +40,20 @@ def _stats(root: Path, side: dict, params: dict, tmp: Path, tag: str) -> dict:
     std = str(side.get("std", "08" if side["language"] == "vhdl" else "2001"))
     read_cmds = lang.yosys_read(root, side["top"], sources, params=params, std=std, workdir=tmp)
     stats_path = tmp / f"{tag}.json"
+    bb_path = tmp / f"{tag}_blackbox.txt"
+    # tmp is shared by every config: never read a previous config's stats.
+    stats_path.unlink(missing_ok=True)
+    bb_path.unlink(missing_ok=True)
     # flatten: count the whole design, not just the top's own cells (a
     # hierarchical golden vs a hierarchical candidate otherwise compares glue
     # logic, or whichever module stat happens to list first).
     # opt -full: implies opt_expr -mux_undef, which drops the undefined-arm
     # muxes Yosys' Verilog front end leaves behind inlined functions; without
     # it a function-heavy golden counts ~2x the cells of the same logic.
-    script = "\n".join([*read_cmds, "proc", "flatten", "memory", "opt -full",
+    # A port-only module is a blackbox to Yosys and stat leaves it out: list
+    # the blackboxes so such a top counts as empty instead of missing.
+    script = "\n".join([*read_cmds, f"tee -q -o {bb_path.as_posix()} select -list =A:blackbox",
+                        "proc", "flatten", "memory", "opt -full",
                         f"tee -o {stats_path.as_posix()} stat -json"])
     # Decide on output, not exit code (yowasp-yosys may exit 0 on error): if
     # synth errored, refuse to report bogus stats.
@@ -60,6 +67,11 @@ def _stats(root: Path, side: dict, params: dict, tmp: Path, tag: str) -> dict:
     # Pick the top by name; dict order is not the hierarchy order.
     top = next((v for k, v in mods.items()
                 if k.lstrip("\\").lower() == side["top"].lower()), None)
+    blackboxes = ({ln.strip().lstrip("\\").lower() for ln in
+                   bb_path.read_text(encoding="utf-8").splitlines() if "/" not in ln}
+                  if bb_path.exists() else set())
+    if top is None and side["top"].lower() in blackboxes:
+        top = {}  # port-only: no cells, no wires
     if top is None:
         raise RuntimeError(f"yosys stat for {tag}: top '{side['top']}' not among "
                            f"{sorted(k.lstrip(chr(92)) for k in mods)}")

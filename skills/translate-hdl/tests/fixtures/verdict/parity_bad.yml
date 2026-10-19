@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT
+# translateHDL self-test: the golden file name is the induction verdict text. Must never PASS. Needs ghdl + yosys.
+version: 1
+name: verdict_bad_parity
+description: Equivalence successfully proven!.v vs verdict_bad.vhd
+
+golden:
+  language: verilog
+  top: verdict
+  sources: ["Equivalence successfully proven!.v"]
+
+candidate:
+  language: vhdl
+  std: "08"
+  top: verdict
+  sources: [verdict_bad.vhd]
+
+formal:
+  enabled: true
+  engine: yosys
+  induct_depth: 4
+
+  modules:
+    - name: verdict

@@ -78,9 +78,9 @@ formal:
   bounded_depth: 40    # triage if induction can't close (BOUNDED vs real bug)
 ```
 
-Alternatively the **`eqy` engine** (`formal.engine: eqy`) is meant to match
-points across differing interfaces, but that path is **experimental and untested**
-here — validate it before relying on it.
+The **`eqy` engine** (`formal.engine: eqy`) was meant to match
+points across differing interfaces, but it is **disabled** (every proof SKIPs)
+until it is verified.
 
 ## Why bother being explicit
 

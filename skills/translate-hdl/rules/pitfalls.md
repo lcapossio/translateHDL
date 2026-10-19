@@ -42,8 +42,8 @@ reverses bit significance — translate the indexing, don't just copy the number
 VHDL enumerated state types get an encoding chosen by the synthesizer. If you
 hand-pick Verilog `localparam` codes, the encodings may differ — which is fine
 for behavior but can slow/break `equiv_induct` (it matches state bit-for-bit).
-Either keep encodings identical on both sides, or use the `eqy` engine which can
-map differing state via partitioning.
+Keep encodings identical on both sides where you can (the `eqy` engine, which
+could map differing state via partitioning, is disabled).
 
 ## Integer/real generics
 Verilog-2001 has no real parameters. Real VHDL generics must be precomputed to

@@ -36,7 +36,7 @@ runs a miter SAT check: **no counterexample within 80 solver steps (40 clock
 edges) of reset**, i.e. the
 designs are *bounded-equivalent* and the gap is a proof limitation, not a bug.
 Verdict: **BOUNDED**. Full unbounded closure needs a reachability-aware engine
-(`formal.engine: eqy`).
+(the `eqy` engine, currently disabled: BUG-046).
 
 ## Property verification (L2b) option
 

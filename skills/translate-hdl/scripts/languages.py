@@ -78,7 +78,7 @@ def _int_param(key: str, val) -> int:
     # bool is an int in Python (YAML true/false -> 1/0); anything else that is
     # not an integer (a float, a list) would be truncated or garbled.
     if not isinstance(val, int):
-        raise ValueError(f"parameter {key}={val!r}: only integers and strings are supported")
+        raise TypeError(f"parameter {key}={val!r}: only integers and strings are supported")
     return int(val)
 
 
