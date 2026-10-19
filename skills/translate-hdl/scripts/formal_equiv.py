@@ -151,6 +151,9 @@ def _name_prepass(root: Path, cmds: list[str], top: str, clock_model: str,
     # List the public wires and ports of the normalized side, then compute the
     # collision renames. On any failure return [] and let the main script report.
     wf, pf = tmp / f"{tag}_wires.txt", tmp / f"{tag}_ports.txt"
+    # tmp is shared by every config of a run: never read a previous config's list.
+    wf.unlink(missing_ok=True)
+    pf.unlink(missing_ok=True)
     script = "\n".join([*_normalize(cmds, top, clock_model),
                         f"tee -q -o {wf.as_posix()} select -list w:*",
                         f"tee -q -o {pf.as_posix()} select -list x:*"]) + "\n"
