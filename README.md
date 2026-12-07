@@ -32,7 +32,8 @@ Markdown plus Python, tied to no particular agent runtime. Entry point:
 
 The skill is [`skills/translate-hdl/`](skills/translate-hdl/) — self-contained
 Markdown and Python with no runtime-specific code. Any agent that can read a
-directory can use it; the rest is packaging.
+directory can use it; the rest is packaging. The SpaceWire examples require a
+repository checkout with the `external/spacewire_light` submodule initialized.
 
 **Any agent, no install.** Clone the repo and point the agent at
 [skills/translate-hdl/SKILL.md](skills/translate-hdl/SKILL.md), or copy
@@ -148,9 +149,9 @@ tool or an inconclusive/timed-out solver is SKIP, and a manifest with no
 ## Repository layout
 
 The **`skills/translate-hdl/`** directory is the self-contained, portable skill
-bundle — everything needed to run the skill lives inside it, and it can be
-copied into another project as-is. The repo root only adds packaging manifests,
-CI, license, README, and the spacewire_light submodule used by the examples.
+bundle. It can be copied into another project as-is. The repo root adds
+packaging manifests, CI, license, README, and the SpaceWire example sources
+as a submodule.
 
 ```
 AGENTS.md                       repo-root agent entry point
@@ -160,6 +161,7 @@ external/spacewire_light/       submodule used by the worked examples
 LICENSE  README.md
 skills/translate-hdl/           the skill bundle (portable):
   SKILL.md                        skill entry + workflow
+  LICENSE                         MIT notice for standalone copies
   AGENTS.md                       pointer, for use vendored on its own
   requirements.txt                python deps (pyyaml, pytest, ruff)
   ruff.toml                       pinned lint rule set

@@ -1,16 +1,21 @@
 # Examples
 
-These run against the **`external/spacewire_light`** submodule. Initialize it once:
+The `syncdff`, `spwlink`, and `spwstream_trace` examples require a full repository
+checkout with the `external/spacewire_light` submodule. Initialize the submodule
+from the repository root:
 
 ```sh
 git submodule update --init
 ```
 
-Each manifest is run with the parity ladder:
+Run each manifest with the parity ladder from `skills/translate-hdl/`:
 
 ```sh
 python scripts/parity.py examples/<name>/parity.yml [--strict]
 ```
+
+The [counter manifest](../tests/fixtures/counter/parity_good.yml) and its HDL
+sources are bundled for use from a standalone copy of the skill directory.
 
 The full ladder (esp. Layer 2 formal SEC) needs GHDL + Yosys together — natively
 in CI (OSS CAD Suite). On a split local toolchain run the sim layers where the

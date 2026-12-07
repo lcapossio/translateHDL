@@ -1,6 +1,12 @@
 ---
 name: translate-hdl
 description: Translate RTL between hardware description languages (VHDL to/from Verilog-2001, extensible to more) AND prove the translation is equivalent to the original. Use whenever the user asks to translate / port / convert / rewrite an HDL design from one language to another - e.g. "translate this VHDL to Verilog", "port this Verilog module to VHDL", "convert the core to Verilog", "rewrite this entity in Verilog" - or to verify/prove that an existing translation matches the original ("check parity", "prove these are equivalent", "is my Verilog port correct"). Produces a faithful, human-readable translation and runs a layered parity ladder whose centerpiece is formal sequential equivalence checking (Yosys equiv_induct).
+license: MIT
+compatibility: >-
+  The parity harness uses Python (3.12 tested in CI) and PyYAML 6.0 or newer.
+  The full ladder uses GHDL with synthesis support, Icarus Verilog (iverilog and vvp),
+  and Yosys with rename -unescape. Optional VHDL/PSL properties use the Yosys GHDL
+  plugin. Optional single-bench simulation uses cocotb.
 ---
 
 # translateHDL
@@ -76,6 +82,7 @@ the ladder stops, and why L2b is never an equivalence result.
 ## Extending
 
 Add a `Language` to [scripts/languages.py](scripts/languages.py) and a
-`rules/<from>_to_<to>.md` guide; the ladder is language-neutral. Worked cases
-(syncdff proven, spwlink bounded) and the cocotb option are in
-[examples/README.md](examples/README.md).
+`rules/<from>_to_<to>.md` guide; the ladder is language-neutral.
+[The examples guide](examples/README.md) covers the cocotb option and the worked
+SpaceWire cases (syncdff proven, spwlink bounded). Running the SpaceWire cases
+requires the full repository checkout with `external/spacewire_light` initialized.
