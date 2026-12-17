@@ -211,12 +211,29 @@ class Language:
         raise NotImplementedError
 
 
+def _verilog_incdirs(root: Path, sources: list[str]) -> list[str]:
+    """`-I` for every source file's directory, in source order.
+
+    Yosys resolves a `` `include `` relative to the including file; Icarus
+    only searches its working directory and `-I`. Passing each source's
+    directory gives the simulation and lint layers the same include files
+    the formal layers already see.
+    """
+    dirs: list[str] = []
+    for s in sources:
+        d = str((root / s).parent)
+        if d not in dirs:
+            dirs.append(d)
+    return [f"-I{d}" for d in dirs]
+
+
 class Verilog(Language):
     name = "verilog"
 
     def _compile(self, root: Path, top: str, sources: list[str], out: Path) -> None:
         require("iverilog")
-        run([tool("iverilog"), "-g2001", "-s", top, "-o", str(out), *sources], root)
+        run([tool("iverilog"), "-g2001", *_verilog_incdirs(root, sources),
+             "-s", top, "-o", str(out), *sources], root)
 
     def simulate(self, root, top, sources, *, std="2001", plusargs=None) -> str:
         require("iverilog", "vvp")
@@ -237,7 +254,8 @@ class Verilog(Language):
 
     def lint(self, root, sources, *, std="2001") -> None:
         require("iverilog")
-        run([tool("iverilog"), "-g2001", "-Wall", "-tnull", *sources], root)
+        run([tool("iverilog"), "-g2001", "-Wall", "-tnull", *_verilog_incdirs(root, sources),
+             *sources], root)
 
     def yosys_read(self, root, top, sources, *, params=None, std="2001", workdir=None) -> list[str]:
         require("yosys")

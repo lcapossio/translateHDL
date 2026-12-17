@@ -452,6 +452,21 @@ def test_string_needs_a_string_generic(val):
     assert languages.ghdl_generic_args({"MODE": val}, {"mode"}) == [f"-gMODE={val}"]
 
 
+def test_verilog_include_beside_the_source(tmp_path):
+    # Yosys resolves `include next to the including file; Icarus must too,
+    # or L1/L3 fail on RTL the formal layers read fine.
+    if not have("iverilog"):
+        pytest.skip("iverilog not present")
+    rtl = tmp_path / "rtl"
+    rtl.mkdir()
+    (rtl / "w.vh").write_text("`define W 4\n")
+    (rtl / "m.v").write_text('`include "w.vh"\nmodule m(output wire [`W-1:0] y);\n'
+                             "assign y = 0;\nendmodule\n")
+    root = tmp_path / "manifests"
+    root.mkdir()
+    languages.Verilog().lint(root, ["../rtl/m.v"])
+
+
 def test_vhdl_string_generics(tmp_path):
     # The type comes from GHDL's analysed tree, never from reading the text:
     # comments, literals, directives and odd line ends cannot fake one.
