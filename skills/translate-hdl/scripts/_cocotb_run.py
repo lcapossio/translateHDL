@@ -116,13 +116,11 @@ def main(argv: list[str] | None = None) -> int:
         build_kwargs["build_args"] = ghdl_args
     else:
         hdl_toplevel_lang = "verilog"
-        # Each source's directory, then the side's include_dirs, as
-        # languages._verilog_incdirs gives the other layers.
-        incs: list[str] = []
-        for d in [*(str(Path(s).resolve().parent) for s in args.sources), *args.include_dirs]:
-            if d not in incs:
-                incs.append(d)
-        build_kwargs["includes"] = incs
+        # Look beside the including file first, then in the side's
+        # include_dirs, as languages._icarus_include_args gives the other
+        # layers.
+        build_kwargs["build_args"] = ["-grelative-include"]
+        build_kwargs["includes"] = args.include_dirs
         # cocotb's Icarus runner already passes -g2012 (it needs the cocotb VPI
         # dump bench compiled in that gen); don't fight it by adding -g2001.
 

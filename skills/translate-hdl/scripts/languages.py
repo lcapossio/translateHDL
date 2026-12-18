@@ -30,6 +30,7 @@ synth_resource_compare.py); Verilog is read natively.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
@@ -218,26 +219,43 @@ class Language:
         raise NotImplementedError
 
 
-def _verilog_incdirs(root: Path, sources: list[str],
-                     include_dirs: list[str] | None = None) -> list[str]:
-    """`-I` for every source file's directory, in source order, then for
-    each of the side's `include_dirs`.
+def _icarus_include_args(include_dirs: list[str] | None = None) -> list[str]:
+    """Icarus `` `include `` search arguments matching what Yosys reads.
 
-    Yosys resolves a `` `include `` relative to the including file; Icarus
-    only searches its working directory and `-I`. Passing each source's
-    directory gives the simulation and lint layers the same include files
-    the formal layers already see; `include_dirs` add the rest (generated
-    headers, a shared include tree) to every tool alike.
+    Yosys looks for an include file in the working directory, then beside
+    the including file, then in each `-I` directory. Icarus searches only
+    its working directory and `-I` unless told otherwise:
+    `-grelative-include` makes it look beside the including file first,
+    then fall back to its usual search. Listing every source's directory as
+    `-I` instead would be wrong: with two same-named headers in two source
+    directories, Icarus would take the first for every file while Yosys
+    takes each file's own. The one order the two tools still disagree on is
+    a header in the manifest's directory that shares its name with one
+    beside the including source: Yosys reads the first, Icarus the second.
     """
-    dirs: list[str] = []
-    for d in [*(str((root / s).parent) for s in sources), *(include_dirs or [])]:
-        if d not in dirs:
-            dirs.append(d)
-    return [f"-I{d}" for d in dirs]
+    return ["-grelative-include", *(f"-I{d}" for d in include_dirs or [])]
 
 
-def _yosys_incdirs(include_dirs: list[str] | None) -> str:
-    return "".join(f" -I{yosys_path(d)}" for d in include_dirs or [])
+def _yosys_incdirs(root: Path, include_dirs: list[str] | None) -> str:
+    """`-I` options for read_verilog, relative to the manifest directory.
+
+    Yosys runs in the manifest directory and splits an `-I` value at
+    whitespace even when it is quoted, so each directory goes in relative
+    to it: whitespace in the path above the manifest stays out of the
+    command. resolve_include_dirs refuses a directory written with
+    whitespace in the manifest.
+    """
+    out = ""
+    for d in include_dirs or []:
+        try:
+            rel = os.path.relpath(d, root)
+        except ValueError:      # another Windows drive: no relative path
+            rel = d
+        rel = Path(rel).as_posix()
+        if any(c.isspace() for c in rel):
+            raise ValueError(f"Yosys cannot take an include directory with whitespace: {rel}")
+        out += f" -I{rel}"
+    return out
 
 
 class Verilog(Language):
@@ -246,7 +264,7 @@ class Verilog(Language):
     def _compile(self, root: Path, top: str, sources: list[str], out: Path,
                  include_dirs: list[str] | None = None) -> None:
         require("iverilog")
-        run([tool("iverilog"), "-g2001", *_verilog_incdirs(root, sources, include_dirs),
+        run([tool("iverilog"), "-g2001", *_icarus_include_args(include_dirs),
              "-s", top, "-o", str(out), *sources], root)
 
     def simulate(self, root, top, sources, *, std="2001", plusargs=None,
@@ -271,12 +289,12 @@ class Verilog(Language):
     def lint(self, root, sources, *, std="2001", include_dirs=None) -> None:
         require("iverilog")
         run([tool("iverilog"), "-g2001", "-Wall", "-tnull",
-             *_verilog_incdirs(root, sources, include_dirs), *sources], root)
+             *_icarus_include_args(include_dirs), *sources], root)
 
     def yosys_read(self, root, top, sources, *, params=None, std="2001", workdir=None,
                    include_dirs=None) -> list[str]:
         require("yosys")
-        cmds = [f"read_verilog{_yosys_incdirs(include_dirs)} "
+        cmds = [f"read_verilog{_yosys_incdirs(root, include_dirs)} "
                 + " ".join(yosys_path(s) for s in sources)]
         pre, chparam = verilog_param_cmds(top, params)
         cmds += [*pre, f"hierarchy -check -top {top}{chparam}"]
@@ -293,7 +311,7 @@ class Verilog(Language):
         require("yosys")
         files = " ".join(yosys_path(s) for s in [*sources, *(props or [])])
         pre, chparam = verilog_param_cmds(top, params)
-        return [f"read_verilog -sv -formal{_yosys_incdirs(include_dirs)} {files}", *pre,
+        return [f"read_verilog -sv -formal{_yosys_incdirs(root, include_dirs)} {files}", *pre,
                 f"hierarchy -check -top {top}{chparam}"]
 
 

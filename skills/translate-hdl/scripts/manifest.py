@@ -71,14 +71,9 @@ def validate(man: dict, root: Path) -> list[tuple[str, str, str]]:
 
 def _check_include_dirs(spec: dict, root: Path, side: str) -> tuple[str, str, str]:
     tag = f"{side} include_dirs"
-    dirs = spec["include_dirs"]
-    if str(spec["language"]).lower() != "verilog":
-        return tag, FAIL, "include_dirs are Verilog `include search paths; this side is not Verilog"
-    if not isinstance(dirs, list) or not all(isinstance(d, str) for d in dirs):
-        return tag, FAIL, "include_dirs must be a list of directory paths"
     try:
-        resolve_include_dirs(root, spec)
-    except FileNotFoundError as exc:
+        dirs = resolve_include_dirs(root, spec)
+    except (FileNotFoundError, ValueError) as exc:
         return tag, FAIL, str(exc)
     return tag, PASS, f"{len(dirs)} directories"
 

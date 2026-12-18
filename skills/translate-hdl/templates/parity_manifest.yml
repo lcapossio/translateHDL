@@ -23,8 +23,10 @@ candidate:                   # the translation under test
   top: mymod
   sources:
     - rtl/mymod.v
-  # Verilog only, optional: `include search directories beyond each source's
-  # own (always searched), e.g. generated headers. Every layer uses them.
+  # Verilog only, optional, on either side: `include search directories
+  # beyond the including file's own (always searched first), e.g. generated
+  # headers. Every layer uses them. Relative to this manifest; no whitespace
+  # (Yosys cannot take it in an -I path).
   # include_dirs:
   #   - build/gen
 
