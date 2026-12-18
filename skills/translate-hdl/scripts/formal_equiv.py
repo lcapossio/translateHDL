@@ -115,6 +115,7 @@ from _common import (
     have,
     load_manifest,
     manifest_root,
+    resolve_include_dirs,
     resolve_sources,
     run_output,
     tool,
@@ -134,7 +135,8 @@ def _read_cmds(root: Path, side: dict, top: str, params: dict, tmp: Path,
     # write the same netlist file, and the golden would be the candidate.
     workdir = tmp / tag
     workdir.mkdir(exist_ok=True)
-    return lang.yosys_read(root, top, sources, params=params, std=std, workdir=workdir)
+    return lang.yosys_read(root, top, sources, params=params, std=std, workdir=workdir,
+                           include_dirs=resolve_include_dirs(root, side))
 
 
 CLOCK_MODELS = ("clk2fflogic", "global")

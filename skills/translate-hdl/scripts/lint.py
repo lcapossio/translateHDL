@@ -26,20 +26,23 @@ from _common import (
     have,
     load_manifest,
     manifest_root,
+    resolve_include_dirs,
     resolve_sources,
     run_output,
     tool,
 )
 
 
-def _yosys_check(root: Path, top: str, sources: list[str], params: dict | None) -> tuple[bool, str]:
+def _yosys_check(root: Path, top: str, sources: list[str], params: dict | None,
+                 include_dirs: list[str] | None = None) -> tuple[bool, str]:
     # Decide on OUTPUT, not exit code: yowasp-yosys exits 0 even when
     # `check -assert` reports problems (e.g. multiple conflicting drivers), so an
     # exit-code-only check could pass a structurally broken design. `check`
     # prints "Found and reported N problems."; we parse N.
     # as_posix: yosys reads a backslash as an escape, so a Windows path must be
     # forward-slashed before it reaches read_verilog.
-    cmds = ["read_verilog " + " ".join(Path(s).as_posix() for s in sources)]
+    incs = "".join(f" -I{Path(d).as_posix()}" for d in include_dirs or [])
+    cmds = [f"read_verilog{incs} " + " ".join(Path(s).as_posix() for s in sources)]
     pre, chparam = languages.verilog_param_cmds(top, params)
     cmds += [*pre, f"hierarchy -check -top {top}{chparam}", "proc", "check"]
     _, out = run_output([tool("yosys"), "-"], root, input_text="\n".join(cmds) + "\n")
@@ -55,8 +58,9 @@ def _lint_side(root: Path, side: dict, res: LayerResult, label: str) -> None:
     lang = languages.get(side["language"])
     sources = resolve_sources(root, side["sources"])
     std = str(side.get("std", "08" if side["language"] == "vhdl" else "2001"))
+    incdirs = resolve_include_dirs(root, side)
     try:
-        lang.lint(root, sources, std=std)
+        lang.lint(root, sources, std=std, include_dirs=incdirs)
         res.add(f"{label}:{side['language']} analyze", PASS)
     except ToolMissing as exc:
         res.add(f"{label}:{side['language']} analyze", SKIP, str(exc))
@@ -65,7 +69,8 @@ def _lint_side(root: Path, side: dict, res: LayerResult, label: str) -> None:
     if side["language"] == "verilog":
         if have("yosys"):
             try:
-                ok, detail = _yosys_check(root, side["top"], sources, side.get("params"))
+                ok, detail = _yosys_check(root, side["top"], sources, side.get("params"),
+                                          incdirs)
                 res.add(f"{label}: yosys structural check", PASS if ok else FAIL, detail)
             except Exception as exc:  # noqa: BLE001 - report any structural failure
                 res.add(f"{label}: yosys structural check", FAIL, str(exc))

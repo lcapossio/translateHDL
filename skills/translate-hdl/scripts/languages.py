@@ -188,84 +188,102 @@ def ghdl_generic_args(params: dict | None,
 class Language:
     name: str = ""
 
+    # include_dirs: a side's resolved `include_dirs` (Verilog only; the
+    # manifest check refuses them on a VHDL side).
+
     def simulate(self, root: Path, top: str, sources: list[str], *,
-                 std: str = "08", plusargs: list[str] | None = None) -> str:
+                 std: str = "08", plusargs: list[str] | None = None,
+                 include_dirs: list[str] | None = None) -> str:
         raise NotImplementedError
 
     def simulate_vcd(self, root: Path, top: str, sources: list[str], vcd: Path, *,
-                     std: str = "08") -> str:
+                     std: str = "08", include_dirs: list[str] | None = None) -> str:
         raise NotImplementedError
 
-    def lint(self, root: Path, sources: list[str], *, std: str = "08") -> None:
+    def lint(self, root: Path, sources: list[str], *, std: str = "08",
+             include_dirs: list[str] | None = None) -> None:
         raise NotImplementedError
 
     def yosys_read(self, root: Path, top: str, sources: list[str], *,
                    params: dict[str, int] | None = None, std: str = "08",
-                   workdir: Path | None = None) -> list[str]:
+                   workdir: Path | None = None,
+                   include_dirs: list[str] | None = None) -> list[str]:
         raise NotImplementedError
 
     def yosys_read_formal(self, root: Path, top: str, sources: list[str], *,
                           props: list[str] | None = None,
                           params: dict[str, int] | None = None, std: str = "08",
-                          workdir: Path | None = None) -> list[str]:
+                          workdir: Path | None = None,
+                          include_dirs: list[str] | None = None) -> list[str]:
         raise NotImplementedError
 
 
-def _verilog_incdirs(root: Path, sources: list[str]) -> list[str]:
-    """`-I` for every source file's directory, in source order.
+def _verilog_incdirs(root: Path, sources: list[str],
+                     include_dirs: list[str] | None = None) -> list[str]:
+    """`-I` for every source file's directory, in source order, then for
+    each of the side's `include_dirs`.
 
     Yosys resolves a `` `include `` relative to the including file; Icarus
     only searches its working directory and `-I`. Passing each source's
     directory gives the simulation and lint layers the same include files
-    the formal layers already see.
+    the formal layers already see; `include_dirs` add the rest (generated
+    headers, a shared include tree) to every tool alike.
     """
     dirs: list[str] = []
-    for s in sources:
-        d = str((root / s).parent)
+    for d in [*(str((root / s).parent) for s in sources), *(include_dirs or [])]:
         if d not in dirs:
             dirs.append(d)
     return [f"-I{d}" for d in dirs]
 
 
+def _yosys_incdirs(include_dirs: list[str] | None) -> str:
+    return "".join(f" -I{yosys_path(d)}" for d in include_dirs or [])
+
+
 class Verilog(Language):
     name = "verilog"
 
-    def _compile(self, root: Path, top: str, sources: list[str], out: Path) -> None:
+    def _compile(self, root: Path, top: str, sources: list[str], out: Path,
+                 include_dirs: list[str] | None = None) -> None:
         require("iverilog")
-        run([tool("iverilog"), "-g2001", *_verilog_incdirs(root, sources),
+        run([tool("iverilog"), "-g2001", *_verilog_incdirs(root, sources, include_dirs),
              "-s", top, "-o", str(out), *sources], root)
 
-    def simulate(self, root, top, sources, *, std="2001", plusargs=None) -> str:
+    def simulate(self, root, top, sources, *, std="2001", plusargs=None,
+                 include_dirs=None) -> str:
         require("iverilog", "vvp")
         out = root / f".{top}.vvp"
-        self._compile(root, top, sources, out)
+        self._compile(root, top, sources, out, include_dirs)
         try:
             return run_capture([tool("vvp"), str(out), *(plusargs or [])], root)
         finally:
             out.unlink(missing_ok=True)
 
-    def simulate_vcd(self, root, top, sources, vcd, *, std="2001") -> str:
+    def simulate_vcd(self, root, top, sources, vcd, *, std="2001", include_dirs=None) -> str:
         # The bench must honour +WAVE=<path>. Give the receiving reg room
         # for a real path - at least `reg [4095:0]` (512 chars); a
         # `reg [1023:0]` holds 128 and $value$plusargs front-truncates
         # silently past that. Worked bench:
         # tests/fixtures/counter/counter_trace_tb.v
-        return self.simulate(root, top, sources, plusargs=[f"+WAVE={vcd}"])
+        return self.simulate(root, top, sources, plusargs=[f"+WAVE={vcd}"],
+                             include_dirs=include_dirs)
 
-    def lint(self, root, sources, *, std="2001") -> None:
+    def lint(self, root, sources, *, std="2001", include_dirs=None) -> None:
         require("iverilog")
-        run([tool("iverilog"), "-g2001", "-Wall", "-tnull", *_verilog_incdirs(root, sources),
-             *sources], root)
+        run([tool("iverilog"), "-g2001", "-Wall", "-tnull",
+             *_verilog_incdirs(root, sources, include_dirs), *sources], root)
 
-    def yosys_read(self, root, top, sources, *, params=None, std="2001", workdir=None) -> list[str]:
+    def yosys_read(self, root, top, sources, *, params=None, std="2001", workdir=None,
+                   include_dirs=None) -> list[str]:
         require("yosys")
-        cmds = ["read_verilog " + " ".join(yosys_path(s) for s in sources)]
+        cmds = [f"read_verilog{_yosys_incdirs(include_dirs)} "
+                + " ".join(yosys_path(s) for s in sources)]
         pre, chparam = verilog_param_cmds(top, params)
         cmds += [*pre, f"hierarchy -check -top {top}{chparam}"]
         return cmds
 
     def yosys_read_formal(self, root, top, sources, *, props=None, params=None,
-                          std="2001", workdir=None) -> list[str]:
+                          std="2001", workdir=None, include_dirs=None) -> list[str]:
         # -formal keeps assert/assume as $assert/$assume cells instead of
         # discarding them; -sv accepts the SystemVerilog assertion forms native
         # Yosys supports - immediate `assert`, `$past` in clocked blocks - NOT
@@ -275,7 +293,7 @@ class Verilog(Language):
         require("yosys")
         files = " ".join(yosys_path(s) for s in [*sources, *(props or [])])
         pre, chparam = verilog_param_cmds(top, params)
-        return [f"read_verilog -sv -formal {files}", *pre,
+        return [f"read_verilog -sv -formal{_yosys_incdirs(include_dirs)} {files}", *pre,
                 f"hierarchy -check -top {top}{chparam}"]
 
 
@@ -289,7 +307,8 @@ class Vhdl(Language):
             cf.unlink()
         run([tool("ghdl"), "-a", f"--std={std}", "-fsynopsys", *sources], root)
 
-    def simulate(self, root, top, sources, *, std="08", plusargs=None) -> str:
+    def simulate(self, root, top, sources, *, std="08", plusargs=None,
+                 include_dirs=None) -> str:
         require("ghdl")
         self._analyze(root, sources, std)
         run([tool("ghdl"), "-e", f"--std={std}", "-fsynopsys", top], root)
@@ -302,7 +321,7 @@ class Vhdl(Language):
             for cf in root.glob("work-obj*.cf"):
                 cf.unlink()
 
-    def simulate_vcd(self, root, top, sources, vcd, *, std="08") -> str:
+    def simulate_vcd(self, root, top, sources, vcd, *, std="08", include_dirs=None) -> str:
         require("ghdl")
         self._analyze(root, sources, std)
         run([tool("ghdl"), "-e", f"--std={std}", "-fsynopsys", top], root)
@@ -316,7 +335,7 @@ class Vhdl(Language):
             for cf in root.glob("work-obj*.cf"):
                 cf.unlink()
 
-    def lint(self, root, sources, *, std="08") -> None:
+    def lint(self, root, sources, *, std="08", include_dirs=None) -> None:
         require("ghdl")
         self._analyze(root, sources, std)
 
@@ -335,7 +354,8 @@ class Vhdl(Language):
         for cf in root.glob("work-obj*.cf"):
             cf.unlink()
 
-    def yosys_read(self, root, top, sources, *, params=None, std="08", workdir=None) -> list[str]:
+    def yosys_read(self, root, top, sources, *, params=None, std="08", workdir=None,
+                   include_dirs=None) -> list[str]:
         require("ghdl", "yosys")
         workdir = workdir or root
         net = workdir / f"_vhdl_netlist_{top}.v"
@@ -343,7 +363,7 @@ class Vhdl(Language):
         return [f"read_verilog {net.as_posix()}", f"hierarchy -check -top {top}"]
 
     def yosys_read_formal(self, root, top, sources, *, props=None, params=None,
-                          std="08", workdir=None) -> list[str]:
+                          std="08", workdir=None, include_dirs=None) -> list[str]:
         # PSL cannot survive the `ghdl --synth --out=verilog` netlist bridge used
         # by yosys_read, so property checking goes through the ghdl-yosys-plugin
         # instead: yosys' `ghdl` command elaborates in-process with -fpsl, keeping

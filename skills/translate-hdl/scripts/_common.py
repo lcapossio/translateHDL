@@ -206,6 +206,21 @@ def resolve_sources(root: Path, sources: list[str]) -> list[str]:
     return out
 
 
+def resolve_include_dirs(root: Path, side: dict) -> list[str]:
+    """A side's optional `include_dirs`, resolved against the manifest.
+
+    Verilog `` `include `` search directories beyond each source's own; the
+    manifest check (manifest.py) refuses them on a non-Verilog side.
+    """
+    out: list[str] = []
+    for d in side.get("include_dirs") or []:
+        p = root / d
+        if not p.is_dir():
+            raise FileNotFoundError(f"include directory not found: {p}")
+        out.append(str(p))
+    return out
+
+
 def cli_main(layer_fn) -> None:
     """Run a layer function as a CLI: ``layer_fn(manifest_path) -> LayerResult``."""
     if len(sys.argv) != 2:

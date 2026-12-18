@@ -23,6 +23,10 @@ candidate:                   # the translation under test
   top: mymod
   sources:
     - rtl/mymod.v
+  # Verilog only, optional: `include search directories beyond each source's
+  # own (always searched), e.g. generated headers. Every layer uses them.
+  # include_dirs:
+  #   - build/gen
 
 # ---- Layer 0: interface check ------------------------------------------------
 interface:

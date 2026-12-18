@@ -36,7 +36,7 @@ import manifest as manifest_mod  # noqa: E402
 import parity  # noqa: E402
 import properties  # noqa: E402
 import synth_compare  # noqa: E402
-from _common import FAIL, N_A, PASS, SKIP, have  # noqa: E402
+from _common import FAIL, N_A, PASS, SKIP, have, resolve_include_dirs  # noqa: E402
 
 FIX = ROOT / "tests" / "fixtures" / "counter"
 GOOD = str(FIX / "parity_good.yml")
@@ -465,6 +465,49 @@ def test_verilog_include_beside_the_source(tmp_path):
     root = tmp_path / "manifests"
     root.mkdir()
     languages.Verilog().lint(root, ["../rtl/m.v"])
+
+
+def test_verilog_include_dirs(tmp_path):
+    # A generated header outside the RTL directory: the side's include_dirs
+    # reach Icarus (L1/L3) and Yosys (L1/L2/L4) alike.
+    if not (have("iverilog") and have("yosys")):
+        pytest.skip("iverilog or yosys not present")
+    gen, rtl = tmp_path / "gen", tmp_path / "rtl"
+    gen.mkdir()
+    rtl.mkdir()
+    (gen / "c.vh").write_text("localparam integer W = 4;\n")
+    (rtl / "m.v").write_text('module m(output wire [3:0] y);\n`include "c.vh"\n'
+                             "assign y = W;\nendmodule\n")
+    side = {"language": "verilog", "top": "m", "sources": ["rtl/m.v"], "include_dirs": ["gen"]}
+    incs = resolve_include_dirs(tmp_path, side)
+    assert incs == [str(gen)]
+    with pytest.raises(subprocess.CalledProcessError):
+        languages.Verilog().lint(tmp_path, ["rtl/m.v"])
+    languages.Verilog().lint(tmp_path, ["rtl/m.v"], include_dirs=incs)
+    cmds = languages.Verilog().yosys_read(tmp_path, "m", ["rtl/m.v"], include_dirs=incs)
+    subprocess.run(["yosys", "-q", "-p", "; ".join(cmds)], check=True, cwd=tmp_path)
+
+
+def test_include_dirs_manifest_check(tmp_path):
+    (tmp_path / "gen").mkdir()
+    (tmp_path / "m.v").write_text("module m; endmodule\n")
+    (tmp_path / "m.vhd").write_text("")
+
+    def check(golden: dict) -> tuple[str, str]:
+        man = {"golden": {"top": "m", **golden},
+               "candidate": {"language": "verilog", "top": "m", "sources": ["m.v"]}}
+        hits = [(st, d) for tag, st, d in manifest_mod.validate(man, tmp_path)
+                if tag == "golden include_dirs"]
+        assert len(hits) == 1
+        return hits[0]
+
+    assert check({"language": "verilog", "sources": ["m.v"], "include_dirs": ["gen"]})[0] == PASS
+    st, detail = check({"language": "verilog", "sources": ["m.v"], "include_dirs": ["nope"]})
+    assert st == FAIL and "not found" in detail
+    st, detail = check({"language": "verilog", "sources": ["m.v"], "include_dirs": "gen"})
+    assert st == FAIL and "list" in detail
+    st, detail = check({"language": "vhdl", "sources": ["m.vhd"], "include_dirs": ["gen"]})
+    assert st == FAIL and "not Verilog" in detail
 
 
 def test_vhdl_string_generics(tmp_path):
