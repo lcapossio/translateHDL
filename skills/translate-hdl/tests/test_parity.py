@@ -36,7 +36,7 @@ import manifest as manifest_mod  # noqa: E402
 import parity  # noqa: E402
 import properties  # noqa: E402
 import synth_compare  # noqa: E402
-from _common import FAIL, N_A, PASS, SKIP, have  # noqa: E402
+from _common import FAIL, N_A, PASS, SKIP, have, resolve_include_dirs  # noqa: E402
 
 FIX = ROOT / "tests" / "fixtures" / "counter"
 GOOD = str(FIX / "parity_good.yml")
@@ -450,6 +450,145 @@ def test_string_needs_a_string_generic(val):
     with pytest.raises(ValueError):
         languages.ghdl_generic_args({"MODE": val}, {"other"})
     assert languages.ghdl_generic_args({"MODE": val}, {"mode"}) == [f"-gMODE={val}"]
+
+
+def test_verilog_include_beside_the_source(tmp_path):
+    # Yosys resolves `include next to the including file; Icarus must too,
+    # or L1/L3 fail on RTL the formal layers read fine.
+    if not have("iverilog"):
+        pytest.skip("iverilog not present")
+    rtl = tmp_path / "rtl"
+    rtl.mkdir()
+    (rtl / "w.vh").write_text("`define W 4\n")
+    (rtl / "m.v").write_text('`include "w.vh"\nmodule m(output wire [`W-1:0] y);\n'
+                             "assign y = 0;\nendmodule\n")
+    root = tmp_path / "manifests"
+    root.mkdir()
+    languages.Verilog().lint(root, ["../rtl/m.v"])
+
+
+def test_verilog_include_dirs(tmp_path):
+    # A generated header outside the RTL directory: the side's include_dirs
+    # reach Icarus (L1/L3) and Yosys (L1/L2/L4) alike. The manifest sits
+    # under a path with a space: Yosys gets the include directory relative
+    # to it, because it splits an -I value at whitespace even when quoted.
+    if not (have("iverilog") and have("yosys")):
+        pytest.skip("iverilog or yosys not present")
+    tmp_path = tmp_path / "check out"
+    gen, rtl = tmp_path / "gen", tmp_path / "rtl"
+    gen.mkdir(parents=True)
+    rtl.mkdir()
+    (gen / "c.vh").write_text("localparam integer W = 4;\n")
+    (rtl / "m.v").write_text('module m(output wire [3:0] y);\n`include "c.vh"\n'
+                             "assign y = W;\nendmodule\n")
+    side = {"language": "verilog", "top": "m", "sources": ["rtl/m.v"], "include_dirs": ["gen"]}
+    incs = resolve_include_dirs(tmp_path, side)
+    assert incs == [str(gen)]
+    with pytest.raises(subprocess.CalledProcessError):
+        languages.Verilog().lint(tmp_path, ["rtl/m.v"])
+    languages.Verilog().lint(tmp_path, ["rtl/m.v"], include_dirs=incs)
+    cmds = languages.Verilog().yosys_read(tmp_path, "m", ["rtl/m.v"], include_dirs=incs)
+    assert cmds[0] == "read_verilog -Igen rtl/m.v"
+    subprocess.run(["yosys", "-q", "-p", "; ".join(cmds)], check=True, cwd=tmp_path)
+
+
+def test_icarus_reads_each_files_own_header(tmp_path):
+    # Two source directories with a header of the same name: Yosys reads
+    # each file's own, so Icarus must too (not the first -I match for all).
+    if not (have("iverilog") and have("vvp")):
+        pytest.skip("iverilog not present")
+    for sub, val in (("a", 1), ("b", 2)):
+        (tmp_path / sub).mkdir()
+        (tmp_path / sub / "h.vh").write_text(f"`define V {val}\n")
+        (tmp_path / sub / f"m{sub}.v").write_text(
+            f'`include "h.vh"\nmodule m{sub}(output wire [1:0] y);\nassign y = `V;\nendmodule\n')
+    (tmp_path / "tb.v").write_text(
+        "module tb; wire [1:0] a, b; ma ua(a); mb ub(b);\n"
+        'initial #1 $display("A=%0d B=%0d", a, b); endmodule\n')
+    out = languages.Verilog().simulate(tmp_path, "tb", ["a/ma.v", "b/mb.v", "tb.v"])
+    assert "A=1 B=2" in out, out
+
+
+def test_include_dirs_refused_outside_the_manifest_layer(tmp_path):
+    # `--only` skips the manifest layer, so the resolver checks for itself.
+    (tmp_path / "gen").mkdir()
+    (tmp_path / "sp ace").mkdir()
+    with pytest.raises(ValueError, match="not Verilog"):
+        resolve_include_dirs(tmp_path, {"language": "vhdl", "include_dirs": ["gen"]})
+    with pytest.raises(ValueError, match="list"):
+        resolve_include_dirs(tmp_path, {"language": "verilog", "include_dirs": "gen"})
+    with pytest.raises(ValueError, match="whitespace"):
+        resolve_include_dirs(tmp_path, {"language": "verilog", "include_dirs": ["sp ace"]})
+    with pytest.raises(FileNotFoundError):
+        resolve_include_dirs(tmp_path, {"language": "verilog", "include_dirs": ["nope"]})
+    assert resolve_include_dirs(tmp_path, {"language": "verilog"}) == []
+
+
+def test_include_dirs_manifest_check(tmp_path):
+    (tmp_path / "gen").mkdir()
+    (tmp_path / "sp ace").mkdir()
+    (tmp_path / "m.v").write_text("module m; endmodule\n")
+    (tmp_path / "m.vhd").write_text("")
+
+    def check(golden: dict) -> tuple[str, str]:
+        man = {"golden": {"top": "m", **golden},
+               "candidate": {"language": "verilog", "top": "m", "sources": ["m.v"]}}
+        hits = [(st, d) for tag, st, d in manifest_mod.validate(man, tmp_path)
+                if tag == "golden include_dirs"]
+        assert len(hits) == 1
+        return hits[0]
+
+    assert check({"language": "verilog", "sources": ["m.v"], "include_dirs": ["gen"]})[0] == PASS
+    st, detail = check({"language": "verilog", "sources": ["m.v"], "include_dirs": ["nope"]})
+    assert st == FAIL and "not found" in detail
+    st, detail = check({"language": "verilog", "sources": ["m.v"], "include_dirs": "gen"})
+    assert st == FAIL and "list" in detail
+    st, detail = check({"language": "verilog", "sources": ["m.v"], "include_dirs": ["sp ace"]})
+    assert st == FAIL and "whitespace" in detail
+    st, detail = check({"language": "vhdl", "sources": ["m.vhd"], "include_dirs": ["gen"]})
+    assert st == FAIL and "not Verilog" in detail
+
+
+def test_include_dirs_through_the_ladder(tmp_path):
+    # End to end: a header from include_dirs reaches lint, the formal proof
+    # and synthesis. Pointing the candidate at a header with another value
+    # must make the proof FAIL, which shows L2 really read the header from
+    # include_dirs.
+    if not (have("iverilog") and have("yosys")):
+        pytest.skip("iverilog or yosys not present")
+    root = tmp_path
+    for sub, step in (("gen", 1), ("gen2", 2)):
+        (root / sub).mkdir(parents=True)
+        (root / sub / "step.vh").write_text(f"localparam [3:0] STEP = {step};\n")
+    (root / "rtl").mkdir()
+    for name in ("gold", "cand"):
+        (root / "rtl" / f"{name}.v").write_text(
+            "module ctr(input wire clk, input wire rst, output reg [3:0] q);\n"
+            '`include "step.vh"\n'
+            "always @(posedge clk) if (rst) q <= 4'd0; else q <= q + STEP;\n"
+            "endmodule\n")
+
+    def manifest(cand_gen: str) -> Path:
+        man = {
+            "version": 1, "name": "incdirs",
+            "golden": {"language": "verilog", "top": "ctr", "sources": ["rtl/gold.v"],
+                       "include_dirs": ["gen"]},
+            "candidate": {"language": "verilog", "top": "ctr", "sources": ["rtl/cand.v"],
+                          "include_dirs": [cand_gen]},
+            "interface": {"top": "ctr"},
+            "formal": {"enabled": True, "engine": "yosys", "induct_depth": 4,
+                       "modules": [{"name": "ctr", "param_sets": [{}]}]},
+            "synth": {"enabled": True},
+        }
+        path = root / f"parity_{cand_gen}.yml"
+        path.write_text(yaml.safe_dump(man, sort_keys=False))
+        return path
+
+    out = _parity_out(str(manifest("gen")), "--only", "MAN,L1,L2,L4", "--strict")
+    assert "RESULT: PASS" in out, out
+    assert all(re.search(rf"^  {tag}\s+PASS", out, re.MULTILINE) for tag in ("L1", "L2", "L4")), out
+    out = _parity_out(str(manifest("gen2")), "--only", "MAN,L1,L2")
+    assert re.search(r"^  L1\s+PASS", out, re.MULTILINE) and re.search(r"^  L2\s+FAIL", out, re.MULTILINE), out
 
 
 def test_vhdl_string_generics(tmp_path):

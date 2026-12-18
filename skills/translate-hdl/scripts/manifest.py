@@ -20,7 +20,16 @@ from __future__ import annotations
 from pathlib import Path
 
 import languages
-from _common import FAIL, PASS, LayerResult, cli_main, load_manifest, manifest_root, resolve_sources
+from _common import (
+    FAIL,
+    PASS,
+    LayerResult,
+    cli_main,
+    load_manifest,
+    manifest_root,
+    resolve_include_dirs,
+    resolve_sources,
+)
 
 REQUIRED_SIDE_KEYS = {"language", "top", "sources"}
 
@@ -42,6 +51,8 @@ def validate(man: dict, root: Path) -> list[tuple[str, str, str]]:
             issues.append((f"{side} sources", PASS, f"{len(man[side]['sources'])} files"))
         except FileNotFoundError as exc:
             issues.append((f"{side} sources", FAIL, str(exc)))
+        if "include_dirs" in man[side]:
+            issues.append(_check_include_dirs(man[side], root, side))
     # cocotb_bench is optional; if set under simulation.{trace,waveform}, the
     # referenced .py must exist. Drives both sides identically by construction
     # (no testbench-isomorphism check needed because there is only one bench).
@@ -56,6 +67,15 @@ def validate(man: dict, root: Path) -> list[tuple[str, str, str]]:
                 issues.append((tag, FAIL, f"file not found: {p}"))
     issues += validate_properties(man, root)
     return issues
+
+
+def _check_include_dirs(spec: dict, root: Path, side: str) -> tuple[str, str, str]:
+    tag = f"{side} include_dirs"
+    try:
+        dirs = resolve_include_dirs(root, spec)
+    except (FileNotFoundError, ValueError) as exc:
+        return tag, FAIL, str(exc)
+    return tag, PASS, f"{len(dirs)} directories"
 
 
 def validate_properties(man: dict, root: Path) -> list[tuple[str, str, str]]:

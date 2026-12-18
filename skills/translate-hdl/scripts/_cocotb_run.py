@@ -18,7 +18,7 @@ Usage::
 
   python _cocotb_run.py --sim ghdl|icarus --lang vhdl|verilog --top NAME \\
       --bench path/to/tb.py --std STD --build-dir DIR \\
-      [--sources A B C ...] [--vcd OUT.vcd]
+      [--sources A B C ...] [--include-dirs D ...] [--vcd OUT.vcd]
 
 stdout is whatever the simulator (and the bench) emitted; any "TRACE " lines
 the bench printed pass straight through. Exits 0 on cocotb test PASS, 1 on
@@ -58,6 +58,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--std", default="", help="VHDL std (e.g. 08) or Verilog gen (e.g. 2001)")
     ap.add_argument("--build-dir", required=True, help="cocotb sim_build dir (isolated per side)")
     ap.add_argument("--sources", nargs="+", required=True)
+    ap.add_argument("--include-dirs", nargs="+", default=[],
+                    help="Verilog `include search directories (the side's include_dirs)")
     ap.add_argument("--vcd", default="", help="if set, copy cocotb's VCD here")
     args = ap.parse_args(argv)
 
@@ -114,6 +116,11 @@ def main(argv: list[str] | None = None) -> int:
         build_kwargs["build_args"] = ghdl_args
     else:
         hdl_toplevel_lang = "verilog"
+        # Look beside the including file first, then in the side's
+        # include_dirs, as languages._icarus_include_args gives the other
+        # layers.
+        build_kwargs["build_args"] = ["-grelative-include"]
+        build_kwargs["includes"] = args.include_dirs
         # cocotb's Icarus runner already passes -g2012 (it needs the cocotb VPI
         # dump bench compiled in that gen); don't fight it by adding -g2001.
 

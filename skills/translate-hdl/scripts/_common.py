@@ -206,6 +206,34 @@ def resolve_sources(root: Path, sources: list[str]) -> list[str]:
     return out
 
 
+def resolve_include_dirs(root: Path, side: dict) -> list[str]:
+    """A side's optional `include_dirs`, resolved against the manifest.
+
+    Verilog `` `include `` search directories beyond the including file's
+    own. Checked here as well as in the manifest layer, because `--only`
+    can run a layer without it: a VHDL side, a string instead of a list, a
+    missing directory or a path Yosys cannot take raises.
+    """
+    dirs = side.get("include_dirs")
+    if dirs is None:
+        return []
+    if str(side.get("language", "")).lower() != "verilog":
+        raise ValueError("include_dirs are Verilog `include search paths; this side is not Verilog")
+    if not isinstance(dirs, list) or not all(isinstance(d, str) for d in dirs):
+        raise ValueError("include_dirs must be a list of directory paths")
+    out: list[str] = []
+    for d in dirs:
+        p = root / d
+        if not p.is_dir():
+            raise FileNotFoundError(f"include directory not found: {p}")
+        # Yosys splits an -I value at whitespace even when quoted, and it
+        # gets the path relative to the manifest directory (languages.py).
+        if any(c.isspace() for c in d):
+            raise ValueError(f"include directory has whitespace, which Yosys cannot take: {d}")
+        out.append(str(p))
+    return out
+
+
 def cli_main(layer_fn) -> None:
     """Run a layer function as a CLI: ``layer_fn(manifest_path) -> LayerResult``."""
     if len(sys.argv) != 2:

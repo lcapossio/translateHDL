@@ -28,6 +28,7 @@ from _common import (
     have,
     load_manifest,
     manifest_root,
+    resolve_include_dirs,
     resolve_sources,
     run_output,
     tool,
@@ -38,7 +39,8 @@ def _stats(root: Path, side: dict, params: dict, tmp: Path, tag: str) -> dict:
     lang = languages.get(side["language"])
     sources = resolve_sources(root, side["sources"])
     std = str(side.get("std", "08" if side["language"] == "vhdl" else "2001"))
-    read_cmds = lang.yosys_read(root, side["top"], sources, params=params, std=std, workdir=tmp)
+    read_cmds = lang.yosys_read(root, side["top"], sources, params=params, std=std, workdir=tmp,
+                                include_dirs=resolve_include_dirs(root, side))
     stats_path = tmp / f"{tag}.json"
     bb_path = tmp / f"{tag}_blackbox.txt"
     # tmp is shared by every config: never read a previous config's stats.

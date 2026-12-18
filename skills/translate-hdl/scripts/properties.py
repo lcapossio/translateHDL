@@ -76,6 +76,7 @@ from _common import (
     have,
     load_manifest,
     manifest_root,
+    resolve_include_dirs,
     resolve_sources,
     run_output,
     tool,
@@ -346,6 +347,7 @@ def check(manifest_path: str) -> LayerResult:
                 top = mod.get(f"{side}_top", name)
                 sources = resolve_sources(root, side_spec["sources"])
                 props = resolve_sources(root, mod.get(f"{side}_props") or [])
+                incdirs = resolve_include_dirs(root, side_spec)
                 std = str(side_spec.get("std", "08" if side_spec["language"] == "vhdl"
                                         else "2001"))
                 expect = _expect_asserts(spec, mod, side)
@@ -359,7 +361,8 @@ def check(manifest_path: str) -> LayerResult:
                         continue
                     stat_json = tmp / f"{name}_{side}_{i}_stat.json"
                     cmds = lang.yosys_read_formal(root, top, sources, props=props,
-                                                  params=params, std=std, workdir=tmp)
+                                                  params=params, std=std, workdir=tmp,
+                                                  include_dirs=incdirs)
                     script = "\n".join([*_prep(cmds, top, stat_json),
                                         _sat_cmd(mode, depth)]) + "\n"
                     status, detail = _check_module(root, script, mode, depth, timeout,
