@@ -36,7 +36,16 @@ import manifest as manifest_mod  # noqa: E402
 import parity  # noqa: E402
 import properties  # noqa: E402
 import synth_compare  # noqa: E402
-from _common import FAIL, N_A, PASS, SKIP, have, resolve_include_dirs  # noqa: E402
+from _common import (  # noqa: E402
+    FAIL,
+    N_A,
+    PASS,
+    SKIP,
+    have,
+    resolve_include_dirs,
+    resolve_sources,
+    simulation_side,
+)
 
 FIX = ROOT / "tests" / "fixtures" / "counter"
 GOOD = str(FIX / "parity_good.yml")
@@ -464,7 +473,9 @@ def test_verilog_include_beside_the_source(tmp_path):
                              "assign y = 0;\nendmodule\n")
     root = tmp_path / "manifests"
     root.mkdir()
-    languages.Verilog().lint(root, ["../rtl/m.v"])
+    # The paths the layers really pass: resolve_sources' OS-native ones
+    # (backslashed on Windows, where -grelative-include needs them slashed).
+    languages.Verilog().lint(root, resolve_sources(root, ["../rtl/m.v"]))
 
 
 def test_verilog_include_dirs(tmp_path):
@@ -505,7 +516,8 @@ def test_icarus_reads_each_files_own_header(tmp_path):
     (tmp_path / "tb.v").write_text(
         "module tb; wire [1:0] a, b; ma ua(a); mb ub(b);\n"
         'initial #1 $display("A=%0d B=%0d", a, b); endmodule\n')
-    out = languages.Verilog().simulate(tmp_path, "tb", ["a/ma.v", "b/mb.v", "tb.v"])
+    out = languages.Verilog().simulate(
+        tmp_path, "tb", resolve_sources(tmp_path, ["a/ma.v", "b/mb.v", "tb.v"]))
     assert "A=1 B=2" in out, out
 
 
@@ -547,6 +559,34 @@ def test_include_dirs_manifest_check(tmp_path):
     assert st == FAIL and "whitespace" in detail
     st, detail = check({"language": "vhdl", "sources": ["m.vhd"], "include_dirs": ["gen"]})
     assert st == FAIL and "not Verilog" in detail
+
+
+def test_simulation_sides_inherit_include_dirs(tmp_path):
+    # L3 reads its sides from the simulation section; the RTL they include
+    # is the top-level side's, so its include_dirs apply unless restated.
+    (tmp_path / "gen").mkdir()
+    (tmp_path / "own").mkdir()
+    (tmp_path / "m.v").write_text("module m; endmodule\n")
+    (tmp_path / "m.vhd").write_text("")
+    man = {
+        "golden": {"language": "verilog", "top": "m", "sources": ["m.v"],
+                   "include_dirs": ["gen"]},
+        "candidate": {"language": "vhdl", "top": "m", "sources": ["m.vhd"]},
+        "simulation": {"trace": {
+            "golden": {"language": "verilog", "top": "m", "sources": ["m.v"]},
+            "candidate": {"language": "vhdl", "top": "m", "sources": ["m.vhd"]}}},
+    }
+    spec = man["simulation"]["trace"]
+    assert simulation_side(man, spec, "golden")["include_dirs"] == ["gen"]
+    assert "include_dirs" not in simulation_side(man, spec, "candidate")
+    assert "include_dirs" not in spec["golden"]          # the manifest is untouched
+    spec["golden"]["include_dirs"] = ["own"]
+    assert simulation_side(man, spec, "golden")["include_dirs"] == ["own"]
+    # A simulation side's own include_dirs is checked like a top-level one.
+    spec["golden"]["include_dirs"] = ["nope"]
+    hits = [(st, d) for tag, st, d in manifest_mod.validate(man, tmp_path)
+            if tag == "simulation.trace.golden include_dirs"]
+    assert len(hits) == 1 and hits[0][0] == FAIL and "not found" in hits[0][1]
 
 
 def test_include_dirs_through_the_ladder(tmp_path):

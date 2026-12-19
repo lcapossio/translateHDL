@@ -65,6 +65,14 @@ def validate(man: dict, root: Path) -> list[tuple[str, str, str]]:
                 issues.append((tag, PASS, str(p.name)))
             else:
                 issues.append((tag, FAIL, f"file not found: {p}"))
+    # A simulation side's include_dirs (its own, or the top-level side's it
+    # inherits) is checked like a top-level one: L3 reads it the same way.
+    for sect in ("trace", "waveform"):
+        spec = (man.get("simulation") or {}).get(sect) or {}
+        for side in ("golden", "candidate"):
+            if isinstance(spec.get(side), dict) and "include_dirs" in spec[side]:
+                issues.append(_check_include_dirs(spec[side], root,
+                                                  f"simulation.{sect}.{side}"))
     issues += validate_properties(man, root)
     return issues
 

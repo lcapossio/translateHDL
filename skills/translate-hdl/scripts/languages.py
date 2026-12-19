@@ -233,7 +233,17 @@ def _icarus_include_args(include_dirs: list[str] | None = None) -> list[str]:
     a header in the manifest's directory that shares its name with one
     beside the including source: Yosys reads the first, Icarus the second.
     """
-    return ["-grelative-include", *(f"-I{d}" for d in include_dirs or [])]
+    return ["-grelative-include", *(f"-I{Path(d).as_posix()}" for d in include_dirs or [])]
+
+
+def icarus_sources(sources: list[str]) -> list[str]:
+    """Source paths for Icarus, forward-slashed.
+
+    `-grelative-include` takes the including file's directory from its
+    path, and Icarus splits that path only at `/`: given a Windows path
+    with backslashes it finds no directory and looks beside nothing.
+    """
+    return [Path(s).as_posix() for s in sources]
 
 
 def _yosys_incdirs(root: Path, include_dirs: list[str] | None) -> str:
@@ -265,7 +275,7 @@ class Verilog(Language):
                  include_dirs: list[str] | None = None) -> None:
         require("iverilog")
         run([tool("iverilog"), "-g2001", *_icarus_include_args(include_dirs),
-             "-s", top, "-o", str(out), *sources], root)
+             "-s", top, "-o", str(out), *icarus_sources(sources)], root)
 
     def simulate(self, root, top, sources, *, std="2001", plusargs=None,
                  include_dirs=None) -> str:
@@ -289,7 +299,7 @@ class Verilog(Language):
     def lint(self, root, sources, *, std="2001", include_dirs=None) -> None:
         require("iverilog")
         run([tool("iverilog"), "-g2001", "-Wall", "-tnull",
-             *_icarus_include_args(include_dirs), *sources], root)
+             *_icarus_include_args(include_dirs), *icarus_sources(sources)], root)
 
     def yosys_read(self, root, top, sources, *, params=None, std="2001", workdir=None,
                    include_dirs=None) -> list[str]:

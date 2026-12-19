@@ -41,6 +41,7 @@ from _common import (
     manifest_root,
     resolve_include_dirs,
     resolve_sources,
+    simulation_side,
 )
 
 _HERE = Path(__file__).resolve().parent
@@ -220,10 +221,10 @@ def compare(manifest_path: str) -> LayerResult:
         gvcd, cvcd = tmp / "golden.vcd", tmp / "candidate.vcd"
         # ToolMissing from either side propagates untouched: cli_main / the
         # orchestrator turn it into SKIP, and the outer `finally` still cleans up.
-        _build(root, spec["golden"], gvcd, cocotb_bench=cocotb_bench,
+        _build(root, simulation_side(man, spec, "golden"), gvcd, cocotb_bench=cocotb_bench,
                build_dir=(tmp / "cocotb_golden") if cocotb_bench else None,
                side_label="golden")
-        _build(root, spec["candidate"], cvcd, cocotb_bench=cocotb_bench,
+        _build(root, simulation_side(man, spec, "candidate"), cvcd, cocotb_bench=cocotb_bench,
                build_dir=(tmp / "cocotb_candidate") if cocotb_bench else None,
                side_label="candidate")
 

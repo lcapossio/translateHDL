@@ -234,6 +234,22 @@ def resolve_include_dirs(root: Path, side: dict) -> list[str]:
     return out
 
 
+def simulation_side(man: dict, spec: dict, side: str) -> dict:
+    """A simulation section's `golden`/`candidate`, with the top-level side's
+    `include_dirs` when the simulation side is Verilog and sets none itself.
+
+    The simulation sides carry their own sources (a bench, a wrapper), but
+    the RTL they include is the top-level side's, so its include paths
+    apply unless restated.
+    """
+    sim = dict(spec[side])
+    top = man.get(side) or {}
+    if ("include_dirs" not in sim and "include_dirs" in top
+            and str(sim.get("language", "")).lower() == "verilog"):
+        sim["include_dirs"] = top["include_dirs"]
+    return sim
+
+
 def cli_main(layer_fn) -> None:
     """Run a layer function as a CLI: ``layer_fn(manifest_path) -> LayerResult``."""
     if len(sys.argv) != 2:

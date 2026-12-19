@@ -118,8 +118,16 @@ def main(argv: list[str] | None = None) -> int:
         hdl_toplevel_lang = "verilog"
         # Look beside the including file first, then in the side's
         # include_dirs, as languages._icarus_include_args gives the other
-        # layers.
-        build_kwargs["build_args"] = ["-grelative-include"]
+        # layers. The sources reach iverilog forward-slashed through a
+        # command file, not as cocotb `sources`: cocotb turns those into
+        # Path objects, which print with backslashes on Windows, and
+        # -grelative-include finds no directory in a backslashed path
+        # (languages.icarus_sources). A command file keeps every option,
+        # cocotb's own `-s cocotb_iverilog_dump` included, ahead of the files.
+        cmd_file = build_dir / "translatehdl_sources.f"
+        cmd_file.write_text("".join(f"{Path(s).resolve().as_posix()}\n" for s in args.sources))
+        build_kwargs["sources"] = []
+        build_kwargs["build_args"] = ["-grelative-include", "-f", cmd_file.as_posix()]
         build_kwargs["includes"] = args.include_dirs
         # cocotb's Icarus runner already passes -g2012 (it needs the cocotb VPI
         # dump bench compiled in that gen); don't fight it by adding -g2001.

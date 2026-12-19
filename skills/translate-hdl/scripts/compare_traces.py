@@ -32,6 +32,7 @@ from _common import (
     manifest_root,
     resolve_include_dirs,
     resolve_sources,
+    simulation_side,
 )
 
 _HERE = Path(__file__).resolve().parent
@@ -126,11 +127,11 @@ def compare(manifest_path: str) -> LayerResult:
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True, exist_ok=True)
     try:
-        golden = _run_side(root, spec["golden"], marker,
+        golden = _run_side(root, simulation_side(man, spec, "golden"), marker,
                            cocotb_bench=cocotb_bench,
                            build_dir=(tmp / "golden") if tmp else None,
                            side_label="golden")
-        candidate = _run_side(root, spec["candidate"], marker,
+        candidate = _run_side(root, simulation_side(man, spec, "candidate"), marker,
                               cocotb_bench=cocotb_bench,
                               build_dir=(tmp / "candidate") if tmp else None,
                               side_label="candidate")
