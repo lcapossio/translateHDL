@@ -39,7 +39,9 @@ from _common import (
     cli_main,
     load_manifest,
     manifest_root,
+    resolve_include_dirs,
     resolve_sources,
+    simulation_side,
 )
 
 _HERE = Path(__file__).resolve().parent
@@ -155,6 +157,11 @@ def value_at(changes: list[tuple[int, str]], t: int) -> str:
     return value
 
 
+def _include_args(root: Path, side: dict) -> list[str]:
+    incs = resolve_include_dirs(root, side)
+    return ["--include-dirs", *incs] if incs else []
+
+
 def _build(root: Path, side: dict, vcd: Path,
            cocotb_bench: Path | None = None, build_dir: Path | None = None,
            side_label: str = "") -> None:
@@ -170,6 +177,7 @@ def _build(root: Path, side: dict, vcd: Path,
             "--bench", str(cocotb_bench), "--std", std,
             "--build-dir", str(build_dir),
             "--vcd", str(vcd),
+            *_include_args(root, side),
             "--sources", *sources,
         ]
         print("+ " + " ".join(cmd), flush=True)
@@ -182,7 +190,8 @@ def _build(root: Path, side: dict, vcd: Path,
     lang_obj = languages.get(side["language"])
     sources = resolve_sources(root, side["sources"])
     std = str(side.get("std", "08" if side["language"] == "vhdl" else "2001"))
-    lang_obj.simulate_vcd(root, side["top"], sources, vcd, std=std)
+    lang_obj.simulate_vcd(root, side["top"], sources, vcd, std=std,
+                          include_dirs=resolve_include_dirs(root, side))
 
 
 def compare(manifest_path: str) -> LayerResult:
@@ -212,10 +221,10 @@ def compare(manifest_path: str) -> LayerResult:
         gvcd, cvcd = tmp / "golden.vcd", tmp / "candidate.vcd"
         # ToolMissing from either side propagates untouched: cli_main / the
         # orchestrator turn it into SKIP, and the outer `finally` still cleans up.
-        _build(root, spec["golden"], gvcd, cocotb_bench=cocotb_bench,
+        _build(root, simulation_side(man, spec, "golden"), gvcd, cocotb_bench=cocotb_bench,
                build_dir=(tmp / "cocotb_golden") if cocotb_bench else None,
                side_label="golden")
-        _build(root, spec["candidate"], cvcd, cocotb_bench=cocotb_bench,
+        _build(root, simulation_side(man, spec, "candidate"), cvcd, cocotb_bench=cocotb_bench,
                build_dir=(tmp / "cocotb_candidate") if cocotb_bench else None,
                side_label="candidate")
 

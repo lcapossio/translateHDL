@@ -30,7 +30,9 @@ from _common import (
     cli_main,
     load_manifest,
     manifest_root,
+    resolve_include_dirs,
     resolve_sources,
+    simulation_side,
 )
 
 _HERE = Path(__file__).resolve().parent
@@ -56,6 +58,11 @@ def _trace_lines(stdout: str, marker: str) -> list[str]:
     return [ln.strip() for ln in stdout.splitlines() if ln.startswith(marker)]
 
 
+def _include_args(root: Path, side: dict) -> list[str]:
+    incs = resolve_include_dirs(root, side)
+    return ["--include-dirs", *incs] if incs else []
+
+
 def _run_cocotb(root: Path, side: dict, bench: Path, build_dir: Path,
                 side_label: str) -> str:
     """Drive one side through cocotb via the _cocotb_run.py subprocess helper."""
@@ -69,6 +76,7 @@ def _run_cocotb(root: Path, side: dict, bench: Path, build_dir: Path,
         "--sim", sim, "--lang", lang, "--top", side["top"],
         "--bench", str(bench), "--std", std,
         "--build-dir", str(build_dir),
+        *_include_args(root, side),
         "--sources", *sources,
     ]
     print("+ " + " ".join(cmd), flush=True)
@@ -92,7 +100,8 @@ def _run_side(root: Path, side: dict, marker: str,
     lang = languages.get(side["language"])
     sources = resolve_sources(root, side["sources"])
     std = str(side.get("std", "08" if side["language"] == "vhdl" else "2001"))
-    out = lang.simulate(root, side["top"], sources, std=std)
+    out = lang.simulate(root, side["top"], sources, std=std,
+                        include_dirs=resolve_include_dirs(root, side))
     return _trace_lines(out, marker)
 
 
@@ -118,11 +127,11 @@ def compare(manifest_path: str) -> LayerResult:
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True, exist_ok=True)
     try:
-        golden = _run_side(root, spec["golden"], marker,
+        golden = _run_side(root, simulation_side(man, spec, "golden"), marker,
                            cocotb_bench=cocotb_bench,
                            build_dir=(tmp / "golden") if tmp else None,
                            side_label="golden")
-        candidate = _run_side(root, spec["candidate"], marker,
+        candidate = _run_side(root, simulation_side(man, spec, "candidate"), marker,
                               cocotb_bench=cocotb_bench,
                               build_dir=(tmp / "candidate") if tmp else None,
                               side_label="candidate")

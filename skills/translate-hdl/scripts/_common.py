@@ -206,6 +206,50 @@ def resolve_sources(root: Path, sources: list[str]) -> list[str]:
     return out
 
 
+def resolve_include_dirs(root: Path, side: dict) -> list[str]:
+    """A side's optional `include_dirs`, resolved against the manifest.
+
+    Verilog `` `include `` search directories beyond the including file's
+    own. Checked here as well as in the manifest layer, because `--only`
+    can run a layer without it: a VHDL side, a string instead of a list, a
+    missing directory or a path Yosys cannot take raises.
+    """
+    dirs = side.get("include_dirs")
+    if dirs is None:
+        return []
+    if str(side.get("language", "")).lower() != "verilog":
+        raise ValueError("include_dirs are Verilog `include search paths; this side is not Verilog")
+    if not isinstance(dirs, list) or not all(isinstance(d, str) for d in dirs):
+        raise ValueError("include_dirs must be a list of directory paths")
+    out: list[str] = []
+    for d in dirs:
+        p = root / d
+        if not p.is_dir():
+            raise FileNotFoundError(f"include directory not found: {p}")
+        # Yosys splits an -I value at whitespace even when quoted, and it
+        # gets the path relative to the manifest directory (languages.py).
+        if any(c.isspace() for c in d):
+            raise ValueError(f"include directory has whitespace, which Yosys cannot take: {d}")
+        out.append(str(p))
+    return out
+
+
+def simulation_side(man: dict, spec: dict, side: str) -> dict:
+    """A simulation section's `golden`/`candidate`, with the top-level side's
+    `include_dirs` when the simulation side is Verilog and sets none itself.
+
+    The simulation sides carry their own sources (a bench, a wrapper), but
+    the RTL they include is the top-level side's, so its include paths
+    apply unless restated.
+    """
+    sim = dict(spec[side])
+    top = man.get(side) or {}
+    if ("include_dirs" not in sim and "include_dirs" in top
+            and str(sim.get("language", "")).lower() == "verilog"):
+        sim["include_dirs"] = top["include_dirs"]
+    return sim
+
+
 def cli_main(layer_fn) -> None:
     """Run a layer function as a CLI: ``layer_fn(manifest_path) -> LayerResult``."""
     if len(sys.argv) != 2:
