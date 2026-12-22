@@ -43,6 +43,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+import latch_check
 import sv_ast
 from _common import ToolMissing, have, require, run, run_capture, run_output, tool
 
@@ -193,6 +194,35 @@ def ghdl_generic_args(params: dict | None,
     return args
 
 
+_REDUCED = "THDL_PROCESSES_REDUCED"
+
+
+def _check_latches(root: Path, cmds: list[str], top: str, *then: str) -> str:
+    """Refuse a design whose latches Yosys would get wrong (see latch_check).
+
+    `cmds` load the design; `then` runs after the check. Returns the log.
+    """
+    with tempfile.TemporaryDirectory(prefix=".thdl_latch_", dir=root) as tmp:
+        dump = Path(tmp) / "muxed.il"
+        rel = Path(os.path.relpath(dump, root)).as_posix()
+        _, out = run_output([tool("yosys"), "-"], root, input_text="\n".join(
+            [*cmds, *latch_check.BEFORE_LATCHES, f"log {_REDUCED}",
+             f"write_rtlil {rel}", *then]) + "\n")
+        if not re.search(rf"(?m)^{_REDUCED}$", out):
+            return out      # the design has an error: the caller's own run reports it
+        if not dump.exists():
+            raise RuntimeError(f"yosys wrote no netlist for '{top}': {out[-300:]}")
+        try:
+            found = latch_check.misread_latches(dump.read_text(encoding="utf-8",
+                                                               errors="replace"))
+        except ValueError as exc:
+            raise ToolMissing([f"a way to check the latches of '{top}': {exc}"]) from exc
+    if found:
+        raise ToolMissing([f"a Yosys that models a latch read in the block that holds it: "
+                           f"{', '.join(found)} (see rules/proof_discipline.md)"])
+    return out
+
+
 class Language:
     name: str = ""
     default_std: str = ""
@@ -328,6 +358,7 @@ class Verilog(Language):
                 + " ".join(yosys_path(s) for s in sources)]
         pre, chparam = verilog_param_cmds(top, params)
         cmds += [*pre, f"hierarchy -check -top {top}{chparam}"]
+        _check_latches(root, cmds, top)
         return cmds
 
     def yosys_read_formal(self, root, top, sources, *, props=None, params=None,
@@ -341,8 +372,10 @@ class Verilog(Language):
         require("yosys")
         files = " ".join(yosys_path(s) for s in [*sources, *(props or [])])
         pre, chparam = verilog_param_cmds(top, params)
-        return [f"read_verilog -sv -formal{_yosys_incdirs(root, include_dirs)} {files}", *pre,
+        cmds = [f"read_verilog -sv -formal{_yosys_incdirs(root, include_dirs)} {files}", *pre,
                 f"hierarchy -check -top {top}{chparam}"]
+        _check_latches(root, cmds, top)
+        return cmds
 
 
 @lru_cache(maxsize=None)
@@ -527,8 +560,7 @@ class SystemVerilog(Verilog):
         cmds = [f"read_rtlil {rel}", f"hierarchy -check -top {top}"]
         # A loop left over is a held value the rewrite missed, or one in the
         # design; the solver may settle it at any value.
-        _, out = run_output([tool("yosys"), "-"], root,
-                            input_text="\n".join([*cmds, "proc", "flatten", "check"]) + "\n")
+        out = _check_latches(root, cmds, top, "proc", "flatten", "check")
         if not re.search(r"(?m)^Found and reported \d+ problems", out):
             raise RuntimeError(f"yosys could not check the netlist of '{top}' for loops: "
                                f"{out[-300:]}")
@@ -765,7 +797,9 @@ class Vhdl(Language):
         workdir = workdir or root
         net = workdir / f"_vhdl_netlist_{top}.v"
         self.netlist(root, top, sources, net, std=std, params=params)
-        return [f"read_verilog {net.as_posix()}", f"hierarchy -check -top {top}"]
+        cmds = [f"read_verilog {net.as_posix()}", f"hierarchy -check -top {top}"]
+        _check_latches(root, cmds, top)
+        return cmds
 
     def yosys_read_formal(self, root, top, sources, *, props=None, params=None,
                           std="08", workdir=None, include_dirs=None) -> list[str]:

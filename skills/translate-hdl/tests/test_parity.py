@@ -32,6 +32,7 @@ import compare_waveforms  # noqa: E402
 import formal_equiv  # noqa: E402
 import iface_check  # noqa: E402
 import languages  # noqa: E402
+import latch_check  # noqa: E402
 import lint  # noqa: E402
 import manifest as manifest_mod  # noqa: E402
 import parity  # noqa: E402
@@ -1558,12 +1559,91 @@ def test_sv_held_value_read_back_in_its_own_block(tmp_path):
         assert _run(formal_equiv.prove, _sv_manifest(tmp_path, golden, ("c.v", wrong))) == FAIL
 
 
+LATCH_HEAD = ("module m (input en, input s, input [1:0] a, output reg y, output reg [1:0] z);\n"
+              "reg t, x; reg [1:0] u;\n")
+# Yosys cuts the held value out of logic that something else reads too.
+MISREAD = {
+    "read-after": "always @* begin if (en) t = a[0]; y = t; z = 0; end",
+    "reassigned": "always @* begin if (en) t = a[0]; y = t; if (a[1]) t = 0; z = 0; end",
+    "own-other-bit": "always @* begin if (en) u[0] = a[0]; u[1] = u[0]; z = u; y = 0; end",
+    "second-latch": "always @* begin if (en) t = a[0]; if (s) u = t; z = u; y = 0; end",
+    "condition": "always @* begin if (en) t = a[0]; if (t) y = a[1]; else y = 0; z = 0; end",
+    "own-condition": "always @* begin if (en) t = a[0]; if (s & t) t = 0; y = 0; z = 0; end",
+    "ternary": "always @* begin t = en ? a[0] : t; y = t; z = 0; end",
+    "flop": "always @* if (en) t = a[0]; always @(posedge s) z <= u;\n"
+            "always @* begin y = 0; if (en) u = a; x = u[1]; end",
+}
+
+
 @pytest.mark.skipif(not have("yosys"), reason="needs yosys")
-@pytest.mark.xfail(strict=True, reason="Yosys' proc_dlatch gives a reader inside the block the "
-                                       "new value where the latch holds the old one")
-def test_verilog_held_value_read_back_in_its_own_block(tmp_path):
-    man = _sv_manifest(tmp_path, ("g.v", READ_BACK), ("c.v", NOT_HELD % ""))
-    assert _run(formal_equiv.prove, man) == FAIL
+@pytest.mark.parametrize("name", MISREAD)
+def test_verilog_latch_yosys_gets_wrong_is_never_compared(tmp_path, name):
+    # On either side; the other one is what Yosys used to make of it.
+    good = ("g.v", LATCH_HEAD + "always @* begin y = a[0]; z = 0; end endmodule\n")
+    bad = ("c.v", LATCH_HEAD + MISREAD[name] + "\nendmodule\n")
+    for man in (_sv_manifest(tmp_path, good, bad), _sv_manifest(tmp_path, bad, good)):
+        res = formal_equiv.prove(man)
+        assert res.status == SKIP, res.items
+        assert "latch read in the block" in res.items[0][2]
+
+
+@pytest.mark.skipif(not have("yosys"), reason="needs yosys")
+def test_verilog_misread_latch_below_the_top_is_found(tmp_path):
+    sub = READ_BACK.replace("module m", "module sub")
+    top = "module m (input en, input [1:0] a, output y); sub u (en, a, y); endmodule\n"
+    man = _sv_manifest(tmp_path, ("g.v", sub + top), ("c.v", NOT_HELD % ""))
+    assert _run(formal_equiv.prove, man) == SKIP
+    # The bench reads and property checks go through the same guard.
+    with pytest.raises(languages.ToolMissing, match="t in sub"):
+        languages.get("verilog").yosys_read_formal(tmp_path, "m", [str(tmp_path / "g.v")])
+
+
+LATCHES = {     # ordinary latches: body, right and wrong translation
+    "pair": ("always @* if (en) begin t = a[0]; u = a; end always @* begin y = t; z = u; end",
+             "always @* if (en) t = a[0]; always @* if (en) u = a; always @* begin y = t; z = u; end",
+             "always @* if (en) t = a[0]; always @* if (s) u = a; always @* begin y = t; z = u; end"),
+    "shared-input": ("always @* begin x = s ? a[0] : a[1]; if (en) t = x; y = x; end always @* z = t;",
+                     "always @* y = s ? a[0] : a[1]; always @* if (en) t = y; always @* z = t;",
+                     "always @* y = s ? a[0] : a[1]; always @* if (en) t = y; always @* z = ~t;"),
+    "nested": ("always @* if (en) begin if (s) t = a[0]; else t = a[1]; end\n"
+               "always @* begin y = t; z = 0; end",
+               "always @* if (en) t = s ? a[0] : a[1]; always @* begin y = t; z = 0; end",
+               "always @* if (en) t = s ? a[1] : a[0]; always @* begin y = t; z = 0; end"),
+    "function": ("function g; input q; reg r; begin r = ~q; g = r; end endfunction\n"
+                 "always @* begin y = 0; z = 0; if (en) y = g(a[0]); end",
+                 "always @* begin y = en & ~a[0]; z = 0; end",
+                 "always @* begin y = ~a[0]; z = 0; end"),
+}
+
+
+@pytest.mark.skipif(not have("yosys"), reason="needs yosys")
+@pytest.mark.parametrize("name", LATCHES)
+def test_verilog_ordinary_latch_is_still_compared(tmp_path, name):
+    body, right, wrong = (("x.v", LATCH_HEAD + b + "\nendmodule\n") for b in LATCHES[name])
+    golden = ("g.v", body[1])
+    assert _run(formal_equiv.prove, _sv_manifest(tmp_path, golden, ("c.v", right[1]))) == PASS
+    assert _run(formal_equiv.prove, _sv_manifest(tmp_path, golden, ("c.v", wrong[1]))) == FAIL
+
+
+def test_latch_check_refuses_a_netlist_it_cannot_read():
+    good = ("module \\m\n  wire \\q\n  wire width 2 \\d\n  process $p\n    sync always\n"
+            "      update \\q \\d [1]\n  end\nend\n")
+    assert latch_check.misread_latches(good) == []
+    for old, new in (("\\d [1]", "\\d [2]"), ("\\d [1]", "\\e"), ("\\d [1]", "\\d"), ("\\d [1]", "?"),
+                     ("    sync", "    assign \\q \\d [0]\n    sync")):
+        with pytest.raises(ValueError):
+            latch_check.misread_latches(good.replace(old, new))
+    # A plain connection is a reader too, under either way Yosys writes names.
+    held = ("module \\m\n  wire \\q\n  wire \\en\n  wire \\d\n  wire $n\n  wire {0}\n"
+            "  cell $mux $c\n    connect \\A \\q\n    connect \\B \\d\n    connect \\S \\en\n"
+            "    connect \\Y $n\n  end\n  process $p\n    sync always\n      update \\q $n\n"
+            "  end\n  connect {0} $n\nend\n")
+    assert latch_check.misread_latches(held.format("$priv")) == []
+    for name in ("\\y", "$pub@7"):
+        assert latch_check.misread_latches(held.format(name)) == ["q in m"]
+    mod = latch_check._Module("m")
+    mod.widths = {"\\a": 4, "$b": 1}
+    assert mod.bits("{ \\a [2:1] 2'0x $b }") == [("$b", 0), None, None, ("\\a", 1), ("\\a", 2)]
 
 
 @needs_slang
