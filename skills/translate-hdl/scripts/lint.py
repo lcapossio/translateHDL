@@ -51,7 +51,10 @@ def _yosys_check(root: Path, lang: languages.Language, top: str, sources: list[s
     m = re.search(r"Found and reported (\d+) problems", out)
     if m:
         n = int(m.group(1))
-        return (n == 0), ("" if n == 0 else f"{n} structural problem(s) (e.g. multi-driver)")
+        found = [ln.strip().removeprefix("Warning: ") for ln in out.splitlines()
+                 if re.match(r"Warning: (?!Unique|Resizing)", ln)]
+        return (n == 0), ("" if n == 0 else
+                          f"{n} structural problem(s): {'; '.join(found[-3:]) or 'see log'}")
     tail = next((ln.strip() for ln in reversed(out.splitlines()) if "ERROR" in ln), "")
     return False, f"yosys check did not complete{(' — ' + tail) if tail else ''}"
 

@@ -36,8 +36,10 @@ import lint  # noqa: E402
 import manifest as manifest_mod  # noqa: E402
 import parity  # noqa: E402
 import properties  # noqa: E402
+import sv_ast  # noqa: E402
 import synth_compare  # noqa: E402
 from _common import (  # noqa: E402
+    BOUNDED,
     FAIL,
     N_A,
     PASS,
@@ -1349,3 +1351,263 @@ def test_sv_interface_top_through_a_wrapper_as_top(tmp_path):
         ("c.v", "module m (input x_v, output y); assign y = x_v; endmodule\n"))
     for layer in (iface_check.check, lint.lint, formal_equiv.prove, synth_compare.compare):
         assert _run(layer, man) == PASS, layer
+
+
+# --- SystemVerilog: what the proof may rely on (sv_ast.py) --------------------
+SV_HEAD = "module m (input logic clk, input logic [1:0] a, output logic [7:0] y);\n"
+V_HEAD = "module m (input clk, input [1:0] a, output reg [7:0] y);\n"
+SV_FF = "always_ff @(posedge clk) "
+
+# slang drops or changes each of these; most without a word in some version.
+REFUSED = {
+    "sreadmemh": 'logic [7:0] r [4]; initial $sreadmemh(r, 0, 3, "11 22 33 44");\n'
+                 + SV_FF + "y <= r[a];",
+    "sformat": 'logic [7:0] s; initial $sformat(s, "%s", "A");\n' + SV_FF + "y <= s;",
+    "swrite": 'logic [7:0] s; initial $swrite(s, "A");\n' + SV_FF + "y <= s;",
+    "random": "logic [7:0] s; initial s = $random;\n" + SV_FF + "y <= s;",
+    "fork": "logic [7:0] s = 0; initial fork s = 1; join\n" + SV_FF + "y <= s;",
+    "wait-in-assignment": SV_FF + "y <= repeat (2) @(posedge clk) a;",
+    "edge-in-assignment": SV_FF + "y <= @(negedge clk) a;",
+    "event-in-initial": "logic [7:0] s; initial begin s = 0; @(posedge clk); s = 1; end\n"
+                        "always @(posedge clk) y <= s;",
+    "delay-in-initial": "logic [7:0] s; initial begin s = 0; #20 s = 1; end\n"
+                        "always @(posedge clk) y <= s;",
+    "wait": "logic [7:0] s; initial begin s = 0; wait (a[0]); s = 1; end\n"
+            "always @(posedge clk) y <= s;",
+    "assert-else": SV_FF + "begin y <= 0; assert (a[0]) else y <= 1; end",
+    "assert-pass": SV_FF + "assert (a[0]) y <= 1; else y <= 2;",
+    "cover-pass": SV_FF + "begin y <= 0; cover (a[0]) y <= 1; end",
+    "assert-side-effect": "logic [7:0] c = 0;\n"
+                          "function logic f(); c = c + 1; return 1; endfunction\n"
+                          + SV_FF + "begin assert (f()); y <= c; end",
+    "display-side-effect": "logic [7:0] c = 0;\n"
+                           "function int f(); c = c + 1; return 1; endfunction\n"
+                           + SV_FF + "begin $display(f()); y <= c; end",
+    "and-side-effect": "logic [7:0] c = 0;\n"
+                       "function logic f(); c = c + 1; return 1; endfunction\n"
+                       + SV_FF + "begin if (a[0] && f()) ; y <= c; end",
+    "nested-side-effect": "logic [7:0] c = 0;\n"
+                          "function logic f(); c++; return 1; endfunction\n"
+                          "function logic g(); return f(); endfunction\n"
+                          + SV_FF + "begin if (a[0] || g()) ; y <= c; end",
+    "conditional-side-effect": "logic [7:0] c = 0;\n"
+                               "function logic f(); c = c + 1; return 1; endfunction\n"
+                               + SV_FF + "begin y <= a[0] ? f() : c; end",
+    "force": "logic w; assign w = a[0]; initial force w = 1;\n" + SV_FF + "y <= w;",
+    "supply": "supply1 w;\n" + SV_FF + "y <= w;",
+    "strength": "wire w; assign (weak1, strong0) w = a[0]; assign w = a[1];\n" + SV_FF + "y <= w;",
+    "both-edges": "always @(edge clk) y <= a;",
+    "dpi": 'import "DPI-C" function int f (input int x);\n' + SV_FF + "y <= f(a);",
+}
+
+
+@needs_slang
+@pytest.mark.parametrize("name", REFUSED)
+def test_sv_construct_the_netlist_loses_is_never_compared(tmp_path, name):
+    src = SV_HEAD + REFUSED[name] + "\nendmodule\n"
+    man = _sv_manifest(tmp_path, ("g.sv", src), ("c.v", V_HEAD + "always @* y = 0; endmodule\n"))
+    res = formal_equiv.prove(man)
+    assert res.status == SKIP, res.items
+    assert "systemverilog.md" in res.items[0][2]
+
+
+# name -> SystemVerilog, a right Verilog body and a wrong one.
+PROVEN = {
+    "for": (SV_FF + "begin automatic int s = 0; for (int i = 0; i < 4; i++) begin\n"
+            "if (i == 1) continue; if (i == 3) break; s += i; end y <= s; end", "y <= 2;", "y <= 3;"),
+    "while": (SV_FF + "begin automatic int i = 0; while (i < 3) i++; y <= i; end",
+              "y <= 3;", "y <= 4;"),
+    "foreach": (SV_FF + "begin automatic int s = 0; foreach (y[i]) s += i; y <= s; end",
+                "y <= 28;", "y <= 27;"),
+    "return": ("function automatic logic [7:0] f(input logic [1:0] q);\n"
+               "if (q == 0) return 9; return q; endfunction\n" + SV_FF + "y <= f(a);",
+               "y <= (a == 0) ? 9 : a;", "y <= a;"),
+    "function-writes-signal": ("logic [7:0] c = 0; task t(input logic [1:0] q); c = c + q;\n"
+                               "endtask\n" + SV_FF + "begin t(a); y <= c; end",
+                               "begin c = c + a; y <= c; end", "begin y <= c; c = c + a; end"),
+    "pure-function-after-and": ("function automatic logic f(input logic q); logic r; r = ~q;\n"
+                                "return r; endfunction\n" + SV_FF + "y <= a[0] && f(a[1]);",
+                                "y <= a[0] & ~a[1];", "y <= a[0];"),
+    "increment": ("logic [7:0] c = 0;\n" + SV_FF + "y <= c++;",
+                  "begin y <= c; c = c + 1; end", "begin c = c + 1; y <= c; end"),
+    "casez": (SV_FF + "casez (a) 2'b1?: y <= 1; default: y <= 0; endcase", "y <= a[1];", "y <= a[0];"),
+    "inside": (SV_FF + "case (a) inside [1:2]: y <= 1; default: y <= 0; endcase",
+               "y <= a[0] ^ a[1];", "y <= |a;"),
+    "streaming": (SV_FF + "y <= {<<{a}};", "y <= {a[0], a[1], 6'd0};", "y <= {a, 6'd0};"),
+    "gate": ("wire w; nand n1 (w, a[0], a[1]);\n" + SV_FF + "y <= w;",
+             "y <= !(a[0] & a[1]);", "y <= !(a[0] | a[1]);"),
+    "past": (SV_FF + "y <= $past(a);", "begin y <= c; c <= a; end", "y <= a;"),
+    "clock-to-output-delay": (SV_FF + "y <= #1 a;", "y <= a;", "y <= ~a;"),
+    "display": (SV_FF + 'begin $display("%d", a); y <= a; end', "y <= a;", "y <= ~a;"),
+    "module-level-assertion": ("p: assert property (@(posedge clk) a[0] |-> a[1]);\n"
+                               "assert property (@(posedge clk) a[0]);\n" + SV_FF + "y <= a;",
+                               "y <= a;", "y <= ~a;"),
+    "assertion": (SV_FF + 'begin assert (a[0]) else $error("x"); y <= a; end', "y <= a;", "y <= ~a;"),
+}
+
+
+@needs_slang
+@pytest.mark.parametrize("name", PROVEN)
+def test_sv_accepted_construct_is_proven_and_refuted(tmp_path, name):
+    body, right, wrong = PROVEN[name]
+    golden = ("g.sv", SV_HEAD + body + "\nendmodule\n")
+    head = V_HEAD + "reg [7:0] c = 0; always @(posedge clk) "
+    # Not PASS where the two sides' state does not pair up: BOUNDED is honest.
+    good = _run(formal_equiv.prove, _sv_manifest(tmp_path, golden,
+                                                 ("c.v", head + right + " endmodule\n")))
+    assert good in ((PASS, BOUNDED) if "c" in re.findall(r"\w+", right) else (PASS,))
+    bad = _run(formal_equiv.prove, _sv_manifest(tmp_path, golden,
+                                                ("c.v", head + wrong + " endmodule\n")))
+    # Yosys stops on a $print cell once a proof does not close, in Verilog too.
+    assert bad == (SKIP if name == "display" else FAIL)
+
+
+HELD = {        # body with {} where the two candidates differ: held, or not
+    "case": ("always_comb unique case (a) 0: y = 1; 1: y = 2; 2: y = 3; {} endcase",
+             "", "default: y = 1;"),
+    "case-zero": ("always_comb case (a) 0: y = 0; 1: y = 1; 2: y = 0; {} endcase",
+                  "", "default: y = 0;"),
+    "slices": ("always_comb case (a) 0: y = 0; 1: y[1:0] = a; 2: y[7:4] = 3; {} endcase",
+               "", "default: y = 0;"),
+    "latch": ("logic t; always_latch {} assign y = t;", "if (a[1]) t = a[0];", "t = a[1] & a[0];"),
+    "chained": ("logic t, u; always_comb {} always_comb if (a[0]) u = t; assign y = {{t, u}};",
+                "if (a[1]) t = a[0];", "t = a[1] & a[0];"),
+}
+
+
+@needs_slang
+@pytest.mark.parametrize("name", HELD)
+def test_sv_held_value_is_a_latch(tmp_path, name):
+    # Was a combinational loop: L1 failed it and L2 refuted right translations.
+    body, held, not_held = HELD[name]
+
+    def verilog(arm):
+        text = body.format(arm).replace("unique ", "").replace("logic", "reg")
+        text = re.sub(r"always_(comb|latch)", "always @*", text)
+        return "c.v", V_HEAD + text.replace("assign", "always @*") + "\nendmodule\n"
+
+    golden = ("g.sv", SV_HEAD + body.format(held) + "\nendmodule\n")
+    right = _sv_manifest(tmp_path, golden, verilog(held))
+    assert _run(lint.lint, right) == PASS
+    assert _run(formal_equiv.prove, right) == PASS
+    assert _run(formal_equiv.prove, _sv_manifest(tmp_path, golden, verilog(not_held))) == FAIL
+
+
+@needs_slang
+def test_sv_fsm_without_default_passes_lint_and_proof(tmp_path):
+    fsm = ("module m (input logic clk, input logic [1:0] a, output logic [1:0] y);\n"
+           "typedef enum logic [1:0] {A, B, C} st; st s = A, n;\n"
+           "always_comb unique case (s) A: n = a[0] ? B : A; B: n = C; C: n = A; endcase\n"
+           "always_ff @(posedge clk) s <= n; assign y = s; endmodule\n")
+    ver = ("module m (input clk, input [1:0] a, output [1:0] y); reg [1:0] s = 0, n;\n"
+           "always @* case (s) 0: n = a[0] ? 1 : 0; 1: n = 2; 2: n = %d; endcase\n"
+           "always @(posedge clk) s <= n; assign y = s; endmodule\n")
+    right = _sv_manifest(tmp_path, ("g.sv", fsm), ("c.v", ver % 0))
+    assert _run(lint.lint, right) == PASS
+    assert _run(formal_equiv.prove, right) == PASS
+    assert _run(formal_equiv.prove,
+                _sv_manifest(tmp_path, ("g.sv", fsm), ("c.v", ver % 1))) == FAIL
+
+
+@needs_slang
+@pytest.mark.parametrize("decl,key,val,cut", [
+    ("parameter logic [3:0] S = 0", "S", 18, "y = 2"),
+    ("parameter logic [3:0] S = 0", "S", -1, "y = 15"),
+    ("parameter p::e_t S = p::A", "S", 5, "y = 1"),
+    ("parameter p::e_t S = p::A", "S", 3, "y = 3"),        # fits, but no such member
+])
+def test_sv_parameter_value_must_fit(tmp_path, decl, key, val, cut):
+    pkg = "package p; typedef enum logic [1:0] {A, B, C} e_t; endpackage\n"
+    man = _sv_manifest(
+        tmp_path,
+        ("g.sv", pkg + f"module m #({decl}) (output logic [7:0] y); assign y = S; endmodule\n"),
+        ("c.v", f"module m #(parameter S = 0) (output [7:0] y); assign {cut}; endmodule\n"),
+        module={"param_sets": [{key: val}]})
+    assert _run(formal_equiv.prove, man) == FAIL
+
+
+@needs_slang
+def test_sv_enum_parameter_of_a_local_type_is_skipped(tmp_path):
+    src = ("g.sv", "module m #(parameter enum {A, B} E = A) (output logic y);\n"
+                   "assign y = E == B; endmodule\n")
+    man = _sv_manifest(tmp_path, src, src, module={"param_sets": [{"E": 1}]})
+    assert _run(formal_equiv.prove, man) == SKIP
+
+
+@needs_slang
+def test_sv_parameters_do_not_relax_the_rules_of_the_design(tmp_path):
+    src = ("g.sv", "package p; typedef enum logic [1:0] {A, B} e_t; endpackage\n"
+                   "module m #(parameter int W = 2, parameter p::e_t E = p::A)\n"
+                   "(input logic clk, input logic [1:0] a, output logic [1:0] y);\n"
+                   "p::e_t s; always_ff @(posedge clk) s <= a; assign y = s; endmodule\n")
+    for params in ({"W": 2}, {"W": 2, "E": 1}):
+        man = _sv_manifest(tmp_path, src, src, module={"param_sets": [params]})
+        with pytest.raises(RuntimeError, match="no implicit conversion"):
+            lint.lint(man)
+
+
+@needs_slang
+@pytest.mark.parametrize("order", [("bad", "rom"), ("rom", "bad")])
+def test_unprovable_module_does_not_hide_a_divergence(tmp_path, order):
+    rom = ("module rom (input logic clk, input logic [1:0] a, output logic [7:0] y);\n"
+           "logic [7:0] r [4]; initial $readmemh(\"r.hex\", r);\n"
+           "always_ff @(posedge clk) y <= r[a]; endmodule\n")
+    bad = "module bad (input logic a, output logic y); assign y = %sa; endmodule\n"
+    man = _sv_manifest(tmp_path, ("g.sv", rom + bad % ""), ("c.sv", rom + bad % "~"), top="bad",
+                       formal={"enabled": True, "modules": [{"name": n} for n in order]})
+    res = formal_equiv.prove(man)
+    assert res.status == FAIL
+    assert {n: s for n, s, _ in res.items} == {"bad": FAIL, "rom": SKIP}
+
+
+def test_unprovable_config_does_not_hide_a_synth_difference(tmp_path, monkeypatch):
+    def stats(root, side, params, tmp, tag):
+        if params["W"] == 1:
+            raise languages.ToolMissing(["x"])
+        return {"cells": 10 if tag.startswith("g") else 20}
+    monkeypatch.setattr(synth_compare, "_stats", stats)
+    monkeypatch.setattr(synth_compare, "have", lambda name: True)
+    for sets in ([{"W": 1}, {"W": 2}], [{"W": 2}, {"W": 1}]):
+        path = tmp_path / "m.yml"
+        path.write_text(yaml.safe_dump({"golden": {}, "candidate": {},
+                                        "synth": {"param_sets": sets}}))
+        monkeypatch.setattr(synth_compare, "load_manifest",
+                            lambda p: yaml.safe_load(Path(p).read_text()))
+        res = synth_compare.compare(str(path))
+        assert res.status == FAIL
+        assert sorted(s for _, s, _ in res.items) == [FAIL, SKIP]
+
+
+@needs_slang
+def test_sv_non_ascii_string(tmp_path):
+    text = 'module m (input logic a, output logic y); initial $display("\u00c1"); ' \
+           "assign y = a; endmodule\n"
+    man = _sv_manifest(tmp_path, ("g.sv", ""), ("c.sv", ""))
+    for name in ("g.sv", "c.sv"):
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    for layer in (iface_check.check, lint.lint, formal_equiv.prove):
+        assert _run(layer, man) == PASS, layer
+
+
+def test_sv_ast_refuses_what_it_does_not_know():
+    def root(*members):
+        return {"kind": "Root", "members": [{"kind": "Instance", "name": "m", "body": {
+            "kind": "InstanceBody", "members": list(members)}}]}
+    sv_ast.check(root({"kind": "Variable", "name": "v"}))
+    for bad in ({"kind": "NewThing"}, {"kind": "Variable", "name": "v", "newField": 1},
+                {"kind": "ProceduralBlock", "procedureKind": "New", "body": {"kind": "Empty"}},
+                {"kind": "Block", "blockKind": "New"}):
+        with pytest.raises(sv_ast.Unsupported):
+            sv_ast.check(root(bad))
+    for unreadable in (None, {"kind": "Root"}, root({"kind": "Invalid"})):
+        with pytest.raises(sv_ast.BadDump):
+            sv_ast.check(unreadable)
+
+
+def test_sv_unreadable_ast_is_never_a_proof(tmp_path, monkeypatch):
+    def output(cmd, cwd, *, input_text=None, **_):
+        return 0, "Build succeeded: 0 errors, 0 warnings\n" + input_text.split("log ")[-1]
+    monkeypatch.setattr(languages, "run_output", output)
+    monkeypatch.setattr(languages, "tool", lambda name: name)
+    with pytest.raises(RuntimeError, match="cannot be checked"):
+        languages._run_slang(tmp_path, ["read_slang x.sv"], "x", supported_only=True)

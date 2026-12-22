@@ -43,6 +43,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+import sv_ast
 from _common import ToolMissing, have, require, run, run_capture, run_output, tool
 
 
@@ -437,27 +438,52 @@ class SystemVerilog(Verilog):
         # --ignore-timing: read_verilog drops `#` delays too.
         # --single-unit: a `define carries into the files after it, as it does
         # in read_verilog and Icarus; otherwise L2 and L3 read different RTL.
+        # --threads 1: YoWASP builds have no threads, and newer slang needs telling.
         # YOSYS: read_verilog predefines it, so `ifdef YOSYS must agree.
-        return (f"read_slang --std {_SLANG_STD[std]} --single-unit --ignore-timing -D YOSYS=1"
+        return (f"read_slang --std {_SLANG_STD[std]} --single-unit --ignore-timing --threads 1 -D YOSYS=1"
                 f"{_yosys_incdirs(root, include_dirs)}")
 
-    def _check_params(self, root: Path, top: str, files: str, vals: dict[str, str],
-                      base: str, setup: tuple[str, ...]) -> None:
-        """Fail unless every override names a real parameter of `top`.
+    def _check_params(self, root: Path, top: str, files: str, params: dict, vals: dict[str, str],
+                      base: str, setup: tuple[str, ...]) -> bool:
+        """Fail unless `top` takes every override, exactly; True if one is an enum.
 
         slang silently ignores a -G whose name is misspelt or is a localparam,
-        and the proof would then cover the default configuration under the
-        requested one's label. Overriding through an instance is an error.
+        and cuts a value that does not fit; the proof would then cover another
+        configuration under the requested one's label. Overriding through an
+        instance is an error for the former, and the AST shows the latter.
         """
-        overrides = ", ".join(f".{k}({v})" for k, v in vals.items())
-        with tempfile.TemporaryDirectory(prefix=".thdl_sv_", dir=root) as tmp:
-            probe = Path(tmp) / "param_probe.sv"
-            probe.write_text(f"module translatehdl_param_probe;\n"
-                             f"  {top} #({overrides}) dut ();\nendmodule\n", encoding="utf-8")
-            _run_slang(root, [*setup, f"{base} --ast-compilation-only "
-                                      f"--top translatehdl_param_probe {files} "
-                                      f"{self._path(root, probe)}"],
-                       f"parameters {vals} of '{top}'")
+        what = f"parameters {vals} of '{top}'"
+
+        def probe(over: dict[str, str], relax: str = "") -> dict[str, str | None]:
+            text = ", ".join(f".{k}({v})" for k, v in over.items())
+            with tempfile.TemporaryDirectory(prefix=".thdl_sv_", dir=root) as tmp:
+                src = Path(tmp) / "param_probe.sv"
+                src.write_text(f"module translatehdl_param_probe;\n"
+                               f"  {top} #({text}) translatehdl_dut ();\nendmodule\n",
+                               encoding="utf-8")
+                out = _run_slang(root, [*setup, f"{base} --ast-compilation-only --dump-ast{relax} "
+                                                f"--top translatehdl_param_probe {files} "
+                                                f"{self._path(root, src)}"], what)
+            return sv_ast.check_params(sv_ast.split_dump(out)[0], "translatehdl_dut", params)
+
+        try:
+            return bool(probe(vals))
+        except RuntimeError as exc:
+            strict = exc
+        # A manifest sets an enum parameter by its integer value, which only
+        # the relaxed rules accept. Find the member's name and use that: the
+        # relaxed rules must not hide an illegal assignment in the design.
+        try:
+            enums = probe(vals, " --relax-enum-conversions")
+        except RuntimeError:
+            raise strict from None
+        if not enums:
+            raise strict
+        for key, member in enums.items():
+            if member is None:
+                raise ToolMissing([f"a way to set {key}: its enum type is local to '{top}'"])
+        probe({**vals, **enums})
+        return True
 
     def _prepare(self, root: Path, top: str | None, sources: list[str], params: dict | None,
                  std: str, include_dirs: list[str] | None,
@@ -471,9 +497,8 @@ class SystemVerilog(Verilog):
         files = " ".join(self._path(root, s) for s in sources)
         vals = self._param_values(params)
         if vals:
-            # A manifest sets an enum parameter by its integer value.
-            base += " --relax-enum-conversions"
-            self._check_params(root, top, files, vals, base, setup)
+            if self._check_params(root, top, files, params, vals, base, setup):
+                base += " --relax-enum-conversions"
         gen = "".join(f" -G {k}={v}" for k, v in vals.items())
         return setup, base + (f" --top {top}{gen}" if top else "") + f" {files}"
 
@@ -492,19 +517,13 @@ class SystemVerilog(Verilog):
         netlist.unlink(missing_ok=True)     # never a previous configuration's
         rel = yosys_path(os.path.relpath(netlist, root))
         out = _run_slang(root, [*setup, f"{read} --no-proc --dump-ast", f"write_rtlil {rel}"],
-                         f"elaboration of '{top}'")
-        call = re.search(r'"subroutine": "(\$readmem[hb])"', out)
-        if call:
-            # Older slang front ends drop the call without a warning, and the
-            # memory would be compared as if it were never initialised. Newer
-            # ones load it; refused on both, so a verdict does not depend on
-            # the version.
-            raise ToolMissing([f"a SystemVerilog front end that loads {call.group(1)} contents "
-                               "(not every slang version does; see rules/systemverilog.md)"])
+                         f"elaboration of '{top}'", supported_only=True)
+        if params:
+            sv_ast.check_params(sv_ast.split_dump(out)[0], top, params)
         text = netlist.read_text(encoding="utf-8")
+        text = re.sub(r"(?m)^\s*attribute \\(?:full|parallel)_case\b.*\n", "", text)
         # newline: the RTLIL reader refuses CRLF.
-        netlist.write_text(re.sub(r"(?m)^\s*attribute \\(?:full|parallel)_case\b.*\n", "", text),
-                           encoding="utf-8", newline="\n")
+        netlist.write_text(_latch_held_values(text), encoding="utf-8", newline="\n")
         return [f"read_rtlil {rel}", f"hierarchy -check -top {top}"]
 
     def lint(self, root, sources, *, std="2017", include_dirs=None, top=None,
@@ -543,22 +562,102 @@ class SystemVerilog(Verilog):
                 for name, p in data["modules"][top]["ports"].items()}
 
 
-def _run_slang(root: Path, cmds: list[str], what: str) -> str:
+def _rtlil_parts(sig: str) -> list[str]:
+    """Elements of an RTLIL signal: `{ \\a [1:0] \\b }` -> [`\\a [1:0]`, `\\b`]."""
+    return re.findall(r"[^\s{}\[\]]+(?: \[[\d:]+\])*", sig)
+
+
+def _latch_held_values(text: str) -> str:
+    """Turn values held by combinational processes into latches.
+
+    With --no-proc, slang writes "not assigned here" as the signal feeding
+    back into its own process: a combinational loop, which `check` rejects and
+    the solver may settle at any value. Holding the value in a `sync always`
+    target instead is what read_verilog does, and `proc` makes a latch of it,
+    or nothing where the value is never held.
+    """
+    # Newer Yosys appends the name of a numbered signal as a comment.
+    text = re.sub(r'(?m)^([^"\n]*?) +# .*$', r"\1", text)
+    return "".join(_latch_module(m, i)
+                   for i, m in enumerate(re.split(r"(?m)^(?=module )", text)))
+
+
+def _latch_module(module: str, index: int) -> str:
+    drivers = set()     # (signal, process result driving it)
+    for sig, val in re.findall(r"(?m)^  connect (\{.*?\}|\S+(?: \[[\d:]+\])?) (.+)$", module):
+        drivers.update(zip(_rtlil_parts(sig), _rtlil_parts(val), strict=False))
+    for val, sig in re.findall(r"(?m)^  cell \$buf .*\n(?:    parameter .*\n)*"
+                               r"    connect \\A (.+)\n    connect \\Y (.+)$", module):
+        drivers.update(zip(_rtlil_parts(sig), _rtlil_parts(val), strict=False))
+    widths = {name: width or "1" for width, name in
+              re.findall(r"(?m)^  wire (?:width (\d+) )?(\S+)$", module)}
+    held: dict[str, str] = {}       # process result -> wire holding it
+
+    def hold(proc: re.Match) -> str:
+        mine = []
+        for res, sig in re.findall(r"(?m)^ +assign (\S+) (.+)$", proc.group(1)):
+            if (sig, res) in drivers and res in widths and res not in held:
+                held[res] = f"$translatehdl_held${index}${len(held)}"
+                mine.append(res)
+        if not mine:
+            return proc.group(0)
+        body = proc.group(1)
+        for res in mine:
+            sigs = "|".join(re.escape(sig) for sig, val in drivers if val == res)
+            body = re.sub(rf"(?m)^( +assign {re.escape(res)}) (?:{sigs})$",
+                          lambda m, wire=held[res]: f"{m.group(1)} {wire}", body)
+        return (body + "    sync always\n"
+                + "".join(f"      update {held[res]} {res}\n" for res in mine) + "  end\n")
+
+    module = re.sub(r"(?ms)^(  process .*?)^  end\n", hold, module)
+    if not held:
+        return module
+    # Everything else must read the latch, never the process result: making
+    # the latch, `proc` replaces the result's held arm by a constant.
+    names = re.compile(r"(?<![^\s{}])(?:" + "|".join(re.escape(r) for r in held) + r")(?![^\s{}])")
+    lines = []
+    for line in module.split("\n"):
+        m = re.match(r" +(?:wire |update )| +assign (?:\{.*?\}|\S+)(?: \[[\d:]+\])? ", line)
+        keep = m.end() if m else 0
+        if line.lstrip().startswith(("wire ", "update ")):
+            keep = len(line)
+        lines.append(line[:keep] + names.sub(lambda r: held[r.group(0)], line[keep:]))
+    head, *rest = lines
+    wires = [f"  wire width {widths[res]} {wire}" for res, wire in held.items()]
+    return "\n".join([head, *wires, *rest])
+
+
+def _run_slang(root: Path, cmds: list[str], what: str, *, supported_only: bool = False) -> str:
     """Run a script holding a read_slang command; its output, or raise.
 
     Decided on output, not exit code: slang must report 0 errors and the
     script must reach its last line, a one-off marker. Lines that merely
     start with ERROR prove nothing, since slang echoes source lines and a
     design may well have a state of that name.
+
+    ``supported_only`` also requires that the AST in the output holds only
+    constructs the netlist represents (see sv_ast). That verdict comes first:
+    slang versions differ in whether they reject the others or drop them.
     """
     marker = f"translatehdl-{uuid.uuid4().hex}"
     _, out = run_output([tool("yosys"), "-"], root,
                         input_text="\n".join([*cmds, f"log {marker}"]) + "\n")
-    lines = [ln.strip() for ln in out.splitlines()]
-    if (any(re.match(r"Build succeeded: 0 errors\b", ln) for ln in lines) and marker in lines):
+    ast, log = sv_ast.split_dump(out)
+    lines = [ln.strip() for ln in log.splitlines()]
+    built = any(re.match(r"Build succeeded: 0 errors\b", ln) for ln in lines) and marker in lines
+    if supported_only:
+        try:
+            sv_ast.check(ast)
+        except sv_ast.Unsupported as exc:
+            raise ToolMissing([f"a front end known to handle {exc} "
+                               "(see rules/systemverilog.md, section 4)"]) from exc
+        except sv_ast.BadDump as exc:
+            if built:
+                raise RuntimeError(f"{what} cannot be checked: {exc}") from exc
+    if built:
         return out
-    diags = [ln for ln in lines if "error:" in ln or ln.startswith("ERROR")]
-    if not any("error:" in ln for ln in diags):
+    diags = [ln for ln in lines if re.search(r"\berror:", ln, re.IGNORECASE)]
+    if not any(re.search(r":\d+: *error:", ln, re.IGNORECASE) for ln in diags):
         diags = [ln for ln in lines if ln][-8:]     # the reason is not on an error line
     raise RuntimeError(f"slang rejected {what}: " + ("; ".join(diags[:8]) or "no output"))
 

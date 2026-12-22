@@ -99,6 +99,7 @@ precisely so this layer stays push-button.
 from __future__ import annotations
 
 import re
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -739,9 +740,16 @@ def prove(manifest_path: str) -> LayerResult:
                     status, detail = SKIP, ("engine eqy is disabled until verified "
                                             "(BUG-046); use engine: yosys")
                 else:
-                    status, detail = _prove_yosys(root, man, gold_top, gate_top,
-                                                  gparams, cparams, tmp, wrapper, induct_depth,
-                                                  bounded_depth, clock_model)
+                    # Per proof: one that cannot run must not hide what the
+                    # others found.
+                    try:
+                        status, detail = _prove_yosys(root, man, gold_top, gate_top,
+                                                      gparams, cparams, tmp, wrapper, induct_depth,
+                                                      bounded_depth, clock_model)
+                    except ToolMissing as exc:
+                        status, detail = SKIP, str(exc)
+                    except (RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
+                        status, detail = FAIL, f"could not run: {exc}"
                 if clock_model == "global":
                     detail += " [clock model: global - clock-domain/edge NOT checked]"
                 res.add(tag, status, detail)

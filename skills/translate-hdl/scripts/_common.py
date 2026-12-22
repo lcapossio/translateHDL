@@ -28,6 +28,7 @@ optional layer would silently contribute a passing verdict.
 
 from __future__ import annotations
 
+import locale
 import os
 import shutil
 import subprocess
@@ -138,17 +139,26 @@ def run(cmd: list[str], cwd: Path, *, capture: bool = False,
     return result
 
 
+def _encode(text: str | None) -> bytes | None:
+    return None if text is None else text.encode(locale.getpreferredencoding(False))
+
+
+def _decode(out: bytes | None) -> str:
+    """Tool output as text. Tools echo source text, so any byte may turn up."""
+    return (out or b"").decode("utf-8", "replace").replace("\r\n", "\n")
+
+
 def run_capture(cmd: list[str], cwd: Path, *, input_text: str | None = None) -> str:
     print("+ " + " ".join(str(c) for c in cmd), flush=True)
     try:
-        return subprocess.check_output(
+        return _decode(subprocess.check_output(
             [str(c) for c in cmd],
             cwd=str(cwd),
-            text=True,
-            input=input_text,
+            input=_encode(input_text),
             stderr=subprocess.STDOUT,
-        )
+        ))
     except subprocess.CalledProcessError as err:
+        err.output = _decode(err.output)
         if err.output:
             print(err.output, end="")
         raise
@@ -172,14 +182,13 @@ def run_output(cmd: list[str], cwd: Path, *, input_text: str | None = None,
     p = subprocess.run(
         [str(c) for c in cmd],
         cwd=str(cwd),
-        text=True,
-        input=input_text,
+        input=_encode(input_text),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         check=False,          # the whole point: the CALLER judges by output
         timeout=timeout,      # None = wait forever (the default everywhere else)
     )
-    return p.returncode, (p.stdout or "")
+    return p.returncode, _decode(p.stdout)
 
 
 def load_manifest(path: str | Path) -> dict:

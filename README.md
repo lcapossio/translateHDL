@@ -83,6 +83,8 @@ interfaces and typed parameters are elaborated by slang through Yosys'
 without it the layers that need it SKIP. Simulation uses Icarus `-g2012`, which
 supports less of the language. Limits and translation rules:
 [rules/systemverilog.md](skills/translate-hdl/rules/systemverilog.md).
+A design using a construct that slang is not known to carry into the netlist SKIPs
+and names it; see [the guide](skills/translate-hdl/rules/systemverilog.md).
 
 ## Why
 

@@ -36,7 +36,7 @@ divergence into a silent one. Identify and match across sides:
 - **Front ends**: the proof compares what the readers elaborated, so
   `ghdl --synth` (VHDL) and slang (SystemVerilog) are trusted. Name the ones used.
   A SystemVerilog `unique`/`priority` is compared as it simulates, never as a
-  don't-care.
+  don't-care. A construct slang is not known to represent SKIPs.
 - **X / undefined**: faithful synthesizable RTL must not depend on `x` / `'U'`.
 
 If a module only proves under constrained inputs, the divergence lives in

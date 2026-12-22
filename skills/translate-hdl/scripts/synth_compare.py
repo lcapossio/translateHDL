@@ -14,6 +14,7 @@ divergence and documenting area parity. A delta beyond ``synth.tolerance_pct``
 from __future__ import annotations
 
 import json
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from _common import (
     FAIL,
     N_A,
     PASS,
+    SKIP,
     LayerResult,
     ToolMissing,
     cli_main,
@@ -118,11 +120,19 @@ def compare(manifest_path: str) -> LayerResult:
         tmp = Path(tmpname)
         rows = []
         for i, params in enumerate(param_sets):
-            g = _stats(root, man["golden"], params, tmp, f"g{i}")
-            c = _stats(root, man["candidate"], params, tmp, f"c{i}")
+            label = ",".join(f"{k}={v}" for k, v in params.items()) or "default"
+            # Per config: one that cannot run must not hide what the others found.
+            try:
+                g = _stats(root, man["golden"], params, tmp, f"g{i}")
+                c = _stats(root, man["candidate"], params, tmp, f"c{i}")
+            except ToolMissing as exc:
+                res.add(label, SKIP, str(exc))
+                continue
+            except (RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
+                res.add(label, FAIL, f"could not run: {exc}")
+                continue
             ref = g["cells"] or 1
             delta = 100.0 * (c["cells"] - g["cells"]) / ref
-            label = ",".join(f"{k}={v}" for k, v in params.items()) or "default"
             rows.append((label, g["cells"], c["cells"], delta))
             status = FAIL if abs(delta) > tol else PASS
             res.add(label, status, f"cells golden={g['cells']} candidate={c['cells']} "

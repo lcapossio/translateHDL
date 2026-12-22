@@ -56,9 +56,8 @@ Interfaces below the top are fine.
   the register, the first matching arm wins. The harness removes the "don't care"
   marks slang derives from them. A translation that relies on such a don't-care
   therefore FAILs; cover every value or add a `default`.
-- `$readmemh` / `$readmemb`: older slang versions silently ignore the call, so a
-  design that uses one SKIPs instead of comparing uninitialised memories. Give the contents as an
-  array initialiser (`initial rom = '{8'h11, 8'h22, ...};`) to prove it.
+- A value held by `always_comb` or `always_latch` (a `case` that misses a code
+  and has no `default`) is compared as the latch it simulates as.
 - **Simulation (L3)**: Icarus `-g2012`, which covers less of the language (no
   interfaces). Sources slang accepts and Icarus does not SKIP L3, so the run is
   INCOMPLETE; with a `cocotb_bench` they FAIL it. Then leave out the
@@ -70,9 +69,36 @@ Interfaces below the top are fine.
 - A parameter in the manifest must be a real parameter of the top. slang would
   silently ignore a wrong name or a `localparam`, so the harness checks each
   override and fails. Integers must fit in signed 32 bits (slang cuts wider ones);
-  set a wider value in a wrapper. String values: letters, digits and `_ . + : / = , -`.
+  set a wider value in a wrapper. A value its parameter cannot hold (18 for four
+  bits, 5 for an enum without that code) fails too. Give an enum parameter its
+  integer value; its type must be declared outside the module. String values: letters, digits and `_ . + : / = , -`.
 - L0 and L1 elaborate with the side's `params`, else with the first
   configuration under `formal.modules` for its top.
 - Paths with whitespace below the manifest's directory are not accepted.
 - **L2b**: immediate `assert`/`assume`, as for Verilog. `expect_asserts` still
   decides whether anything was read.
+
+## 4. What can be proven
+
+slang drops some constructs from the netlist without an error, so the harness
+accepts only those listed in `scripts/sv_ast.py`. Any other SKIPs L0, L1's
+structural check, L2, L2b and L4, naming the construct. That is no verdict on the
+design: rewrite the construct on a copy of the golden, or leave the module
+unproven and say so.
+
+| Refused | Write instead |
+| --- | --- |
+| `$readmemh`, `$sreadmemh`, `$sformat`, `$swrite`, `$random`, ... | an array or string literal: `initial rom = '{8'h11, 8'h22, ...};` |
+| `fork` in an `initial` block | `begin ... end`, or a declaration initialiser |
+| `@(...)`, `wait` or `#` inside a statement or `initial` | a counter or extra registers |
+| an assignment in an assertion's action block | an `if` beside the assertion |
+| a function with side effects after `&&`, `||` or in `?:` | call it first, then use the result |
+| `repeat`, `do ... while`, `disable`, `force` | a `for` or `while` loop, `break`, an `if` |
+| `iff` in an event control, `edge` | an enable inside the block |
+| `wand`, `wor`, `tri0`, `tri1`, `supply0`, `supply1`, drive strengths | the logic they stand for |
+| DPI imports, array and enum methods, classes | RTL functions |
+
+`#` delays on a continuous assignment, and `q <= #1 d` in a clocked block, are
+accepted and ignored, as in Verilog. `$display` and similar are ignored.
+To support another construct, add it to `sv_ast.py` with a test that proves a
+right translation and refutes a wrong one.
