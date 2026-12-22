@@ -144,16 +144,18 @@ def _read_cmds(root: Path, side: dict, top: str, params: dict, tmp: Path,
 CLOCK_MODELS = ("clk2fflogic", "global")
 
 
-def _normalize(cmds: list[str], top: str, clock_model: str) -> list[str]:
+def _normalize(cmds: list[str], top: str, clock_model: str,
+               record: tuple[str, ...] = ()) -> list[str]:
     # Everything _side_prep does before renaming. Shared with the name pre-pass
     # so the names it lists are exactly the ones `rename -unescape` will see.
     # zinit -all, before any opt: a flop with no initial value starts at 0
     # (the base-case semantics) and opt may no longer fold it into a constant
     # (`reg y; always @(posedge c) y <= 1;` is 0 for the first clock).
     # Declared initial values become an inverter around a zero-init flop.
+    # `record`: commands that look at the netlist before anything alters it.
     clocks = "clk2fflogic" if clock_model == "clk2fflogic" else "async2sync"
     return ["design -reset", *cmds, f"hierarchy -top {top}",
-            *netlist_check.FLATTEN_ALL, "proc", "flatten", "memory_map", clocks, "zinit -all"]
+            *netlist_check.FLATTEN_ALL, "proc", "flatten", *record, "memory_map", clocks, "zinit -all"]
 
 
 def _unescaped(name: str) -> str:
@@ -302,11 +304,11 @@ def _list_names(root: Path, cmds: list[str], top: str, clock_model: str,
     # tmp is shared by every config of a run: never read a previous config's list.
     for f in files:
         f.unlink(missing_ok=True)
-    script = "\n".join([*_normalize(cmds, top, clock_model),
+    record = netlist_check.commands(tmp, tag, netlist_check.rtlil_path(tmp, tag).as_posix())
+    script = "\n".join([*_normalize(cmds, top, clock_model, tuple(record)),
                         *(f"tee -q -o {f.as_posix()} select -list {sel}"
                           for f, sel in zip(files, ("w:*", "i:*", "o:*"))),
-                        *netlist_check.commands(
-                            tmp, tag, netlist_check.rtlil_path(tmp, tag).as_posix())]) + "\n"
+                        *netlist_check.loop_commands(tmp, tag)]) + "\n"
     run_output([tool("yosys"), "-q", "-"], root, input_text=script)
     if not all(f.exists() for f in files):
         return None

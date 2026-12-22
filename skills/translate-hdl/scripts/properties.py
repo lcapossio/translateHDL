@@ -99,11 +99,18 @@ def _prep(cmds: list[str], top: str, stat_json: Path) -> list[str]:
     return [
         "design -reset", *cmds,
         f"hierarchy -top {top}", *netlist_check.FLATTEN_ALL,
-        f"prep -top {top} -flatten",
-        "memory_map", "async2sync",
+        "proc", "flatten",
         *netlist_check.commands(tmp, stat_json.stem,
                                 netlist_check.rtlil_path(tmp, stat_json.stem).as_posix()),
-        "opt -full",
+        # An assertion that sees an x fails in simulation, and `opt` picks the
+        # value that makes it hold. Free values must satisfy it either way.
+        "setundef -undriven -anyseq",
+        f"prep -top {top} -flatten",
+        "memory_map", "async2sync",
+        *netlist_check.loop_commands(tmp, stat_json.stem),
+        # -keepdc: else a register without an initial value is taken to start
+        # at whatever it is set to later.
+        "opt -full -keepdc",
         f"tee -o {stat_json.as_posix()} stat -json",
     ]
 
