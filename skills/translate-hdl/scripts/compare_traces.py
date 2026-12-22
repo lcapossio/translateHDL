@@ -66,9 +66,9 @@ def _include_args(root: Path, side: dict) -> list[str]:
 def _run_cocotb(root: Path, side: dict, bench: Path, build_dir: Path,
                 side_label: str) -> str:
     """Drive one side through cocotb via the _cocotb_run.py subprocess helper."""
-    lang = side["language"]
-    sim = "ghdl" if lang == "vhdl" else "icarus"
-    std = str(side.get("std", "08" if lang == "vhdl" else "2001"))
+    lang = side["language"].lower()
+    sim = languages.get(lang).cocotb_sim
+    std = languages.side_std(side)
     sources = [str(p) for p in resolve_sources(root, side["sources"])]
     build_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
@@ -99,7 +99,7 @@ def _run_side(root: Path, side: dict, marker: str,
         return _trace_lines(out, marker)
     lang = languages.get(side["language"])
     sources = resolve_sources(root, side["sources"])
-    std = str(side.get("std", "08" if side["language"] == "vhdl" else "2001"))
+    std = languages.side_std(side)
     out = lang.simulate(root, side["top"], sources, std=std,
                         include_dirs=resolve_include_dirs(root, side))
     return _trace_lines(out, marker)

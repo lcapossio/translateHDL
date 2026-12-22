@@ -12,8 +12,9 @@ description: one-line summary of what is being compared
 
 # ---- the two designs ---------------------------------------------------------
 golden:                      # the original / reference implementation
-  language: vhdl             # vhdl | verilog
-  std: "08"                  # vhdl std (93/08) or verilog gen (2001); optional
+  language: vhdl             # vhdl | verilog | systemverilog
+  std: "08"                  # vhdl std (93/08), verilog gen (2001) or
+                             # systemverilog year (2012/2017/2023); optional
   top: mymod                 # entity/module name used for elaboration & SEC
   sources:
     - rtl/mymod.vhd
@@ -23,7 +24,7 @@ candidate:                   # the translation under test
   top: mymod
   sources:
     - rtl/mymod.v
-  # Verilog only, optional, on either side: `include search directories
+  # (System)Verilog only, optional, on either side: `include search directories
   # beyond the including file's own (always searched first), e.g. generated
   # headers. Every layer uses them; a Verilog side under `simulation:` takes
   # them from here unless it sets its own. Relative to this manifest; no

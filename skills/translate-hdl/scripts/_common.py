@@ -206,6 +206,10 @@ def resolve_sources(root: Path, sources: list[str]) -> list[str]:
     return out
 
 
+# Languages whose sources can `include files (manifest key `include_dirs`).
+INCLUDE_LANGUAGES = ("verilog", "systemverilog")
+
+
 def resolve_include_dirs(root: Path, side: dict) -> list[str]:
     """A side's optional `include_dirs`, resolved against the manifest.
 
@@ -217,7 +221,7 @@ def resolve_include_dirs(root: Path, side: dict) -> list[str]:
     dirs = side.get("include_dirs")
     if dirs is None:
         return []
-    if str(side.get("language", "")).lower() != "verilog":
+    if str(side.get("language", "")).lower() not in INCLUDE_LANGUAGES:
         raise ValueError("include_dirs are Verilog `include search paths; this side is not Verilog")
     if not isinstance(dirs, list) or not all(isinstance(d, str) for d in dirs):
         raise ValueError("include_dirs must be a list of directory paths")
@@ -236,7 +240,7 @@ def resolve_include_dirs(root: Path, side: dict) -> list[str]:
 
 def simulation_side(man: dict, spec: dict, side: str) -> dict:
     """A simulation section's `golden`/`candidate`, with the top-level side's
-    `include_dirs` when the simulation side is Verilog and sets none itself.
+    `include_dirs` when the simulation side is (System)Verilog and sets none itself.
 
     The simulation sides carry their own sources (a bench, a wrapper), but
     the RTL they include is the top-level side's, so its include paths
@@ -245,7 +249,7 @@ def simulation_side(man: dict, spec: dict, side: str) -> dict:
     sim = dict(spec[side])
     top = man.get(side) or {}
     if ("include_dirs" not in sim and "include_dirs" in top
-            and str(sim.get("language", "")).lower() == "verilog"):
+            and str(sim.get("language", "")).lower() in INCLUDE_LANGUAGES):
         sim["include_dirs"] = top["include_dirs"]
     return sim
 

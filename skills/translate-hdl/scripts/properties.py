@@ -46,7 +46,8 @@ Scope of this version
 Properties live in the design's own language: PSL for VHDL (in comments, read
 via the ghdl-yosys-plugin with ``-fpsl``), immediate ``assert`` statements for
 Verilog (read with ``read_verilog -sv -formal``; native Yosys supports a subset
-of SystemVerilog assertions, not full concurrent SVA - that needs Verific).
+of SystemVerilog assertions, not full concurrent SVA - that needs Verific), and
+the same immediate assertions for SystemVerilog (read with ``read_slang``).
 
 Status mapping is deliberately conservative and matches the rest of the ladder:
 bounded evidence is BOUNDED and never PASS, a missing tool or an inconclusive
@@ -242,7 +243,8 @@ def _check_module(root: Path, script: str, mode: str, depth: int, timeout: float
 
 # Yosys messages that mean "this build cannot elaborate VHDL", as opposed to
 # anything else the frontend might print. Matched case-insensitively.
-_NO_GHDL = ("no such command", "can't load module", "cannot load module")
+_NO_GHDL = ("no such command", "can't load module", "cannot load module",
+            "cannot load plugins")     # YoWASP, which has no runtime plugins
 # ...and the message from a build that registers the command but refuses to run
 # it. Seen only at execution time, so it is handled where the run happens.
 _GHDL_UNSUPPORTED = ("not built with", "ghdl support")
@@ -291,7 +293,8 @@ def _side_ready(side_spec: dict, root: Path) -> tuple[str, tuple[str, ...]]:
     the Verilog side, because per-side evidence is the whole point of L2b.
     """
     if side_spec["language"].lower() != "vhdl":
-        return "", ()
+        missing = languages.get(side_spec["language"]).missing_tools(root)
+        return (f"missing required tool(s): {', '.join(missing)}" if missing else ""), ()
     if not have("ghdl"):
         return "ghdl not installed (needed to read VHDL/PSL)", ()
     args = _ghdl_yosys_args(root)
@@ -348,8 +351,7 @@ def check(manifest_path: str) -> LayerResult:
                 sources = resolve_sources(root, side_spec["sources"])
                 props = resolve_sources(root, mod.get(f"{side}_props") or [])
                 incdirs = resolve_include_dirs(root, side_spec)
-                std = str(side_spec.get("std", "08" if side_spec["language"] == "vhdl"
-                                        else "2001"))
+                std = languages.side_std(side_spec)
                 expect = _expect_asserts(spec, mod, side)
                 reason, yosys_args = _side_ready(side_spec, root)
                 for i, params in enumerate(param_sets):

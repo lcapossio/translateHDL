@@ -33,6 +33,8 @@ divergence into a silent one. Identify and match across sides:
   assumed equal once it is paired by name; both sides are `rename -unescape`d
   so generate-scoped names (`gen.mem` vs GHDL's `gen_mem`) line up. State that
   still does not pair starts from independent values on each side.
+- **Front ends**: the proof compares what the readers elaborated, so
+  `ghdl --synth` (VHDL) and slang (SystemVerilog) are trusted. Name the ones used.
 - **X / undefined**: faithful synthesizable RTL must not depend on `x` / `'U'`.
 
 If a module only proves under constrained inputs, the divergence lives in

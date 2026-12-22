@@ -63,6 +63,13 @@ jobs:
       - name: Prove cross-language fixture (strict)
         run: python scripts/parity.py tests/fixtures/counter/parity_xlang.yml --strict
 
+      # --strict: a Yosys without read_slang would SKIP, and must fail here.
+      - name: Prove SystemVerilog fixtures, as source and as target (strict)
+        run: |
+          python scripts/parity.py tests/fixtures/svpkt/parity_good.yml --strict
+          python scripts/parity.py tests/fixtures/svpkt/parity_vhdl.yml --strict
+          python scripts/parity.py tests/fixtures/counter/parity_xlang_sv.yml --strict
+
       # Layer 2b alone, called out so a property-side failure is attributable at
       # a glance: PSL (VHDL golden, needs ghdl-yosys-plugin) and immediate SV
       # asserts (Verilog candidate) proving the same three counter properties.

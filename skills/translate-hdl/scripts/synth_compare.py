@@ -38,7 +38,7 @@ from _common import (
 def _stats(root: Path, side: dict, params: dict, tmp: Path, tag: str) -> dict:
     lang = languages.get(side["language"])
     sources = resolve_sources(root, side["sources"])
-    std = str(side.get("std", "08" if side["language"] == "vhdl" else "2001"))
+    std = languages.side_std(side)
     read_cmds = lang.yosys_read(root, side["top"], sources, params=params, std=std, workdir=tmp,
                                 include_dirs=resolve_include_dirs(root, side))
     stats_path = tmp / f"{tag}.json"

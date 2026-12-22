@@ -16,6 +16,11 @@ manifest supplies ``interface.port_map`` (golden -> candidate, with record
 fields expanded). Where no map is given for a mixed design, this layer reports
 what it can and defers the authoritative check to Layer 2 (formal SEC), which
 fails outright if ports are wired wrong.
+
+SystemVerilog ports are NOT parsed by regex: a port of a struct, enum or other
+named type would be missed. They are read from the design as slang elaborates
+it, so a packed struct is one port of its full width. Needs Yosys with
+``read_slang``; without it this layer SKIPs. Parameter names are not compared.
 """
 
 from __future__ import annotations
@@ -24,6 +29,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+import languages
 from _common import (
     FAIL,
     PASS,
@@ -32,6 +38,7 @@ from _common import (
     cli_main,
     load_manifest,
     manifest_root,
+    resolve_include_dirs,
     resolve_sources,
 )
 
@@ -137,6 +144,11 @@ def _read_top(root: Path, side: dict) -> tuple[dict[str, Port], dict[str, str], 
     lang = side["language"].lower()
     top = side["top"]
     sources = resolve_sources(root, side["sources"])
+    if lang == "systemverilog":
+        elaborated = languages.get(lang).ports(
+            root, top, sources, params=side.get("params"), std=languages.side_std(side),
+            include_dirs=resolve_include_dirs(root, side))
+        return {n: Port(n, d, w) for n, (d, w) in elaborated.items()}, {}, lang
     blob = "\n".join(Path(s).read_text(encoding="utf-8", errors="ignore") for s in sources)
     ports, params = PARSERS[lang](blob, top)
     return ports, params, lang
@@ -200,6 +212,8 @@ def check(manifest_path: str) -> LayerResult:
 
     res.status = res.rollup()
     res.detail = f"{glang}:{man['golden']['top']} vs {clang}:{man['candidate']['top']}"
+    if "systemverilog" in (glang, clang):
+        res.detail += " (SystemVerilog parameter names not compared)"
     return res
 
 

@@ -5,7 +5,8 @@
 """Layer 1 — lint both designs clean.
 
 Generalized from spacewire_light's scripts/lint_hdl.py. Each side is analyzed /
-elaborated with its native toolchain; for Verilog an optional Yosys structural
+elaborated with its native toolchain (SystemVerilog: slang, through Yosys
+``read_slang``); for (System)Verilog an optional Yosys structural
 pass (``hierarchy -check; proc; check -assert``) catches issues iverilog misses,
 such as multi-driven nets. Missing tools yield SKIP, never a false PASS.
 """
@@ -33,18 +34,16 @@ from _common import (
 )
 
 
-def _yosys_check(root: Path, top: str, sources: list[str], params: dict | None,
+def _yosys_check(root: Path, lang: languages.Language, top: str, sources: list[str],
+                 params: dict | None, std: str,
                  include_dirs: list[str] | None = None) -> tuple[bool, str]:
     # Decide on OUTPUT, not exit code: yowasp-yosys exits 0 even when
     # `check -assert` reports problems (e.g. multiple conflicting drivers), so an
     # exit-code-only check could pass a structurally broken design. `check`
     # prints "Found and reported N problems."; we parse N.
-    # as_posix: yosys reads a backslash as an escape, so a Windows path must be
-    # forward-slashed before it reaches read_verilog.
-    incs = languages._yosys_incdirs(root, include_dirs)
-    cmds = [f"read_verilog{incs} " + " ".join(Path(s).as_posix() for s in sources)]
-    pre, chparam = languages.verilog_param_cmds(top, params)
-    cmds += [*pre, f"hierarchy -check -top {top}{chparam}", "proc", "check"]
+    # Read exactly as Layers 2 and 4 do, so lint sees the design they compare.
+    cmds = [*lang.yosys_read(root, top, sources, params=params, std=std,
+                             include_dirs=include_dirs), "proc", "check"]
     _, out = run_output([tool("yosys"), "-"], root, input_text="\n".join(cmds) + "\n")
     m = re.search(r"Found and reported (\d+) problems", out)
     if m:
@@ -57,7 +56,7 @@ def _yosys_check(root: Path, top: str, sources: list[str], params: dict | None,
 def _lint_side(root: Path, side: dict, res: LayerResult, label: str) -> None:
     lang = languages.get(side["language"])
     sources = resolve_sources(root, side["sources"])
-    std = str(side.get("std", "08" if side["language"] == "vhdl" else "2001"))
+    std = languages.side_std(side)
     incdirs = resolve_include_dirs(root, side)
     try:
         lang.lint(root, sources, std=std, include_dirs=incdirs)
@@ -66,11 +65,11 @@ def _lint_side(root: Path, side: dict, res: LayerResult, label: str) -> None:
         res.add(f"{label}:{side['language']} analyze", SKIP, str(exc))
         return
 
-    if side["language"] == "verilog":
+    if lang.yosys_lint:
         if have("yosys"):
             try:
-                ok, detail = _yosys_check(root, side["top"], sources, side.get("params"),
-                                          incdirs)
+                ok, detail = _yosys_check(root, lang, side["top"], sources,
+                                          side.get("params"), std, incdirs)
                 res.add(f"{label}: yosys structural check", PASS if ok else FAIL, detail)
             except Exception as exc:  # noqa: BLE001 - report any structural failure
                 res.add(f"{label}: yosys structural check", FAIL, str(exc))

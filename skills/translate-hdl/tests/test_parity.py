@@ -32,6 +32,7 @@ import compare_waveforms  # noqa: E402
 import formal_equiv  # noqa: E402
 import iface_check  # noqa: E402
 import languages  # noqa: E402
+import lint  # noqa: E402
 import manifest as manifest_mod  # noqa: E402
 import parity  # noqa: E402
 import properties  # noqa: E402
@@ -45,6 +46,7 @@ from _common import (  # noqa: E402
     resolve_include_dirs,
     resolve_sources,
     simulation_side,
+    tool,
 )
 
 FIX = ROOT / "tests" / "fixtures" / "counter"
@@ -500,7 +502,7 @@ def test_verilog_include_dirs(tmp_path):
     languages.Verilog().lint(tmp_path, ["rtl/m.v"], include_dirs=incs)
     cmds = languages.Verilog().yosys_read(tmp_path, "m", ["rtl/m.v"], include_dirs=incs)
     assert cmds[0] == "read_verilog -Igen rtl/m.v"
-    subprocess.run(["yosys", "-q", "-p", "; ".join(cmds)], check=True, cwd=tmp_path)
+    subprocess.run([tool("yosys"), "-q", "-p", "; ".join(cmds)], check=True, cwd=tmp_path)
 
 
 def test_icarus_reads_each_files_own_header(tmp_path):
@@ -1025,3 +1027,166 @@ def test_scope_renames_rule():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([str(Path(__file__)), "-v"]))
+
+
+# --- SystemVerilog (read through slang) --------------------------------------
+
+SVPKT = ROOT / "tests" / "fixtures" / "svpkt"
+SV = languages.get("systemverilog")
+needs_slang = pytest.mark.skipif(bool(SV.missing_tools(ROOT)),
+                                 reason="yosys with read_slang not present")
+SV_LEAF = """module leaf #(parameter int W = 4, parameter string MODE = "ADD",
+              localparam int L = 2) (input logic [W-1:0] a, output logic [W-1:0] y);
+  localparam int B = 1;
+  assign y = (MODE == "ADD") ? a + W'(B) : a - W'(L);
+endmodule
+"""
+
+
+@needs_slang
+@pytest.mark.parametrize("name", ["parity_good.yml", "parity_vhdl.yml"])
+def test_sv_source_is_proven(name):
+    if "vhdl" in name and not have("ghdl"):
+        pytest.skip("ghdl not present")
+    for layer in (manifest_mod.run, iface_check.check, lint.lint, formal_equiv.prove,
+                  synth_compare.compare):
+        assert _run(layer, str(SVPKT / name)) == PASS, layer
+
+
+@needs_slang
+def test_sv_parameters_reach_the_proof():
+    # The candidate equals the golden at W=8 only: an override slang dropped
+    # would prove the default twice.
+    res = formal_equiv.prove(str(SVPKT / "parity_bad.yml"))
+    assert [(n, s) for n, s, _ in res.items] == [("svpkt[W=8]", PASS), ("svpkt[W=6]", FAIL)]
+
+
+@needs_slang
+def test_sv_target_is_proven():
+    if not have("ghdl"):
+        pytest.skip("ghdl not present")
+    man = str(FIX / "parity_xlang_sv.yml")
+    assert _run(formal_equiv.prove, man) == PASS
+    items = {n: s for n, s, _ in properties.check(man).items}
+    assert items["counter[candidate,WIDTH=8]"] == PASS
+    if have("iverilog"):
+        assert _run(compare_traces.compare, man) == PASS
+        assert _run(compare_waveforms.compare, man) == PASS
+
+
+@needs_slang
+@pytest.mark.parametrize("key", ["NOPE", "B", "L"])
+def test_sv_override_of_no_parameter_is_refused(tmp_path, key):
+    # Unknown name, body localparam, header localparam: slang ignores all
+    # three as -G, which would prove the default configuration instead.
+    (tmp_path / "leaf.sv").write_text(SV_LEAF)
+    with pytest.raises(RuntimeError, match="slang rejected parameters"):
+        SV.yosys_read(tmp_path, "leaf", ["leaf.sv"], params={key: 3})
+
+
+@needs_slang
+def test_sv_string_and_integer_parameters(tmp_path):
+    (tmp_path / "leaf.sv").write_text(SV_LEAF)
+    cmds = SV.yosys_read(tmp_path, "leaf", ["leaf.sv"], params={"W": 6, "MODE": "SUB"})
+    out = subprocess.run([tool("yosys"), "-"], cwd=tmp_path, capture_output=True, text=True,
+                         input="\n".join([*cmds, "opt -full", "stat"]) + "\n", check=False).stdout
+    assert "$sub" in out and "$add" not in out
+    assert SV.ports(tmp_path, "leaf", ["leaf.sv"], params={"W": 6})["y"] == ("output", 6)
+    with pytest.raises(ValueError, match="string value"):
+        SV.yosys_read(tmp_path, "leaf", ["leaf.sv"], params={"MODE": "A;B"})
+
+
+@needs_slang
+def test_sv_struct_port_cannot_go_missing(tmp_path):
+    # L0 reads elaborated ports: a port of a named type is seen, with width.
+    (tmp_path / "g.sv").write_text(
+        "package p; typedef struct packed {logic v; logic [3:0] d;} t; endpackage\n"
+        "module m (input p::t i, output logic y); assign y = ^i; endmodule\n")
+    (tmp_path / "c.sv").write_text("module m (output logic y); assign y = 0; endmodule\n")
+    man = {"golden": {"language": "systemverilog", "top": "m", "sources": ["g.sv"]},
+           "candidate": {"language": "systemverilog", "top": "m", "sources": ["c.sv"]}}
+    (tmp_path / "m.yml").write_text(yaml.safe_dump(man))
+    res = iface_check.check(str(tmp_path / "m.yml"))
+    assert res.rollup() == FAIL
+    assert ("i", FAIL) in [(n, s) for n, s, _ in res.items]
+
+
+@needs_slang
+def test_sv_multiple_drivers_fail_lint(tmp_path):
+    (tmp_path / "m.sv").write_text("module m (input logic a, b, output wire y);\n"
+                                   "assign y = a; assign y = b; endmodule\n")
+    side = {"language": "systemverilog", "top": "m", "sources": ["m.sv"]}
+    (tmp_path / "m.yml").write_text(yaml.safe_dump({"golden": side, "candidate": side}))
+    assert _run(lint.lint, str(tmp_path / "m.yml")) == FAIL
+
+
+@needs_slang
+def test_sv_include_dirs_under_a_path_with_a_space(tmp_path):
+    root = tmp_path / "check out"
+    (root / "gen").mkdir(parents=True)
+    (root / "gen" / "c.svh").write_text("localparam int V = 4;\n")
+    (root / "m.sv").write_text('module m (output logic [3:0] y);\n`include "c.svh"\n'
+                               "assign y = 4'(V); endmodule\n")
+    side = {"language": "systemverilog", "include_dirs": ["gen"]}
+    srcs, incs = resolve_sources(root, ["m.sv"]), resolve_include_dirs(root, side)
+    with pytest.raises(RuntimeError, match="slang rejected lint"):
+        SV.lint(root, srcs)
+    SV.lint(root, srcs, include_dirs=incs)
+    assert SV.ports(root, "m", srcs, include_dirs=incs) == {"y": ("output", 4)}
+
+
+def test_sv_without_slang_skips(monkeypatch):
+    monkeypatch.setattr(languages, "_slang_setup", lambda yosys: None)
+    for layer in (iface_check.check, lint.lint, formal_equiv.prove, synth_compare.compare):
+        assert _run(layer, str(SVPKT / "parity_good.yml")) == SKIP, layer
+
+
+@needs_slang
+def test_sv_icarus_rejection_is_never_agreement(tmp_path, monkeypatch):
+    # The rejection is simulated: which constructs Icarus lacks varies by release.
+    def reject(cmd, *args, **kwargs):
+        raise subprocess.CalledProcessError(1, cmd)
+    monkeypatch.setattr(languages, "require", lambda *tools: None)
+    monkeypatch.setattr(languages, "run", reject)
+    (tmp_path / "ok.sv").write_text("module m (output logic y); assign y = 1; endmodule\n")
+    (tmp_path / "bad.sv").write_text("module m (output logic y); assign y = ; endmodule\n")
+    with pytest.raises(languages.ToolMissing, match="slang accepts them"):
+        SV.simulate(tmp_path, "m", ["ok.sv"])
+    with pytest.raises(RuntimeError, match="slang rejected lint"):
+        SV.simulate(tmp_path, "m", ["bad.sv"])
+
+
+@needs_slang
+def test_sv_defines_carry_across_files(tmp_path):
+    # As in Icarus and read_verilog, or the proof covers other RTL than L3.
+    (tmp_path / "a.sv").write_text("`define WIDE\n")
+    (tmp_path / "b.sv").write_text("module b (\n`ifdef WIDE\n  output logic [3:0] y\n`else\n"
+                                   "  output logic y\n`endif\n);\nassign y = 0;\nendmodule\n")
+    assert SV.ports(tmp_path, "b", ["a.sv", "b.sv"]) == {"y": ("output", 4)}
+
+
+@needs_slang
+def test_sv_dropped_port_against_verilog_fails_formal(tmp_path):
+    # Mixed languages: L0 defers a missing port to L2, which must refuse it.
+    (tmp_path / "g.sv").write_text("module m (input logic a, b, output logic y);\n"
+                                   "assign y = a; endmodule\n")
+    (tmp_path / "c.v").write_text("module m (input a, output y); assign y = a; endmodule\n")
+    (tmp_path / "m.yml").write_text(yaml.safe_dump({
+        "golden": {"language": "systemverilog", "top": "m", "sources": ["g.sv"]},
+        "candidate": {"language": "verilog", "top": "m", "sources": ["c.v"]},
+        "formal": {"enabled": True, "modules": [{"name": "m"}]}}))
+    assert _run(iface_check.check, str(tmp_path / "m.yml")) == SKIP
+    assert _run(formal_equiv.prove, str(tmp_path / "m.yml")) == FAIL
+
+
+def test_yosys_without_runtime_plugins_has_no_ghdl(monkeypatch, tmp_path):
+    # YoWASP's answer to `-m ghdl`: a missing capability, so SKIP, not FAIL.
+    replies = {(): "No such command or cell type: ghdl",
+               ("-m", "ghdl"): "ERROR: \n  This version of Yosys cannot load plugins at runtime."}
+    monkeypatch.setattr(properties, "run_output",
+                        lambda cmd, root: (0, replies[tuple(cmd[1:-2])]))
+    properties._ghdl_yosys_args.cache_clear()
+    try:
+        assert properties._ghdl_yosys_args(tmp_path) is None
+    finally:
+        properties._ghdl_yosys_args.cache_clear()

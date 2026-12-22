@@ -166,9 +166,9 @@ def _build(root: Path, side: dict, vcd: Path,
            cocotb_bench: Path | None = None, build_dir: Path | None = None,
            side_label: str = "") -> None:
     if cocotb_bench is not None:
-        lang = side["language"]
-        sim = "ghdl" if lang == "vhdl" else "icarus"
-        std = str(side.get("std", "08" if lang == "vhdl" else "2001"))
+        lang = side["language"].lower()
+        sim = languages.get(lang).cocotb_sim
+        std = languages.side_std(side)
         sources = [str(p) for p in resolve_sources(root, side["sources"])]
         build_dir.mkdir(parents=True, exist_ok=True)
         cmd = [
@@ -189,7 +189,7 @@ def _build(root: Path, side: dict, vcd: Path,
         return
     lang_obj = languages.get(side["language"])
     sources = resolve_sources(root, side["sources"])
-    std = str(side.get("std", "08" if side["language"] == "vhdl" else "2001"))
+    std = languages.side_std(side)
     lang_obj.simulate_vcd(root, side["top"], sources, vcd, std=std,
                           include_dirs=resolve_include_dirs(root, side))
 

@@ -25,19 +25,24 @@ Each Language knows how to:
 
 VHDL is brought into Yosys by emitting a Verilog netlist with
 ``ghdl --synth --out=verilog`` (the approach proven in spacewire_light's
-synth_resource_compare.py); Verilog is read natively.
+synth_resource_compare.py); Verilog is read natively. SystemVerilog goes
+through ``read_slang`` (the yosys-slang front end): Yosys' own reader rejects
+ordinary SystemVerilog such as interfaces and package imports in a header.
 """
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
-from _common import require, run, run_capture, tool
+from _common import ToolMissing, have, require, run, run_capture, run_output, tool
 
 
 @dataclass
@@ -188,6 +193,13 @@ def ghdl_generic_args(params: dict | None,
 
 class Language:
     name: str = ""
+    default_std: str = ""
+    cocotb_sim: str = ""        # simulator _cocotb_run.py drives this language with
+    yosys_lint: bool = False    # L1 also runs the Yosys structural check
+
+    def missing_tools(self, root: Path) -> list[str]:
+        """What reading this language into Yosys needs and the machine lacks."""
+        return [] if have("yosys") else ["yosys"]
 
     # include_dirs: a side's resolved `include_dirs` (Verilog only; the
     # manifest check refuses them on a VHDL side).
@@ -270,11 +282,15 @@ def _yosys_incdirs(root: Path, include_dirs: list[str] | None) -> str:
 
 class Verilog(Language):
     name = "verilog"
+    default_std = "2001"
+    cocotb_sim = "icarus"
+    yosys_lint = True
+    icarus_gen = "-g2001"
 
     def _compile(self, root: Path, top: str, sources: list[str], out: Path,
                  include_dirs: list[str] | None = None) -> None:
         require("iverilog")
-        run([tool("iverilog"), "-g2001", *_icarus_include_args(include_dirs),
+        run([tool("iverilog"), self.icarus_gen, *_icarus_include_args(include_dirs),
              "-s", top, "-o", str(out), *icarus_sources(sources)], root)
 
     def simulate(self, root, top, sources, *, std="2001", plusargs=None,
@@ -325,8 +341,186 @@ class Verilog(Language):
                 f"hierarchy -check -top {top}{chparam}"]
 
 
+@lru_cache(maxsize=None)
+def _slang_setup(yosys: str) -> tuple[str, ...] | None:
+    """Yosys commands that make `read_slang` available, or None if it is not.
+
+    Some builds (YoWASP) compile the front end in and cannot load plugins;
+    others (OSS CAD Suite) ship it as a plugin. Decided on output: only the
+    front end's own help text counts, never an exit code.
+    """
+    for setup in ((), ("plugin -i slang",)):
+        _, out = run_output([yosys, "-"], Path.cwd(),
+                            input_text="\n".join([*setup, "help read_slang"]) + "\n")
+        if "--ignore-assertions" in out and "--ignore-timing" in out:
+            return setup
+    return None
+
+
+# Manifest `std` -> slang's --std. slang has no older SystemVerilog mode; 2017
+# is the clean-up revision of 2012 and reads the earlier ones.
+_SLANG_STD = {"2005": "1800-2017", "2009": "1800-2017", "2012": "1800-2017",
+              "2017": "1800-2017", "2023": "1800-2023"}
+
+
+class SystemVerilog(Verilog):
+    """SystemVerilog, elaborated by slang inside Yosys (`read_slang`).
+
+    slang is part of what a proof trusts here, as `ghdl --synth` is for VHDL.
+    Simulation (L3) still uses Icarus, whose -g2012 mode covers only part of
+    the language: a design only slang can read SKIPs L3, it is never compared.
+    """
+
+    name = "systemverilog"
+    default_std = "2017"
+    icarus_gen = "-g2012"
+
+    def missing_tools(self, root: Path) -> list[str]:
+        if not have("yosys"):
+            return ["yosys"]
+        if _slang_setup(tool("yosys")) is None:
+            return ["yosys with `read_slang` (yosys-slang)"]
+        return []
+
+    def _compile(self, root, top, sources, out, include_dirs=None) -> None:
+        try:
+            super()._compile(root, top, sources, out, include_dirs)
+        except subprocess.CalledProcessError as exc:
+            self.lint(root, sources, include_dirs=include_dirs)     # raises if slang rejects it too
+            # Legal SystemVerilog that Icarus cannot read: a missing
+            # capability (SKIP), neither agreement nor a divergence.
+            raise ToolMissing(["an Icarus that can compile these SystemVerilog sources "
+                               "(slang accepts them; see the Icarus messages above)"]) from exc
+
+    @staticmethod
+    def _path(root: Path, path: str | Path) -> str:
+        # read_slang keeps the quotes of a quoted argument, so whitespace
+        # cannot be passed: fall back to a path relative to the manifest
+        # directory, where Yosys runs.
+        text = Path(path).as_posix()
+        if any(c.isspace() for c in text):
+            try:
+                text = Path(os.path.relpath(path, root)).as_posix()
+            except ValueError:      # another Windows drive
+                pass
+        if any(c.isspace() for c in text):
+            raise ValueError(f"read_slang cannot take a source path with whitespace: {text}")
+        return text
+
+    @staticmethod
+    def _param_values(params: dict | None) -> dict[str, str]:
+        vals = {}
+        for key, val in (params or {}).items():
+            if is_string_param(val):
+                _check_string_param(key, val)
+                if not re.fullmatch(r"[\w.+:/=,-]*", val):
+                    raise ValueError(f"parameter {key}={val!r}: a SystemVerilog string value may "
+                                     "only contain letters, digits and _ . + : / = , -")
+                vals[key] = f'"{val}"'
+            else:
+                vals[key] = str(_int_param(key, val))
+        return vals
+
+    def _base(self, root: Path, std: str, include_dirs: list[str] | None) -> str:
+        if std not in _SLANG_STD:
+            raise ValueError(f"unknown SystemVerilog std {std!r}; known: "
+                             f"{', '.join(sorted(_SLANG_STD))}")
+        # --ignore-timing: read_verilog drops `#` delays too.
+        # --single-unit: a `define carries into the files after it, as it does
+        # in read_verilog and Icarus; otherwise L2 and L3 read different RTL.
+        return (f"read_slang --std {_SLANG_STD[std]} --single-unit --ignore-timing"
+                f"{_yosys_incdirs(root, include_dirs)}")
+
+    def _check_params(self, root: Path, top: str, files: str, vals: dict[str, str],
+                      base: str, setup: tuple[str, ...]) -> None:
+        """Fail unless every override names a real parameter of `top`.
+
+        slang silently ignores a -G whose name is misspelt or is a localparam,
+        and the proof would then cover the default configuration under the
+        requested one's label. Overriding through an instance is an error.
+        """
+        overrides = ", ".join(f".{k}({v})" for k, v in vals.items())
+        with tempfile.TemporaryDirectory(prefix=".thdl_sv_", dir=root) as tmp:
+            probe = Path(tmp) / "param_probe.sv"
+            probe.write_text(f"module translatehdl_param_probe;\n"
+                             f"  {top} #({overrides}) dut ();\nendmodule\n", encoding="utf-8")
+            script = "\n".join([*setup, f"{base} --ast-compilation-only "
+                                 f"--top translatehdl_param_probe {files} "
+                                 f"{self._path(root, probe)}"]) + "\n"
+            _, out = run_output([tool("yosys"), "-"], root, input_text=script)
+        _slang_verdict(out, f"parameters {vals} of '{top}'")
+
+    def _read(self, root: Path, top: str, sources: list[str], params: dict | None, std: str,
+              include_dirs: list[str] | None, options: str) -> list[str]:
+        missing = self.missing_tools(root)
+        if missing:
+            raise ToolMissing(missing)
+        setup = _slang_setup(tool("yosys"))
+        base = self._base(root, std, include_dirs) + options
+        files = " ".join(self._path(root, s) for s in sources)
+        vals = self._param_values(params)
+        if vals:
+            self._check_params(root, top, files, vals, base, setup)
+        gen = "".join(f" -G {k}={v}" for k, v in vals.items())
+        return [*setup, f"{base} --top {top}{gen} {files}", f"hierarchy -check -top {top}"]
+
+    def lint(self, root, sources, *, std="2017", include_dirs=None) -> None:
+        # No top here, so slang picks every uninstantiated module; L1's Yosys
+        # structural check then elaborates the manifest's top.
+        missing = self.missing_tools(root)
+        if missing:
+            raise ToolMissing(missing)
+        files = " ".join(self._path(root, s) for s in sources)
+        script = "\n".join([*_slang_setup(tool("yosys")),
+                            f"{self._base(root, std, include_dirs)} --lint-only {files}"]) + "\n"
+        _, out = run_output([tool("yosys"), "-"], root, input_text=script)
+        _slang_verdict(out, "lint")
+
+    def yosys_read(self, root, top, sources, *, params=None, std="2017", workdir=None,
+                   include_dirs=None) -> list[str]:
+        # Assertions are L2b's business; read_verilog drops them here too.
+        return self._read(root, top, sources, params, std, include_dirs, " --ignore-assertions")
+
+    def yosys_read_formal(self, root, top, sources, *, props=None, params=None,
+                          std="2017", workdir=None, include_dirs=None) -> list[str]:
+        # Same defines as `read_verilog -formal`: FORMAL, and not SYNTHESIS.
+        return self._read(root, top, [*sources, *(props or [])], params, std, include_dirs,
+                          " --no-synthesis-define -D FORMAL")
+
+    def ports(self, root: Path, top: str, sources: list[str], *, params: dict | None = None,
+              std: str = "2017",
+              include_dirs: list[str] | None = None) -> dict[str, tuple[str, int]]:
+        """Ports of `top` as elaborated: name -> (direction, width in bits)."""
+        cmds = self.yosys_read(root, top, sources, params=params, std=std,
+                               include_dirs=include_dirs)
+        with tempfile.TemporaryDirectory(prefix=".thdl_sv_", dir=root) as tmp:
+            out_json = Path(tmp) / "ports.json"
+            rel = Path(os.path.relpath(out_json, root)).as_posix()
+            _, out = run_output([tool("yosys"), "-"], root,
+                                input_text="\n".join([*cmds, f"write_json {rel}"]) + "\n")
+            _slang_verdict(out, f"elaboration of '{top}'")
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+        return {name: (p["direction"], len(p["bits"]))
+                for name, p in data["modules"][top]["ports"].items()}
+
+
+def _slang_verdict(out: str, what: str) -> None:
+    """Raise unless a read_slang run says it succeeded (output, not exit code)."""
+    lines = [ln.strip() for ln in out.splitlines()]
+    if (any(re.match(r"Build succeeded: 0 errors\b", ln) for ln in lines)
+            and not any(ln.startswith("ERROR") for ln in lines)):
+        return
+    diags = [ln for ln in lines if "error:" in ln or ln.startswith("ERROR")]
+    raise RuntimeError(f"slang rejected {what}: " + ("; ".join(diags[:6]) or "no verdict printed"))
+
+
 class Vhdl(Language):
     name = "vhdl"
+    default_std = "08"
+    cocotb_sim = "ghdl"
+
+    def missing_tools(self, root: Path) -> list[str]:
+        return [t for t in ("ghdl", "yosys") if not have(t)]
 
     def _analyze(self, root: Path, sources: list[str], std: str) -> None:
         require("ghdl")
@@ -414,6 +608,7 @@ class Vhdl(Language):
 
 REGISTRY: dict[str, Language] = {
     "verilog": Verilog(),
+    "systemverilog": SystemVerilog(),
     "vhdl": Vhdl(),
 }
 
@@ -424,3 +619,8 @@ def get(language: str) -> Language:
     except KeyError:
         raise SystemExit(f"ERROR: unsupported language '{language}'. "
                          f"Known: {', '.join(sorted(REGISTRY))}")
+
+
+def side_std(side: dict) -> str:
+    """A side's `std`, or its language's default."""
+    return str(side.get("std", get(side["language"]).default_std))

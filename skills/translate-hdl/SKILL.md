@@ -1,11 +1,11 @@
 ---
 name: translate-hdl
-description: Translate RTL between VHDL and Verilog-2001 and prove sequential equivalence with Yosys. Use to port, convert, or rewrite RTL in another HDL, check parity, or verify an existing translation against the original.
+description: Translate RTL between VHDL, Verilog-2001 and SystemVerilog and prove sequential equivalence with Yosys. Use to port, convert, or rewrite RTL in another HDL, check parity, or verify an existing translation against the original.
 license: MIT
 compatibility: >-
   The parity harness uses Python (3.12 tested in CI) and PyYAML 6.0 or newer.
   The full ladder uses GHDL with synthesis support, Icarus Verilog (iverilog and vvp),
-  and Yosys with rename -unescape. Optional VHDL/PSL properties use the Yosys GHDL
+  and Yosys with rename -unescape. SystemVerilog needs Yosys with read_slang. Optional VHDL/PSL properties use the Yosys GHDL
   plugin. Optional single-bench simulation uses cocotb.
 ---
 
@@ -26,7 +26,9 @@ Triggers: *"translate/port/convert this VHDL to Verilog"* (or the reverse),
 1. **Scope**: modules/files, direction, target language. Note what is out of
    scope (vendor IP, etc.).
 2. **Read** [rules/vhdl_to_verilog.md](rules/vhdl_to_verilog.md) or
-   [rules/verilog_to_vhdl.md](rules/verilog_to_vhdl.md), plus
+   [rules/verilog_to_vhdl.md](rules/verilog_to_vhdl.md), with
+   [rules/systemverilog.md](rules/systemverilog.md) if either side is
+   SystemVerilog, plus
    [rules/pitfalls.md](rules/pitfalls.md); for record ports,
    [rules/interface_contract.md](rules/interface_contract.md).
 3. **Translate faithfully**: preserve the two-process pattern, widths, reset

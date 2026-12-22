@@ -130,7 +130,7 @@ def _read_cmds(root: Path, side: dict, top: str, params: dict, tmp: Path,
         # Append, not prepend: a VHDL wrapper depends on the entities/packages
         # before it, and GHDL analyzes in order.
         sources = sources + resolve_sources(root, [wrapper])
-    std = str(side.get("std", "08" if side["language"] == "vhdl" else "2001"))
+    std = languages.side_std(side)
     # One directory per side: two VHDL sides with the same top would otherwise
     # write the same netlist file, and the golden would be the candidate.
     workdir = tmp / tag
@@ -704,10 +704,11 @@ def prove(manifest_path: str) -> LayerResult:
                       f"got {clock_model!r}")
         return res
     # Tool availability up front so we SKIP cleanly rather than half-run.
-    needs = {"yosys"}
-    if "vhdl" in (man["golden"]["language"].lower(), man["candidate"]["language"].lower()):
-        needs.add("ghdl")
-    missing = [t for t in needs if not have(t)]
+    missing = [] if have("yosys") else ["yosys"]
+    for side in ("golden", "candidate"):
+        for t in languages.get(man[side]["language"]).missing_tools(root):
+            if t not in missing:
+                missing.append(t)
     if missing:
         raise ToolMissing(missing)
     if engine == "yosys" and not _yosys_has_unescape(root):
