@@ -8,6 +8,7 @@ no_commit/
 work-obj*.cf
 _net_*.v
 _vhdl_netlist_*.v
+_sv_netlist_*.il
 _*.ys
 *.log
 .wavecmp_tmp/

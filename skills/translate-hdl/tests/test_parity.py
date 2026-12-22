@@ -1190,3 +1190,161 @@ def test_yosys_without_runtime_plugins_has_no_ghdl(monkeypatch, tmp_path):
         assert properties._ghdl_yosys_args(tmp_path) is None
     finally:
         properties._ghdl_yosys_args.cache_clear()
+
+
+def _sv_manifest(tmp_path, golden, candidate, *, top="m", module=None, **sections):
+    """Write golden (SystemVerilog) and candidate, given as (file, text); return the manifest."""
+    sides = {}
+    for side, (name, text) in (("golden", golden), ("candidate", candidate)):
+        (tmp_path / name).write_text(text)
+        sides[side] = {"language": "systemverilog" if name.endswith(".sv") else "verilog",
+                       "top": top, "sources": [name]}
+    man = {**sides, "synth": {"enabled": True},
+           "formal": {"enabled": True, "induct_depth": 6, "bounded_depth": 12,
+                      "modules": [{"name": top, **(module or {})}]}, **sections}
+    path = tmp_path / "m.yml"
+    path.write_text(yaml.safe_dump(man))
+    return str(path)
+
+
+@needs_slang
+def test_sv_wide_integer_parameter_is_refused(tmp_path):
+    # slang cuts 2**40 to 0, which would prove y == 0 "at S=2**40".
+    man = _sv_manifest(
+        tmp_path,
+        ("g.sv", "module m #(parameter logic [63:0] S = 1) (output logic y);\n"
+                 "assign y = S[40]; endmodule\n"),
+        ("c.v", "module m #(parameter [63:0] S = 1) (output y); assign y = 0; endmodule\n"),
+        module={"param_sets": [{"S": 2**40}]})
+    assert _run(formal_equiv.prove, man) == FAIL
+    for val in (2**31, -2**31 - 1):
+        with pytest.raises(ValueError, match="32-bit"):
+            SV._param_values({"S": val})
+    assert SV._param_values({"S": -2**31, "T": 2**31 - 1}) == {"S": "-2147483648",
+                                                              "T": "2147483647"}
+
+
+@needs_slang
+def test_sv_readmem_is_never_compared(tmp_path):
+    # slang drops the call: any two ROMs would be equivalent.
+    rom = ("module m (input logic clk, input logic [1:0] a, output logic [7:0] y);\n"
+           "logic [7:0] r [4]; initial $readmemh(\"%s\", r);\n"
+           "always_ff @(posedge clk) y <= r[a]; endmodule\n")
+    man = _sv_manifest(tmp_path, ("g.sv", rom % "a.hex"), ("c.sv", rom % "missing.hex"))
+    (tmp_path / "a.hex").write_text("11\n22\n33\n44\n")
+    for layer in (lint.lint, formal_equiv.prove, synth_compare.compare):
+        assert _run(layer, man) == SKIP, layer
+
+
+@needs_slang
+def test_sv_array_initialiser_reaches_the_proof(tmp_path):
+    # What the guide offers instead of $readmemh.
+    rom = ("module m (input logic clk, input logic [1:0] a, output logic [7:0] y);\n"
+           "logic [7:0] r [4]; initial r = '{8'h11, 8'h22, 8'h33, %s};\n"
+           "always_ff @(posedge clk) y <= r[a]; endmodule\n")
+    good = _sv_manifest(tmp_path, ("g.sv", rom % "8'h44"), ("c.sv", rom % "8'h44"))
+    assert _run(formal_equiv.prove, good) == PASS
+    bad = _sv_manifest(tmp_path, ("g.sv", rom % "8'h44"), ("c.sv", rom % "8'h45"))
+    assert _run(formal_equiv.prove, bad) == FAIL
+
+
+UNIQUE = {
+    "case": "%s case (a) 2'd0: y <= 0; 2'd1: y <= 1; endcase",
+    "if": "%s if (a == 0) y <= 0; else if (a == 1) y <= 1;",
+    "overlap": "%s if (a[0]) y <= 0; else if (a[1]) y <= 1; else y <= y;",
+}
+
+
+@needs_slang
+@pytest.mark.parametrize("shape", UNIQUE)
+@pytest.mark.parametrize("word", ["unique", "unique0", "priority"])
+def test_sv_unique_and_priority_are_not_dont_cares(tmp_path, word, shape):
+    golden = ("g.sv", "module m (input logic clk, input logic [1:0] a, output logic y);\n"
+                      f"always_ff @(posedge clk) {UNIQUE[shape] % word}\nendmodule\n")
+    head = "module m (input clk, input [1:0] a, output reg y);\nalways @(posedge clk) "
+    same = ("c.v", head + UNIQUE[shape] % "" + "\nendmodule\n")
+    # Agrees wherever exactly one arm matches, differs where none or two do.
+    other = ("c.v", head + ("y <= a[1];" if shape == "overlap" else "y <= (a == 1);")
+             + "\nendmodule\n")
+    assert _run(formal_equiv.prove, _sv_manifest(tmp_path, golden, same)) == PASS
+    assert _run(formal_equiv.prove, _sv_manifest(tmp_path, golden, other)) == FAIL
+
+
+@needs_slang
+def test_sv_state_named_error_is_not_a_tool_error(tmp_path):
+    # slang echoes the source line in its overflow warning.
+    fsm = ("g.sv", "module m (input logic clk, output logic [3:0] y);\n"
+                   "typedef enum logic {IDLE, ERROR} t; t s = IDLE;\n"
+                   "always_ff @(posedge clk) case (s)\nIDLE: s <= ERROR;\n"
+                   "ERROR: begin y <= 4'd99; s <= IDLE; end\nendcase endmodule\n")
+    man = _sv_manifest(tmp_path, fsm, fsm)
+    for layer in (iface_check.check, lint.lint, formal_equiv.prove, synth_compare.compare):
+        assert _run(layer, man) == PASS, layer
+
+
+@needs_slang
+def test_sv_unused_interface_module_does_not_fail_lint(tmp_path):
+    src = ("g.sv", "interface i_f; logic v; endinterface\n"
+                   "module helper (i_f x, output logic y); assign y = x.v; endmodule\n"
+                   "module m (input logic a, output logic y); assign y = a; endmodule\n")
+    assert _run(lint.lint, _sv_manifest(tmp_path, src, src)) == PASS
+
+
+@needs_slang
+def test_sv_enum_parameter_can_be_set(tmp_path):
+    man = _sv_manifest(
+        tmp_path,
+        ("g.sv", "package p; typedef enum logic [1:0] {A, B, C} e_t; endpackage\n"
+                 "module m #(parameter p::e_t E = p::A) (output logic y);\n"
+                 "assign y = E == p::C; endmodule\n"),
+        ("c.v", "module m #(parameter E = 0) (output y); assign y = 1; endmodule\n"),
+        module={"param_sets": [{"E": 2}, {"E": 1}]})
+    res = formal_equiv.prove(man)
+    assert [(n, s) for n, s, _ in res.items] == [("m[E=2]", PASS), ("m[E=1]", FAIL)]
+
+
+@needs_slang
+def test_sv_icarus_fallback_checks_the_top_and_std(tmp_path, monkeypatch):
+    def reject(cmd, *args, **kwargs):
+        raise subprocess.CalledProcessError(1, cmd)
+    monkeypatch.setattr(languages, "require", lambda *tools: None)
+    monkeypatch.setattr(languages, "run", reject)
+    (tmp_path / "m.sv").write_text('module m; initial $display("""TRACE"""); endmodule\n')
+    with pytest.raises(RuntimeError, match="nosuchtop"):
+        SV.simulate(tmp_path, "nosuchtop", ["m.sv"], std="2023")
+    with pytest.raises(languages.ToolMissing):
+        SV.simulate(tmp_path, "m", ["m.sv"], std="2023")
+    with pytest.raises(languages.ToolMissing):
+        SV.simulate_vcd(tmp_path, "m", ["m.sv"], tmp_path / "w.vcd", std="2023")
+
+
+@needs_slang
+def test_sv_and_verilog_agree_on_the_yosys_define(tmp_path):
+    src = ("module m (input %s a, output %s y);\n`ifdef YOSYS\nassign y = a;\n`else\n"
+           "assign y = ~a;\n`endif\nendmodule\n")
+    man = _sv_manifest(tmp_path, ("g.sv", src % ("logic", "logic")),
+                       ("c.v", src % ("wire", "wire")))
+    assert _run(formal_equiv.prove, man) == PASS
+
+
+@needs_slang
+def test_sv_parameter_without_default(tmp_path):
+    src = ("g.sv", "module m #(parameter int W) (input logic [W-1:0] a,\n"
+                   "output logic [W-1:0] y); assign y = a; endmodule\n")
+    man = _sv_manifest(tmp_path, src, src, module={"param_sets": [{"W": 4}]})
+    for layer in (iface_check.check, lint.lint, formal_equiv.prove):
+        assert _run(layer, man) == PASS, layer
+
+
+@needs_slang
+def test_sv_interface_top_through_a_wrapper_as_top(tmp_path):
+    # The recipe in rules/systemverilog.md, over every static layer.
+    man = _sv_manifest(
+        tmp_path,
+        ("g.sv", "interface i_f; logic v; endinterface\n"
+                 "module core (i_f x, output logic y); assign y = x.v; endmodule\n"
+                 "module m (input logic x_v, output logic y); i_f x (); assign x.v = x_v;\n"
+                 "core u (.x(x), .y(y)); endmodule\n"),
+        ("c.v", "module m (input x_v, output y); assign y = x_v; endmodule\n"))
+    for layer in (iface_check.check, lint.lint, formal_equiv.prove, synth_compare.compare):
+        assert _run(layer, man) == PASS, layer

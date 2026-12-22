@@ -35,6 +35,8 @@ divergence into a silent one. Identify and match across sides:
   still does not pair starts from independent values on each side.
 - **Front ends**: the proof compares what the readers elaborated, so
   `ghdl --synth` (VHDL) and slang (SystemVerilog) are trusted. Name the ones used.
+  A SystemVerilog `unique`/`priority` is compared as it simulates, never as a
+  don't-care.
 - **X / undefined**: faithful synthesizable RTL must not depend on `x` / `'U'`.
 
 If a module only proves under constrained inputs, the divergence lives in

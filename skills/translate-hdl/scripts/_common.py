@@ -238,6 +238,27 @@ def resolve_include_dirs(root: Path, side: dict) -> list[str]:
     return out
 
 
+def elaboration_params(man: dict, side: str) -> dict:
+    """Parameters L0 and L1 elaborate a SystemVerilog side with.
+
+    The side's own `params`, else the first configuration L2 proves for its
+    top: a parameter may have no default, and then no other layer could
+    elaborate a design L2 can.
+    """
+    spec = man[side]
+    if "params" in spec:
+        return spec["params"] or {}
+    if str(spec.get("language", "")).lower() != "systemverilog":
+        return {}
+    for mod in (man.get("formal") or {}).get("modules") or []:
+        if mod.get(f"{side}_top", mod.get("name")) != spec["top"]:
+            continue
+        if mod.get("configs"):
+            return mod["configs"][0].get(side) or {}
+        return (mod.get("param_sets") or [{}])[0] or {}
+    return {}
+
+
 def simulation_side(man: dict, spec: dict, side: str) -> dict:
     """A simulation section's `golden`/`candidate`, with the top-level side's
     `include_dirs` when the simulation side is (System)Verilog and sets none itself.

@@ -22,7 +22,7 @@ width and initial-value rules there apply unchanged. Worked fixtures:
 | `interface` + modport | one wire per signal, `<instance>_<signal>` | signals or records |
 | `'0`, `'1`, `W'(x)` | `{W{1'b0}}`, `{W{1'b1}}`, explicit resize | `(others => ...)`, `resize` |
 | `x++`, `x += y` | blocking `x = x + y` | variable `:=` |
-| `unique` / `priority` | drop the keyword, keep the arm order | `case` / `if` chain |
+| `unique` / `priority` | drop the keyword, keep the arm order (see 3) | `case` / `if` chain |
 
 - `.name` and `.*` connections: write every connection out by name.
 - `parameter type T` has no Verilog-2001 equivalent: use a width parameter, or
@@ -39,8 +39,11 @@ the ladder. Give the translated module one vector of that width, commented with
 the field layout. To split it into one port per field instead, wrap the golden
 side as in [interface_contract.md](interface_contract.md).
 
-An interface port on the *top* module is rejected: wrap the module in one with
-plain ports. Interfaces below the top are fine.
+An interface port on the *top* module is rejected. Write a wrapper module with
+plain ports, add its file to that side's `sources` and make it that side's `top`
+(and `golden_top`/`candidate_top`). The `wrapper:` key alone is not enough: only
+L2 reads it, so L0, L1 and L4 would still elaborate the interface-port module.
+Interfaces below the top are fine.
 
 ## 3. How the ladder reads it
 
@@ -49,6 +52,13 @@ plain ports. Interfaces below the top are fine.
   SKIP. Yosys' own `read_verilog -sv` is not used: it rejects a package import
   in a module header, among others.
 - slang is part of what the proof trusts. Say so in the report.
+- `unique` and `priority` are compared as they simulate: an uncovered value holds
+  the register, the first matching arm wins. The harness removes the "don't care"
+  marks slang derives from them. A translation that relies on such a don't-care
+  therefore FAILs; cover every value or add a `default`.
+- `$readmemh` / `$readmemb`: slang ignores the call, so a design that uses one
+  SKIPs instead of comparing uninitialised memories. Give the contents as an
+  array initialiser (`initial rom = '{8'h11, 8'h22, ...};`) to prove it.
 - **Simulation (L3)**: Icarus `-g2012`, which covers less of the language (no
   interfaces). Sources slang accepts and Icarus does not SKIP L3, so the run is
   INCOMPLETE; with a `cocotb_bench` they FAIL it. Then leave out the
@@ -59,7 +69,10 @@ plain ports. Interfaces below the top are fine.
   `initial` block that writes an interface signal.
 - A parameter in the manifest must be a real parameter of the top. slang would
   silently ignore a wrong name or a `localparam`, so the harness checks each
-  override and fails. String values: letters, digits and `_ . + : / = , -`.
+  override and fails. Integers must fit in signed 32 bits (slang cuts wider ones);
+  set a wider value in a wrapper. String values: letters, digits and `_ . + : / = , -`.
+- L0 and L1 elaborate with the side's `params`, else with the first
+  configuration under `formal.modules` for its top.
 - Paths with whitespace below the manifest's directory are not accepted.
 - **L2b**: immediate `assert`/`assume`, as for Verilog. `expect_asserts` still
   decides whether anything was read.

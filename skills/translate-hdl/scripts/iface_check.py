@@ -36,6 +36,7 @@ from _common import (
     SKIP,
     LayerResult,
     cli_main,
+    elaboration_params,
     load_manifest,
     manifest_root,
     resolve_include_dirs,
@@ -140,13 +141,13 @@ def parse_vhdl(text: str, top: str) -> tuple[dict[str, Port], dict[str, str]]:
 PARSERS = {"verilog": parse_verilog, "vhdl": parse_vhdl}
 
 
-def _read_top(root: Path, side: dict) -> tuple[dict[str, Port], dict[str, str], str]:
+def _read_top(root: Path, side: dict, params: dict) -> tuple[dict[str, Port], dict[str, str], str]:
     lang = side["language"].lower()
     top = side["top"]
     sources = resolve_sources(root, side["sources"])
     if lang == "systemverilog":
         elaborated = languages.get(lang).ports(
-            root, top, sources, params=side.get("params"), std=languages.side_std(side),
+            root, top, sources, params=params, std=languages.side_std(side),
             include_dirs=resolve_include_dirs(root, side))
         return {n: Port(n, d, w) for n, (d, w) in elaborated.items()}, {}, lang
     blob = "\n".join(Path(s).read_text(encoding="utf-8", errors="ignore") for s in sources)
@@ -159,8 +160,9 @@ def check(manifest_path: str) -> LayerResult:
     root = manifest_root(manifest_path)
     res = LayerResult("L0 interface", PASS)
 
-    gp, gpar, glang = _read_top(root, man["golden"])
-    cp, cpar, clang = _read_top(root, man["candidate"])
+    gp, gpar, glang = _read_top(root, man["golden"], elaboration_params(man, "golden"))
+    cp, cpar, clang = _read_top(root, man["candidate"],
+                                elaboration_params(man, "candidate"))
 
     iface = man.get("interface", {})
     port_map: dict[str, str] = iface.get("port_map", {})  # golden -> candidate

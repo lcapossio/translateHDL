@@ -362,9 +362,14 @@ def check(manifest_path: str) -> LayerResult:
                         res.add(tag, SKIP, reason)
                         continue
                     stat_json = tmp / f"{name}_{side}_{i}_stat.json"
-                    cmds = lang.yosys_read_formal(root, top, sources, props=props,
-                                                  params=params, std=std, workdir=tmp,
-                                                  include_dirs=incdirs)
+                    try:
+                        cmds = lang.yosys_read_formal(root, top, sources, props=props,
+                                                      params=params, std=std, workdir=tmp,
+                                                      include_dirs=incdirs)
+                    except (ToolMissing, RuntimeError) as exc:
+                        # This side only: the other one's evidence still counts.
+                        res.add(tag, SKIP if isinstance(exc, ToolMissing) else FAIL, str(exc))
+                        continue
                     script = "\n".join([*_prep(cmds, top, stat_json),
                                         _sat_cmd(mode, depth)]) + "\n"
                     status, detail = _check_module(root, script, mode, depth, timeout,
