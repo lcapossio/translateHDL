@@ -34,9 +34,10 @@ divergence into a silent one. Identify and match across sides:
   it, or prove the modules around it.
 - **Undriven nets** that an output depends on are x, and x agrees with anything: a
   difference still FAILs, but a proof becomes a SKIP.
-- **Loops**: a combinational loop SKIPs, also through latches or an async reset (a
-  register that clears itself, a master/slave latch pair). The solver may find no
-  value for it, and then everything holds.
+- **Loops**: a combinational loop is never proven, also through latches or an async
+  reset (a register that clears itself, a master/slave latch pair): the solver may
+  find no value for it, and then everything holds. L2 SKIPs; a loop in the logic of a
+  SystemVerilog side FAILs as "could not run", which is no evidence of a divergence.
 - **Tri-states**: the solver has no `z`, so a net with one, or with several drivers,
   SKIPs. On a copy, split it into data and enable.
 - **Memory init**: RAM/ROM contents must match. Uninitialised state is only
