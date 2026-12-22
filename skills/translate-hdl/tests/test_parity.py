@@ -820,6 +820,7 @@ def _fake_yosys(monkeypatch, tmp_path, runs):
     monkeypatch.setattr(formal_equiv, "_list_names",
                         lambda *a, **k: ([], {"a": "i", "y": "o"}))
     monkeypatch.setattr(formal_equiv, "_run_logged", run_logged)
+    monkeypatch.setattr(formal_equiv.netlist_check, "problems", lambda *a: ("", ""))
     st, detail = formal_equiv._prove_yosys(Path("."), {"golden": {}, "candidate": {}}, "t", "t",
                                            {}, {}, tmp_path, None, 8, 0, "clk2fflogic")
     _fake_yosys.scripts = scripts
@@ -1036,8 +1037,11 @@ if __name__ == "__main__":
 
 SVPKT = ROOT / "tests" / "fixtures" / "svpkt"
 SV = languages.get("systemverilog")
-needs_slang = pytest.mark.skipif(bool(SV.missing_tools(ROOT)),
-                                 reason="yosys with read_slang not present")
+SOUND_SLANG = not SV.missing_tools(ROOT) and languages._slang_is_sound(
+    languages.tool("yosys"), languages._slang_setup(languages.tool("yosys")))
+# CI proves the svpkt fixture with --strict, so an unsound reader fails there.
+needs_slang = pytest.mark.skipif(not SOUND_SLANG,
+                                 reason="yosys with a sound read_slang not present")
 SV_LEAF = """module leaf #(parameter int W = 4, parameter string MODE = "ADD",
               localparam int L = 2) (input logic [W-1:0] a, output logic [W-1:0] y);
   localparam int B = 1;
@@ -1407,6 +1411,32 @@ REFUSED = {
                        "end always @(posedge clk) y <= s;",
     "initial-divide-by-zero": "logic [7:0] s; int u; initial begin s = 1; if (1 / u) s = 6; end\n"
                               "always @(posedge clk) y <= s;",
+    "initial-power": "logic [7:0] s; int u = 0, v = -1; initial begin s = 1; if (u ** v) s = 6; end\n"
+                     "always @(posedge clk) y <= s;",
+    "static-initialiser": "function logic [7:0] f(); static logic [7:0] c = 3; c = c + 1; return c;\n"
+                          "endfunction\n" + SV_FF + "y <= f();",
+    "static-kept": "function [7:0] f(input v); reg [7:0] c; begin if (v) c = 1; f = c; end\n"
+                   "endfunction\n" + SV_FF + "y <= f(0);",
+    "static-nested": "function int f(); static int c = 3; c++; return c; endfunction\n"
+                     "function automatic int g(); return f(); endfunction\n" + SV_FF + "y <= g();",
+    "struct-default": "typedef struct {logic [7:0] f = 5;} s_t; s_t s;\n"
+                      "always_ff @(posedge clk) if (a[0]) s.f <= a;\nalways_comb y = s.f;",
+    "struct-default-array": "typedef struct {logic [7:0] f = 5;} s_t; typedef s_t t_t; t_t s [2];\n"
+                            "always_ff @(posedge clk) s[0].f <= a;\nalways_comb y = s[1].f;",
+    "struct-default-anonymous": "struct {logic [7:0] f = 5;} s;\nalways_comb y = s.f;",
+    "empty-module": "logic [7:0] t; leaf u(a, t); always_comb y = t - a; endmodule\n"
+                    "module leaf(input logic [1:0] p, output logic [7:0] q);",
+    "sensitivity": "always @(a[0]) y = a;",
+    "sensitivity-function": "logic [7:0] s;\n" + SV_FF + "s <= a;\n"
+                            "function logic [7:0] f(input logic q); return s + q; endfunction\n"
+                            "always @* y = f(a[0]);",
+    "read-first": "logic [7:0] p; always_comb begin y = p; p = a; end",
+    "read-first-star": "logic [7:0] p; always @* begin y = p; p = a; end",
+    "read-first-branch": "logic [7:0] p; always_comb begin if (a[0]) p = 1; y = p; p = a; end",
+    "read-first-task": "logic [7:0] p; task t(); p = a; endtask always_comb begin y = p; t(); end",
+    "read-first-function": "logic [7:0] p; function logic [7:0] f(); return p; endfunction\n"
+                           "always_comb begin y = f(); p = a; end",
+    "read-first-static": "always_comb begin static logic [7:0] p; y = p; p = a; end",
     "force": "logic w; assign w = a[0]; initial force w = 1;\n" + SV_FF + "y <= w;",
     "supply": "supply1 w;\n" + SV_FF + "y <= w;",
     "strength": "wire w; assign (weak1, strong0) w = a[0]; assign w = a[1];\n" + SV_FF + "y <= w;",
@@ -1480,6 +1510,30 @@ PROVEN = {
     "module-level-assertion": ("p: assert property (@(posedge clk) a[0] |-> a[1]);\n"
                                "assert property (@(posedge clk) a[0]);\n" + SV_FF + "y <= a;",
                                "y <= a;", "y <= ~a;"),
+    # Constant calls of functions whose variables are static, but always set first.
+    "static-set-first": ("function [7:0] f(input [7:0] v); integer i; begin f = 0;\n"
+                         "for (i = 0; i < 4; i = i + 1) f = f + v[i]; end endfunction\n"
+                         + SV_FF + "y <= f(7) + a;", "y <= a + 3;", "y <= a + 2;"),
+    "unpacked-struct": ("typedef struct {logic [7:0] f; logic g;} s_t; s_t s = '{f: 5, g: 0};\n"
+                        + SV_FF + "s.f <= a;\n" + SV_FF + "y <= s.f;",
+                        "begin c <= a; y <= (n ? c : 5); n <= 1; end",
+                        "begin c <= a; y <= c; n <= 1; end"),
+    "sensitivity-list": ("logic [7:0] p, q; always @(a or q) begin : blk integer i;\n"
+                         "p = q; for (i = 0; i < 2; i = i + 1) p = p + a[i]; end\n"
+                         + SV_FF + "q <= a;\n" + SV_FF + "y <= p;",
+                         "begin c <= a; y <= c + a[0] + a[1]; end", "begin c <= a; y <= c; end"),
+    "carry-chain": ("logic [2:0] p; always_comb begin p[0] = 1; for (int i = 0; i < 2; i++)\n"
+                    "p[i+1] = p[i] & a[i]; end\n" + SV_FF + "y <= p;",
+                    "y <= {&a, a[0], 1'b1};", "y <= {a[1], a[0], 1'b1};"),
+    "temporaries": ("logic [7:0] p, q; always_comb begin automatic int t = a; q = 0; t = t + 1;\n"
+                    "for (int i = 0; i < 2; i++) begin p = a[i]; q = q + p; end\n"
+                    "case (a) 0: p = t; 1: p = 2; default: p = 3; endcase\n"
+                    "if (a[0]) p = p + 1; else p = p + q; end\n" + SV_FF + "y <= p;",
+                    "y <= a == 0 ? 1 : a == 1 ? 3 : a == 2 ? 4 : 4;",
+                    "y <= a == 0 ? 1 : a == 1 ? 3 : a == 2 ? 3 : 4;"),
+    "task-output": ("logic [7:0] p; task automatic t(input logic [1:0] v, output logic [7:0] w);\n"
+                    "w = v; w = w + 1; endtask always_comb t(a, p); " + SV_FF + "y <= p;",
+                    "y <= a + 1;", "y <= a;"),
     "assertion": (SV_FF + 'begin assert (a[0]) else $error("x"); y <= a; end', "y <= a;", "y <= ~a;"),
 }
 
@@ -1489,13 +1543,152 @@ PROVEN = {
 def test_sv_accepted_construct_is_proven_and_refuted(tmp_path, name):
     body, right, wrong = PROVEN[name]
     golden = ("g.sv", SV_HEAD + body + "\nendmodule\n")
-    head = V_HEAD + "reg [7:0] c = 0; always @(posedge clk) "
+    head = V_HEAD + "reg [7:0] c = 0; reg n = 0; always @(posedge clk) "
     # Not PASS where the two sides' state does not pair up: BOUNDED is honest.
     good = _run(formal_equiv.prove, _sv_manifest(tmp_path, golden,
                                                  ("c.v", head + right + " endmodule\n")))
     assert good in ((PASS, BOUNDED) if "c" in re.findall(r"\w+", right) else (PASS,))
     assert _run(formal_equiv.prove, _sv_manifest(
         tmp_path, golden, ("c.v", head + wrong + " endmodule\n"))) == FAIL
+
+
+def test_slang_is_only_trusted_when_it_agrees_with_read_verilog(tmp_path, monkeypatch):
+    # The probe must see each known fault: here read_verilog plays the reader.
+    if not have("yosys"):
+        pytest.skip("needs yosys")
+    probe, real = languages._SLANG_PROBE, languages.run_output
+
+    def reader(broken):
+        def run(cmd, root, **kw):
+            (Path(root) / "slang.v").write_text(broken, encoding="utf-8")
+            kw["input_text"] = re.sub(r"read_slang .*", "read_verilog slang.v", kw["input_text"])
+            return real(cmd, root, **kw)
+        monkeypatch.setattr(languages, "run_output", run)
+        languages._slang_is_sound.cache_clear()
+        return languages._slang_is_sound(languages.tool("yosys"), ())
+
+    try:
+        assert reader(probe)
+        for old, new in (("a[1:0] < 4'd12", "1'b0"), ("4'd12 > a[1:0]", "1'b0"),
+                         ("a[1:0] >= 4'd4", "1'b1"), ("a[0] <= 3'd5", "1'b0"),
+                         ("s <= 1;", ""), ("p <= 2;", "p <= 0;")):
+            assert old in probe and not reader(probe.replace(old, new)), old
+        assert not reader("syntax error")
+        monkeypatch.setattr(languages, "_slang_is_sound", lambda *_: False)
+        monkeypatch.setattr(languages, "_slang_setup", lambda _: ())
+        (tmp_path / "m.sv").write_text("module m(input a, output y); assign y = a; endmodule\n")
+        with pytest.raises(languages.ToolMissing, match="reader is right"):
+            SV.yosys_read(tmp_path, "m", ["m.sv"], workdir=tmp_path)
+    finally:
+        monkeypatch.undo()
+        languages._slang_is_sound.cache_clear()
+
+
+NET_HEAD = "module m (input clk, input rst, input en, input [3:0] a, output [7:0] y);\n"
+KEPT = """(* keep_hierarchy = "yes" *) module g(input [7:0] p, output [7:0] q); assign q = {0}; endmodule
+(* keep_hierarchy *) module s #(parameter W = 4)(input [W-1:0] p, output [7:0] q);
+(* keep_hierarchy *) g u(.p(p), .q(q)); endmodule
+""" + NET_HEAD + "wire [7:0] t; s #(.W(5)) u({{1'b0, a}}, t); assign y = t; endmodule\n"
+_LATE = ("reg [4:0] n = 0; always @(posedge clk) n <= n + 1;\n"
+         "reg [5:0] t = 0; always @(posedge clk) t <= (n == 20 && a[{0}]); assign y = {{1'b0, q, t}};")
+# Golden and wrong candidate, both Verilog, that a flattened proof cannot compare.
+UNMODELLED = {
+    "async-reset-loop": ("combinational loop",
+                         "reg q = 0; always @(posedge clk or posedge q) if (q) q <= 0; else q <= 1;\n"
+                         + _LATE.format(0), None),
+    "latch-loop": ("combinational loop", "reg q = 0; always @* if (en) q = ~q;\n" + _LATE.format(0), None),
+    "two-tri-states": ("several drivers", "wire [7:0] w; assign w = en ? a : 8'hzz;\n"
+                       "assign w = en ? 8'hzz : 1; assign y = w;", "assign y = a;"),
+    "tri-state": ("tri-state", "wire [7:0] w; assign w = en ? a : 8'hzz; assign y = w;", "assign y = a;"),
+    "blackbox": ("submodule bb", "bb u(a, y); endmodule\n(* blackbox *)\n"
+                 "module bb(input [3:0] p, output [7:0] q); assign q = p;",
+                 "bb u(~a, y); endmodule\n(* blackbox *)\n"
+                 "module bb(input [3:0] p, output [7:0] q); assign q = p;"),
+    "floating-net": ("no driver", "wire [7:0] d; assign y = d ^ a;", "wire [7:0] d; assign y = d ^ ~a;"),
+    "empty-module": ("submodule bb", "wire [7:0] t; bb u(a, t); assign y = t - a; endmodule\n"
+                     "module bb(input [3:0] p, output [7:0] q);",
+                     "wire [7:0] t; bb u(a, t); assign y = t + a; endmodule\n"
+                     "module bb(input [3:0] p, output [7:0] q);"),
+    "full-case": ("full_case", "reg [7:0] r; assign y = r;\n"
+                  "always @* (* full_case *) case (a[1:0]) 0: r = 1; 1: r = 2; endcase",
+                  "reg [7:0] r; assign y = r;\nalways @* case (a[1:0]) 0: r = 1; default: r = 2; endcase"),
+}
+
+
+@pytest.mark.skipif(not have("yosys"), reason="needs yosys")
+@pytest.mark.parametrize("name", UNMODELLED)
+def test_design_the_solver_cannot_model_is_never_proven(tmp_path, name):
+    why, golden, wrong = UNMODELLED[name]
+    wrong = wrong or golden.replace("a[0]", "a[1]")
+    assert wrong != golden
+    res = formal_equiv.prove(_sv_manifest(tmp_path, ("g.v", NET_HEAD + golden + "\nendmodule\n"),
+                                          ("c.v", NET_HEAD + wrong + "\nendmodule\n")))
+    assert res.status == SKIP, res.items
+    assert why in res.items[0][2]
+
+
+@needs_slang
+def test_sv_blackbox_with_a_body_is_never_proven(tmp_path):
+    why, golden, wrong = UNMODELLED["blackbox"]
+    res = formal_equiv.prove(_sv_manifest(tmp_path, ("g.sv", NET_HEAD + golden + "\nendmodule\n"),
+                                          ("c.v", NET_HEAD + wrong + "\nendmodule\n")))
+    assert res.status == SKIP and why in res.items[0][2], res.items
+
+
+@pytest.mark.skipif(not have("yosys"), reason="needs yosys")
+def test_kept_hierarchy_is_compared(tmp_path):
+    golden = ("g.v", KEPT.format("p + 1"))
+    assert _run(formal_equiv.prove, _sv_manifest(
+        tmp_path, golden, ("c.v", NET_HEAD + "assign y = a + 1; endmodule\n"))) == PASS
+    assert _run(formal_equiv.prove, _sv_manifest(
+        tmp_path, golden, ("c.v", KEPT.format("p + 2")))) == FAIL
+
+
+@pytest.mark.skipif(not have("yosys"), reason="needs yosys")
+def test_undriven_output_is_still_refuted(tmp_path):
+    golden = ("g.v", NET_HEAD + "assign y = a; endmodule\n")
+    assert _run(formal_equiv.prove, _sv_manifest(
+        tmp_path, golden, ("c.v", NET_HEAD + "wire [7:0] d; assign y = d; endmodule\n"))) == FAIL
+
+
+# full_case and parallel_case where they change nothing, or only an overlap.
+CASES = {
+    "complete": ("always @* (* full_case *) case (a[0]) 0: r = 1; 1: r = a; endcase",
+                 "always @* r = a[0] ? a : 1;", "always @* r = a[0] ? 1 : a;"),
+    "default": ("always @* (* full_case *) case (a) 0: r = 1; default: r = 2; endcase",
+                "always @* r = a == 0 ? 1 : 2;", "always @* r = 2;"),
+    "clocked": ("always @(posedge clk) (* full_case *) case (a) 0: r <= 1; 1: r <= 2; endcase",
+                "always @(posedge clk) if (a < 2) r <= a + 1;",
+                "always @(posedge clk) r <= a == 0 ? 1 : 2;"),
+    "overlap": ("always @* begin r = 0; (* parallel_case *) case (1'b1) a[0]: r = 1; a[1]: r = 2;\n"
+                "endcase end", "always @* r = a[0] ? 1 : a[1] ? 2 : 0;",
+                "always @* r = {a[1], a[0]};"),
+}
+
+
+@pytest.mark.skipif(not have("yosys"), reason="needs yosys")
+@pytest.mark.parametrize("name", CASES)
+def test_verilog_case_attributes_follow_simulation(tmp_path, name):
+    golden, right, wrong = (NET_HEAD + "reg [7:0] r = 0; assign y = r;\n" + b + "\nendmodule\n"
+                            for b in CASES[name])
+    for text, want in ((right, PASS), (wrong, FAIL)):
+        assert _run(formal_equiv.prove,
+                    _sv_manifest(tmp_path, ("g.v", golden), ("c.v", text))) == want
+
+
+@pytest.mark.skipif(not have("yosys"), reason="needs yosys")
+def test_properties_of_an_unmodelled_design_are_never_proven(tmp_path):
+    # The loop contradicts itself, so even a false assertion would hold.
+    loop = ("reg q = 0; always @(posedge clk or posedge q) if (q) q <= 0; else q <= 1;\n"
+            "assign y = q; always @* assert (a == 0); endmodule\n")
+    kept = KEPT.format("p").replace("assign y = t;", "assign y = t; always @* assert (t == a);")
+    wrong = kept.replace("t == a", "t != a")
+    for text, want in ((NET_HEAD + loop, SKIP), (kept, PASS), (wrong, FAIL)):
+        man = _sv_manifest(tmp_path, ("g.v", text), ("c.v", text), properties={
+            "enabled": True, "mode": "prove", "single_clock": True, "sides": ["golden"],
+            "expect_asserts": 1, "modules": [{"name": "m"}]})
+        res = properties.check(man)
+        assert res.status == want, res.items
 
 
 @needs_slang

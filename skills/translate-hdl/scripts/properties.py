@@ -65,6 +65,7 @@ from pathlib import Path
 
 import languages
 import manifest as manifest_mod
+import netlist_check
 from _common import (
     BOUNDED,
     FAIL,
@@ -94,10 +95,15 @@ def _prep(cmds: list[str], top: str, stat_json: Path) -> list[str]:
     # `tee -o <file> stat -json` captures the cell inventory of the design the
     # solver is about to see - writing it to a file rather than scraping stdout
     # keeps the vacuity check independent of Yosys' human-readable stat format.
+    tmp = stat_json.parent
     return [
         "design -reset", *cmds,
+        f"hierarchy -top {top}", *netlist_check.FLATTEN_ALL,
         f"prep -top {top} -flatten",
-        "memory_map", "async2sync", "opt -full",
+        "memory_map", "async2sync",
+        *netlist_check.commands(tmp, stat_json.stem,
+                                netlist_check.rtlil_path(tmp, stat_json.stem).as_posix()),
+        "opt -full",
         f"tee -o {stat_json.as_posix()} stat -json",
     ]
 
@@ -204,7 +210,7 @@ def _verdict(out: str, mode: str, depth: int) -> tuple[str, str]:
 
 
 def _check_module(root: Path, script: str, mode: str, depth: int, timeout: float,
-                  stat_json: Path, expect: int,
+                  stat_json: Path, expect: int, top: str,
                   yosys_args: tuple[str, ...] = ()) -> tuple[str, str]:
     """Run one property check and gate the verdict on property ingestion."""
     try:
@@ -237,7 +243,12 @@ def _check_module(root: Path, script: str, mode: str, depth: int, timeout: float
         return FAIL, (f"property ingestion mismatch: expected {expect} $assert cell(s), "
                       f"prepared design has {found} - {why}")
 
+    broken, unsure = netlist_check.problems(stat_json.parent, stat_json.stem, top)
+    if broken:
+        return SKIP, f"cannot model the design: {broken} (see rules/proof_discipline.md)"
     status, detail = _verdict(out, mode, depth)
+    if unsure and status in (PASS, BOUNDED):
+        return SKIP, f"no assertion failed, but not proven: {unsure}"
     return status, f"{detail} [{found}/{expect} assert cell(s) verified present]"
 
 
@@ -373,7 +384,7 @@ def check(manifest_path: str) -> LayerResult:
                     script = "\n".join([*_prep(cmds, top, stat_json),
                                         _sat_cmd(mode, depth)]) + "\n"
                     status, detail = _check_module(root, script, mode, depth, timeout,
-                                                   stat_json, expect, yosys_args)
+                                                   stat_json, expect, top, yosys_args)
                     res.add(tag, status, detail)
 
     res.status = res.rollup()

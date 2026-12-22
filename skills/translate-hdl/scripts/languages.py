@@ -44,6 +44,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import latch_check
+import netlist_check
 import sv_ast
 from _common import ToolMissing, have, require, run, run_capture, run_output, tool
 
@@ -194,6 +195,7 @@ def ghdl_generic_args(params: dict | None,
     return args
 
 
+_CASE_ATTRIBUTES = re.compile(r"(?m)^\s*attribute \\(?:full|parallel)_case\b.*\n")
 _REDUCED = "THDL_PROCESSES_REDUCED"
 
 
@@ -221,6 +223,55 @@ def _check_latches(root: Path, cmds: list[str], top: str, *then: str) -> str:
         raise ToolMissing([f"a Yosys that models a latch read in the block that holds it: "
                            f"{', '.join(found)} (see rules/proof_discipline.md)"])
     return out
+
+
+def _has_invented_default(rtlil: str) -> bool:
+    """Whether a `case` in this netlist has the default that full_case adds.
+
+    read_verilog gives every value the case does not cover an x. A default
+    written in the source starts with an empty `assign { } { }` instead.
+    """
+    return bool(re.search(r"(?m)^ +case *\n(?:^ +attribute .*\n)*^ +assign (?!\{ \} )\S.* "
+                          r"(?:\d+'x+|\{[^\n]*'x+[^\n]*\})$", rtlil))
+
+
+def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | None) -> list[str]:
+    """Commands that load a Verilog design without full_case and parallel_case.
+
+    Yosys takes both as a licence to treat uncovered or overlapping values as
+    don't-cares. Simulation knows neither: it holds the old value and takes
+    the first match. Overlaps are put right here; an uncovered value is already
+    x when the netlist appears, so that design is refused. Also checks the
+    latches (see _check_latches).
+    """
+    names = [Path(workdir or root) / f"_v_{kind}_{top}.il" for kind in ("netlist", "reachable")]
+    for f in names:
+        f.unlink(missing_ok=True)       # never a previous configuration's
+    rel, reach = (yosys_path(os.path.relpath(f, root)) for f in names)
+    refused = None
+    try:
+        # proc_rmdead drops a default that no value can reach.
+        _check_latches(root, [*cmds, f"write_rtlil {rel}", "proc_rmdead", f"write_rtlil {reach}"],
+                       top)
+    except ToolMissing as exc:
+        refused = exc                   # it may stand only with the attributes
+    if all(f.exists() for f in names):
+        text, live = (f.read_text(encoding="utf-8", errors="surrogateescape") for f in names)
+        if _CASE_ATTRIBUTES.search(text):
+            if _has_invented_default(live):
+                raise ToolMissing(["a Yosys that holds the old value where a `full_case` case has "
+                                   "no match, as simulation does (see rules/proof_discipline.md)"])
+            # newline: the RTLIL reader refuses CRLF.
+            names[0].write_text(_CASE_ATTRIBUTES.sub("", text), encoding="utf-8",
+                                errors="surrogateescape", newline="\n")
+            cmds = [f"read_rtlil {rel}", f"hierarchy -check -top {top}"]
+            _check_latches(root, cmds, top)
+            return cmds
+    for f in names:
+        f.unlink(missing_ok=True)
+    if refused:
+        raise refused
+    return cmds
 
 
 class Language:
@@ -358,8 +409,7 @@ class Verilog(Language):
                 + " ".join(yosys_path(s) for s in sources)]
         pre, chparam = verilog_param_cmds(top, params)
         cmds += [*pre, f"hierarchy -check -top {top}{chparam}"]
-        _check_latches(root, cmds, top)
-        return cmds
+        return _case_as_simulated(root, cmds, top, workdir)
 
     def yosys_read_formal(self, root, top, sources, *, props=None, params=None,
                           std="2001", workdir=None, include_dirs=None) -> list[str]:
@@ -374,8 +424,7 @@ class Verilog(Language):
         pre, chparam = verilog_param_cmds(top, params)
         cmds = [f"read_verilog -sv -formal{_yosys_incdirs(root, include_dirs)} {files}", *pre,
                 f"hierarchy -check -top {top}{chparam}"]
-        _check_latches(root, cmds, top)
-        return cmds
+        return _case_as_simulated(root, cmds, top, workdir)
 
 
 @lru_cache(maxsize=None)
@@ -392,6 +441,36 @@ def _slang_setup(yosys: str) -> tuple[str, ...] | None:
         if "--ignore-assertions" in out and "--ignore-timing" in out:
             return setup
     return None
+
+
+# Both readers must agree on this. The slang in Yosys 0.63 does not: it inverts
+# a comparison of a narrow value with a constant it cannot reach, and drops a
+# register that only its async reset sets.
+_SLANG_PROBE = """module probe (input clk, input rst, input [3:0] a, output [8:0] y);
+  reg s; reg [1:0] p; reg [1:0] q;
+  initial begin s = 0; p = 0; q = 0; end
+  always @(posedge clk or posedge rst)
+    if (rst) begin s <= 1; p <= 2; q <= 0; end
+    else begin p[0] <= a[0]; q <= a[1:0]; end
+  assign y = {s, p, q, a[1:0] < 4'd12, 4'd12 > a[1:0], a[1:0] >= 4'd4, a[0] <= 3'd5};
+endmodule
+"""
+
+
+@lru_cache(maxsize=None)
+def _slang_is_sound(yosys: str, setup: tuple[str, ...]) -> bool:
+    """Whether read_slang and read_verilog give _SLANG_PROBE the same meaning."""
+    prep = ["hierarchy -top probe", "proc", "clk2fflogic", "zinit -all", "opt_clean"]
+    with tempfile.TemporaryDirectory(prefix="thdl_slang_") as tmp:
+        (Path(tmp) / "probe.v").write_text(_SLANG_PROBE, encoding="utf-8")
+        _, out = run_output([yosys, "-"], Path(tmp), input_text="\n".join([
+            *setup, "read_slang --threads 1 --top probe --no-proc probe.v", *prep,
+            "rename probe one", "design -stash one",
+            "read_verilog probe.v", *prep, "rename probe two", "design -stash two",
+            "design -copy-from one one", "design -copy-from two two",
+            "miter -equiv -make_assert -flatten one two both", "hierarchy -top both",
+            "sat -seq 8 -prove-asserts -set-init-zero -enable_undef -set-def-inputs both"]) + "\n")
+    return bool(re.search(r"(?m)^SAT proof finished - no model found: SUCCESS!$", out))
 
 
 # Manifest `std` -> slang's --std. slang has no older SystemVerilog mode; 2017
@@ -546,6 +625,9 @@ class SystemVerilog(Verilog):
         a design that behaves differently could be proven equivalent.
         """
         setup, read = self._prepare(root, top, sources, params, std, include_dirs, options)
+        if not _slang_is_sound(tool("yosys"), setup):
+            raise ToolMissing(["a Yosys whose SystemVerilog reader is right about comparisons and "
+                               "async resets (0.63 is not; see rules/systemverilog.md, section 4)"])
         netlist = Path(workdir or root) / f"_sv_netlist_{top}.il"
         netlist.unlink(missing_ok=True)     # never a previous configuration's
         rel = yosys_path(os.path.relpath(netlist, root))
@@ -554,13 +636,14 @@ class SystemVerilog(Verilog):
         if params:
             sv_ast.check_params(sv_ast.split_dump(out)[0], top, params)
         text = netlist.read_text(encoding="utf-8")
-        text = re.sub(r"(?m)^\s*attribute \\(?:full|parallel)_case\b.*\n", "", text)
+        text = _CASE_ATTRIBUTES.sub("", text)
         # newline: the RTLIL reader refuses CRLF.
         netlist.write_text(_latch_held_values(text), encoding="utf-8", newline="\n")
         cmds = [f"read_rtlil {rel}", f"hierarchy -check -top {top}"]
         # A loop left over is a held value the rewrite missed, or one in the
         # design; the solver may settle it at any value.
-        out = _check_latches(root, cmds, top, "proc", "flatten", "check")
+        out = _check_latches(root, cmds, top, "proc", *netlist_check.FLATTEN_ALL, "flatten",
+                             "check")
         if not re.search(r"(?m)^Found and reported \d+ problems", out):
             raise RuntimeError(f"yosys could not check the netlist of '{top}' for loops: "
                                f"{out[-300:]}")

@@ -28,7 +28,17 @@ divergence into a silent one. Identify and match across sides:
   `inout` ports are not modelled (equiv_make leaves their external drive
   undriven): a design with one SKIPs L2; prove it through a wrapper that
   splits each pin into in/out/enable.
-- **Black boxes / sub-IP**: cut them, or treat both sides as identical.
+- **Hierarchy**: every submodule is flattened and compared, `keep_hierarchy` or not.
+- **Black boxes / sub-IP**: a module without contents, or marked `blackbox`, SKIPs:
+  nothing that depends on it would be compared. Give both sides the same model of
+  it, or prove the modules around it.
+- **Undriven nets** that an output depends on are x, and x agrees with anything: a
+  difference still FAILs, but a proof becomes a SKIP.
+- **Loops**: a combinational loop SKIPs, also through latches or an async reset (a
+  register that clears itself, a master/slave latch pair). The solver may find no
+  value for it, and then everything holds.
+- **Tri-states**: the solver has no `z`, so a net with one, or with several drivers,
+  SKIPs. On a copy, split it into data and enable.
 - **Memory init**: RAM/ROM contents must match. Uninitialised state is only
   assumed equal once it is paired by name; both sides are `rename -unescape`d
   so generate-scoped names (`gen.mem` vs GHDL's `gen_mem`) line up. State that
@@ -40,6 +50,13 @@ divergence into a silent one. Identify and match across sides:
 - A Verilog latch read in the block that holds it
   (`always @* begin if (en) t = d; y = t; end`) SKIPs: Yosys gives `y` the wrong
   value there. On a copy, move the read to its own `always @*` or `assign`.
+- Verilog `full_case` on a combinational `case` that leaves values uncovered SKIPs:
+  Yosys makes them don't-cares, simulation holds the old value. Add a `default`.
+  `parallel_case` is ignored: the first match wins, as in simulation.
+- **Verilog that simulates differently from its synthesis** is compared as
+  synthesised: an incomplete sensitivity list, a signal read before the same
+  combinational block assigns it, code under `translate_off`. L2 can PASS while
+  simulation differs, so run L3 too. In SystemVerilog the first two SKIP.
 - **X / undefined**: faithful synthesizable RTL must not depend on `x` / `'U'`.
 
 If a module only proves under constrained inputs, the divergence lives in

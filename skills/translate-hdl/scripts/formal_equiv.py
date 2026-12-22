@@ -104,6 +104,7 @@ import tempfile
 from pathlib import Path
 
 import languages
+import netlist_check
 from _common import (
     BOUNDED,
     FAIL,
@@ -152,7 +153,7 @@ def _normalize(cmds: list[str], top: str, clock_model: str) -> list[str]:
     # Declared initial values become an inverter around a zero-init flop.
     clocks = "clk2fflogic" if clock_model == "clk2fflogic" else "async2sync"
     return ["design -reset", *cmds, f"hierarchy -top {top}",
-            "proc", "flatten", "memory_map", clocks, "zinit -all"]
+            *netlist_check.FLATTEN_ALL, "proc", "flatten", "memory_map", clocks, "zinit -all"]
 
 
 def _unescaped(name: str) -> str:
@@ -303,7 +304,9 @@ def _list_names(root: Path, cmds: list[str], top: str, clock_model: str,
         f.unlink(missing_ok=True)
     script = "\n".join([*_normalize(cmds, top, clock_model),
                         *(f"tee -q -o {f.as_posix()} select -list {sel}"
-                          for f, sel in zip(files, ("w:*", "i:*", "o:*")))]) + "\n"
+                          for f, sel in zip(files, ("w:*", "i:*", "o:*"))),
+                        *netlist_check.commands(
+                            tmp, tag, netlist_check.rtlil_path(tmp, tag).as_posix())]) + "\n"
     run_output([tool("yosys"), "-q", "-"], root, input_text=script)
     if not all(f.exists() for f in files):
         return None
@@ -601,8 +604,27 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
     inouts = sorted(_unescaped(p) for p, d in gold_names[1].items() if d == "io")
     if inouts:
         return SKIP, f"L2 does not model inout ports ({', '.join(inouts)}); not proven"
+    checked = {side: netlist_check.problems(tmp, tag, top) for side, tag, top in
+               (("golden", "gold", gold_top), ("candidate", "gate", gate_top))}
+    for side, (why, _) in checked.items():
+        if why:
+            return SKIP, f"L2 cannot model the {side}: {why} (see rules/proof_discipline.md)"
     gold_ren = _prepass_renames(gold_names, gate_names)
     gate_ren = _prepass_renames(gate_names, gold_names)
+    status, detail = _equivalence(root, gold, gate, gold_top, gate_top, tmp, induct_depth,
+                                  bounded_depth, clock_model, gold_ren, gate_ren)
+    if status in (PASS, BOUNDED):
+        for side, (_, why) in checked.items():
+            if why:
+                # Such a net is x, which agrees with anything it is compared to.
+                return SKIP, (f"no difference found, but not proven: {side} has {why} "
+                              "(see rules/proof_discipline.md)")
+    return status, detail
+
+
+def _equivalence(root: Path, gold: list[str], gate: list[str], gold_top: str, gate_top: str,
+                 tmp: Path, induct_depth: int, bounded_depth: int, clock_model: str,
+                 gold_ren: list, gate_ren: list) -> tuple[str, str]:
     logs = {k: tmp / f"l2_{k}.txt" for k in _LOGS}
     base_miter = tmp / "l2_basemiter.il"
     base_miter.unlink(missing_ok=True)

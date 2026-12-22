@@ -57,7 +57,8 @@ Triggers: *"translate/port/convert this VHDL to Verilog"* (or the reverse),
 async resets become solver inputs, so a register on the wrong clock, edge or
 reset domain is a divergence. `global` (one implicit clock, `async2sync`) is
 cheaper but does not check clock assignment, and its verdicts say so. Needs a
-Yosys with `rename -unescape` (0.63 tested); without it L2 SKIPs.
+Yosys with `rename -unescape` (0.63 tested); without it L2 SKIPs. SystemVerilog
+needs a newer one (0.72 tested): 0.63 misreads some of it, so it SKIPs.
 
 ## Verdicts
 

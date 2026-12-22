@@ -80,7 +80,8 @@ it isn't required to run it.
 Set `language: systemverilog` on either side. Packages, enums, packed structs,
 interfaces and typed parameters are elaborated by slang through Yosys'
 `read_slang`, which YoWASP builds include and other builds load as a plugin;
-without it the layers that need it SKIP. Simulation uses Icarus `-g2012`, which
+without it, or with the faulty one in Yosys 0.63, the layers that need it SKIP
+(0.72 works). Simulation uses Icarus `-g2012`, which
 supports less of the language. Limits and translation rules:
 [rules/systemverilog.md](skills/translate-hdl/rules/systemverilog.md).
 A design using a construct that slang is not known to carry into the netlist SKIPs

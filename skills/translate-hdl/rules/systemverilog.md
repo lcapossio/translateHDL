@@ -86,10 +86,19 @@ structural check, L2, L2b and L4, naming the construct. That is no verdict on th
 design: rewrite the construct on a copy of the golden, or leave the module
 unproven and say so.
 
+The Yosys in use is tested first: the slang in Yosys 0.63 inverts comparisons such
+as `a[1:0] < 4'd12` and drops a register that only its async reset sets. Such a
+version SKIPs every SystemVerilog design. 0.72 is fine.
+
 | Refused | Write instead |
 | --- | --- |
 | `$readmemh`, `$sreadmemh`, `$sformat`, `$swrite`, `$random`, ... | an array or string literal: `initial rom = '{8'h11, 8'h22, ...};` |
 | `case`, or a condition that could be x, in an `initial` block or a function it calls | `if ... else` on parameters or 2-state variables (`int`, `bit`) |
+| an unpacked struct or union without an initialiser (defaults of its members are lost) | `struct packed`, or `s_t s = '{...};` |
+| a constant call of a function that keeps a static variable between calls | `function automatic` |
+| `always @(...)` without an edge whose list lacks a signal the block reads, also inside a function it calls | `always_comb` |
+| a signal read before the same combinational block assigns it | assign it first |
+| a module with ports but no contents | its real source, or a model of it |
 | `fork` in an `initial` block | `begin ... end`, or a declaration initialiser |
 | `@(...)`, `wait` or `#` inside a statement or `initial` | a counter or extra registers |
 | an assignment in an assertion's action block | an `if` beside the assertion |
@@ -105,5 +114,6 @@ accepted and ignored, as in Verilog. `$display` and similar are ignored.
 A combinational loop in either side's SystemVerilog fails instead of being proven.
 A held value that is read and then assigned again in one block can be reported as
 such a loop; move the read to its own block.
+Code between `// synopsys translate_off` and `translate_on` is not compared.
 To support another construct, add it to `sv_ast.py` with a test that proves a
 right translation and refutes a wrong one.
