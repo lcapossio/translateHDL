@@ -99,6 +99,24 @@ SV = {
         "function int f(input int x); int t; t += x; return t; endfunction\n"
         "always_ff @(posedge clk) y <= f(1);",
         None, None, "always @(posedge clk) y <= 1;", SKIP),
+    "static-result-kept": (
+        "function int f(input e, input [3:0] x); if (e) f = x; endfunction\n"
+        "always_ff @(posedge clk) y <= f(en, a);",
+        None, None, "always @(posedge clk) y <= en ? a : 0;", SKIP),
+    "static-result-compound": (
+        "function int f(input int x); f += x; endfunction\nalways_ff @(posedge clk) y <= f(1);",
+        None, None, "always @(posedge clk) y <= 1;", SKIP),
+    "static-result-set": (
+        "function int g(input [1:0] x); case (x) 0, 1: return 3; 2: g = 4; 3: g = 5; endcase\n"
+        "if (x[0]) g = g + 1; endfunction\n"
+        "function int log(input int v); for (log = 0; v > 1; log = log + 1) v = v >> 1;\n"
+        "endfunction\nalways_ff @(posedge clk) y <= g(a[1:0]) + log(16);",
+        "always @(posedge clk) y <= a[1] ? (a[0] ? 10 : 8) : 7;", PASS,
+        "always @(posedge clk) y <= a[1] ? (a[0] ? 9 : 8) : 7;", FAIL),
+    "automatic-result": (
+        "function automatic int f(input e, input [3:0] x); if (e) f = x; endfunction\n"
+        "always_ff @(posedge clk) y <= f(en, a);",
+        "always @(posedge clk) y <= en ? a : 0;", PASS, "always @(posedge clk) y <= a;", FAIL),
     "list-lacks-part": (
         "logic [1:0] t; assign t[1] = b[0];\n"
         "always @(a) begin t[0] = a[0]; y = {6'd0, t}; end",
@@ -109,6 +127,10 @@ SV = {
     "star-dead-branch": (
         "parameter P = 5; logic [3:0] t = 4'd3;\n"
         "always @* if (P == 5) t = 4'd5; else t = a;\nassign y = {4'd0, t};",
+        None, None, "always @* y = 5 + (a & 0);", SKIP),
+    "star-dead-case": (
+        "parameter P = 5; logic [3:0] t = 4'd3;\n"
+        "always @* case (P) 5: t = 4'd5; default: t = a; endcase\nassign y = {4'd0, t};",
         None, None, "always @* y = 5 + (a & 0);", SKIP),
     "type-parameter-default": (
         "u #(.T(s_t)) i(clk, en, a, y); endmodule\n"
@@ -210,6 +232,11 @@ OTHER = {
                       "wire [3:0] t; assign t = 4'd1; assign t = 4'd2; assign y = {a, t};", SKIP),
     "attribute-by-memory": (MEM % ("(* parallel_case *)", "0"), MEM % ("", "0"), PASS,
                             MEM % ("", "1"), FAIL),
+    "full-case-around-memory-write": (
+        "reg [7:0] m [0:3]; always @(posedge clk) begin y <= m[b[1:0]];\n"
+        "(* full_case *) case (a[1:0]) 0: m[0] <= b; 1: m[b[1:0]] <= ~b; endcase end",
+        "reg [7:0] m [0:3]; always @(posedge clk) begin y <= m[b[1:0]];\n"
+        "case (a[1:0]) 0: m[0] <= b; 1: m[b[1:0]] <= ~b; endcase end", SKIP, None, None),
     "default-x-in-register": (
         DEFAULT_X % ("(* full_case, parallel_case *)", "~b"), DEFAULT_X % ("", "~b"), PASS,
         DEFAULT_X % ("", "b"), FAIL),

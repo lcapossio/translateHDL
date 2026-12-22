@@ -227,6 +227,70 @@ def _set_first(body, addr) -> bool:
     return True
 
 
+class _ReadUnset(Exception):
+    """The variable is read, or the function left, before it is set."""
+
+
+def _covers(case: dict) -> bool:
+    """Whether the items of a `case` name every value of its selector."""
+    expr = case.get("expr", {})
+    while expr.get("kind") == "Conversion":
+        expr = expr.get("operand", {})
+    size = re.fullmatch(r"(?:logic|reg|bit)(?:\[(\d+):0\])?", str(expr.get("type")))
+    if case.get("condition") != "Normal" or not size or int(size.group(1) or 0) > 11:
+        return False
+    values = {_literal(e.get("constant")) for i in case.get("items", ())
+              for e in i.get("expressions", ())}
+    return set(range(2 << int(size.group(1) or 0))) <= values
+
+
+def _set_after(node, addr: int, done: bool | None = False) -> bool | None:
+    """Whether a variable is set whole after this code: always (True), not
+    always (False); None if the code always returns. `done`: before it."""
+    if isinstance(node, list):
+        for stmt in node:
+            done = _set_after(stmt, addr, done)
+            if done is None:
+                break
+        return done
+    if not isinstance(node, dict):
+        return done
+    kind = node.get("kind")
+    if kind in ("Block", "List"):
+        return _set_after(node.get("body", node.get("list")), addr, done)
+    if kind == "ForLoop":       # the rest of it may not run at all
+        for first in node.get("initializers") or []:
+            done = _set_after({"kind": "ExpressionStatement", "expr": first}, addr, done)
+        node = {key: val for key, val in node.items() if key != "initializers"}
+    branches = None
+    if kind == "Conditional":
+        head, branches = node.get("conditions"), [node.get("ifTrue"), node.get("ifFalse")]
+    elif kind == "Case":
+        items = node.get("items", [])
+        head = [node.get("expr"), [i.get("expressions") for i in items]]
+        branches = [i.get("stmt") for i in items]
+        if node.get("defaultCase") or not _covers(node):
+            branches.append(node.get("defaultCase"))
+    else:
+        head = node
+    # `x += y` reads x, though the dump does not name it on the right.
+    updated = {a for n in _nodes(head) if n.get("op") and (
+        n.get("kind") == "Assignment" or n["op"] in _INCREMENTS)
+        for a, _ in _split_target(n.get("left", n.get("operand")))[0]}
+    if not done and (addr in _reads(head) | updated or (
+            kind == "Return" and not node.get("expr"))):
+        raise _ReadUnset
+    if kind == "Return":
+        return None
+    if branches is not None:
+        ends = {_set_after(b, addr, done) for b in branches} - {None}
+        return all(ends) if ends else None
+    expr = node.get("expr")
+    return done or (kind == "ExpressionStatement" and isinstance(expr, dict)
+                    and expr.get("kind") == "Assignment"
+                    and (addr, True) in _split_target(expr.get("left"))[0])
+
+
 @dataclass(frozen=True)
 class CombBlock:
     """What a combinational block sets, by name (see sv_feedback)."""
@@ -442,6 +506,20 @@ class _Checker:
             self.keeps_state(_addr(n.get("subroutine")), seen | {addr}) for n in _nodes(body)
             if n.get("kind") == "Call" and str(n.get("subroutine")) not in _FUNCTIONS | _TASKS)
 
+    def _keeps_result(self, addr: int | None) -> bool:
+        """Whether a static function may return what an earlier call returned.
+        slang starts every call with a new result, 0 for a 2-state type."""
+        sub = self.subs.get(addr, {})
+        if sub.get("defaultLifetime") != "Static":
+            return False
+        try:
+            return any(_set_after(sub.get("body"), n["addr"]) is False
+                       for n in _nodes(sub.get("members"))
+                       if n.get("kind") == "Variable" and "addr" in n
+                       and "compiler_generated" in str(n.get("flags")))
+        except _ReadUnset:
+            return True
+
     # --- when simulation runs a combinational block ---------------------------
     def outside(self, node, what, only: str = "", seen: frozenset = frozenset()) -> set[int]:
         """`what` (_reads or _written) of the subroutines called in `node`, as
@@ -501,6 +579,11 @@ class _Checker:
             value = _literal(node["conditions"][0].get("expr", {}).get("constant"))
             if isinstance(value, int):
                 return self._live(node.get("ifTrue" if value else "ifFalse"))
+        if node.get("kind") == "Case" and node.get("expr", {}).get("constant") is not None:
+            value = _literal(node["expr"]["constant"])
+            arms = [i.get("stmt") for i in node.get("items", ()) if value in {
+                _literal(e.get("constant")) for e in i.get("expressions", ())}]
+            return self._live([*arms[:1]] or node.get("defaultCase"))
         return {key: self._live(val) for key, val in node.items()}
 
     @staticmethod
@@ -739,6 +822,9 @@ class _Checker:
             if node.get("constant") is not None and self.keeps_state(addr):
                 self.refuse(f"a constant call of '{self.subs[addr].get('name')}', which keeps a "
                             "static variable between calls (declare it `automatic`)")
+            if self._keeps_result(addr):
+                self.refuse(f"the function '{self.subs[addr].get('name')}', whose result is not "
+                            "always set (declare it `automatic`)")
             initial = self.initial and node.get("constant") is None
             if (addr, initial) not in self.checked:
                 self.checked.add((addr, initial))

@@ -96,6 +96,7 @@ version SKIPs every SystemVerilog design. 0.72 is fine.
 | `case`, or a condition that could be x, in an `initial` block or a function it calls | `if ... else` on parameters or 2-state variables (`int`, `bit`) |
 | an unpacked struct or union without an initialiser, also as a function's return value (defaults of its members are lost) | `struct packed`, or `s_t s = '{...};` |
 | a constant call of a function that keeps a static variable between calls | `function automatic` |
+| a function without `automatic` that may return before its result is set whole (also one that sets it bit by bit in a loop), or uses it earlier | `function automatic`, or set the result first |
 | `always @(...)` without an edge whose list lacks a signal the block reads, also inside a function it calls; `always @*` that reads no signal | `always_comb` |
 | a function that reads a signal of its module, called in an `assign`, a net declaration or a port connection; such a task called in `always_comb` | pass the signal as an argument |
 | a signal read before the same combinational block assigns it, also through `<=`, a static variable of a function, or a held value that is set again later | assign it first, with `=`; move the read of a held value to its own block |
@@ -118,8 +119,8 @@ Legal code that the slang in use cannot build SKIPs, such as a register clocked 
 both edges or, on 0.72, one with both an asynchronous set and reset. Code it finds
 wrong FAILs.
 A combinational loop FAILs L1 and SKIPs L2.
-A static function that returns without setting its result keeps the old one in
-simulation. The netlist has x there, so even a right translation FAILs.
+A static variable inside a function called in an `assign` that keeps its value between
+calls is x in the netlist, so even a right translation FAILs.
 Code between `// synopsys translate_off` and `translate_on` is not compared.
 To support another construct, add it to `sv_ast.py` with a test that proves a
 right translation and refutes a wrong one.

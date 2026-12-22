@@ -249,8 +249,9 @@ def _has_invented_default(netlist: str) -> bool:
             switches[-1][1] = switches[-1][0] and len(words) == 1 and " \\src " not in attrs
         elif words[:1] == ["assign"] and switches and switches[-1][1]:
             target, value = rtlil.assignment(line) or ("", "")
-            # The address of a memory write that does not happen may be x.
-            if "$memwr$" not in known.get(target, target) and re.search(r"'[01-]*x", value):
+            # Of a memory write that does not happen, all but the enable may be x.
+            unused = re.search(r"\$memwr\$.*_(?:ADDR|DATA)\b", known.get(target, target))
+            if not unused and re.search(r"'[01-]*x", value):
                 return True
         attrs = ""
     return False

@@ -60,6 +60,13 @@ Verilog silently allows multiple drivers (wired logic / bugs). The Layer 1 Yosys
 `check -assert` pass flags these. VHDL resolves multiple drivers via resolution
 functions — usually a sign something was mistranslated.
 
+## Functions that remember
+
+A Verilog or SystemVerilog function without `automatic` keeps its variables and
+its result between calls. One that returns without setting its result returns the
+old one in some simulators and x or 0 in synthesis. Set the result first, and pass
+every signal it uses as an argument: an `assign` does not wait for the others.
+
 ## Don't trust simulation alone
 Two designs can match on every testbench you wrote and still differ on an input
 you didn't think of. That gap is exactly why Layer 2 formal SEC is the primary
