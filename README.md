@@ -184,6 +184,7 @@ skills/translate-hdl/           the skill bundle (portable):
     compare_traces.py compare_waveforms.py synth_compare.py
     manifest.py languages.py _common.py
     sv_ast.py sv_two_state.py sv_feedback.py rtlil.py netlist_check.py sim_check.py latch_check.py
+    verilog_arrays.py
   templates/                      manifest, eqy config, CI workflow templates
   tests/                          pytest self-tests + counter fixture
   examples/                       worked examples (against spacewire_light)

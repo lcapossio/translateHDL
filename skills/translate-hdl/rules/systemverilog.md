@@ -100,7 +100,7 @@ version SKIPs every SystemVerilog design. 0.72 is fine.
 | an unpacked struct or union without an initialiser, also as a function's return value (defaults of its members are lost) | `struct packed`, or `s_t s = '{...};` |
 | a constant call of a function that keeps a static variable between calls | `function automatic` |
 | a function without `automatic` that may return before its result is set whole (also one that sets it bit by bit in a loop), or uses it earlier | `function automatic`, or set the result first |
-| `always @(...)` without an edge whose list lacks a signal the block reads, also inside a function it calls; `always @*` that reads no signal | `always_comb` |
+| `always @(...)` without an edge whose list lacks a signal the block reads, also inside a function it calls, or never changes; `always @*` that reads no signal | `always_comb` |
 | a function that reads a signal of its module (or another bit or element of the one it is given), called in an `assign`, a net declaration, a port connection or a clock edge; such a task called in `always_comb` | pass the signal as an argument |
 | a signal read before the same combinational block assigns it, also through `<=`, a static variable of a function, or a held value that is set again later | assign it first, with `=`; move the read of a held value to its own block |
 | an assertion that reads a signal before the same combinational block sets it | set it first |
@@ -117,7 +117,7 @@ version SKIPs every SystemVerilog design. 0.72 is fine.
 | an x that ends in a 2-state type (`int`, `bit`), where simulation makes it 0: an `'x`, a division or modulo by a variable, an index that can be out of range | `logic`, or guard the divisor or index |
 | an array of a 2-state type read with an index that can be out of range | an array whose size is a power of two, or a guard |
 | a start value other than 0 for a latch in `always_comb` | `always_latch` |
-| a modport port that is not one whole signal: `.q(bus[3:0])` | a signal of its own |
+| a port or modport port that is not one whole signal: `input .i({p, q})`, `.q(bus[3:0])` | a signal of its own |
 | an attribute that is not a known hint for implementation tools, such as `init` or `blackbox` | remove it, or write what it does |
 | `repeat`, `do ... while`, `disable`, `force` | a `for` or `while` loop, `break`, an `if` |
 | `iff` in an event control, `edge` | an enable inside the block |
@@ -132,7 +132,8 @@ both edges or, on 0.72, one with both an asynchronous set and reset. Code it fin
 wrong FAILs.
 A combinational loop FAILs L1 and SKIPs L2.
 A static variable inside a function called in an `assign` that keeps its value between
-calls is x in the netlist, so even a right translation FAILs.
+calls is x in the netlist, so no translation can be proven: it FAILs or is BOUNDED,
+which then says nothing.
 Code between `// synopsys translate_off` and `translate_on` is not compared.
 To support another construct, add it to `sv_ast.py` with a test that proves a
 right translation and refutes a wrong one.

@@ -389,7 +389,8 @@ class _Checker:
 
     def sets(self, node) -> set[int]:
         """Signals this code sets, also through the subroutines it calls."""
-        return {self.same.get(a, a) for a in _written(node) | self.outside(node, _written)}
+        code = self._with_locals(node)
+        return {self.same.get(a, a) for a in _written(code) | self.outside(code, _written)}
 
     def _changing(self, addrs) -> set[int]:
         """Of these, the signals that can change after start-up."""
@@ -428,7 +429,7 @@ class _Checker:
                 or (n.get("kind") == "UnaryOp" and n.get("op") in _INCREMENTS
                     and any(t not in own for t in self._targets(n.get("operand"))))
                 or self._call_impure(n)
-                for n in _nodes(sub.get("body")))
+                for n in _nodes(self._with_locals(sub.get("body"))))
         return self.impure[addr]
 
     @staticmethod
@@ -451,8 +452,7 @@ class _Checker:
     def asserted_early(self, body) -> None:
         """Refuse an assertion that sees a signal as it was before this
         combinational block sets it; the netlist checks a later value."""
-        code = self._with_locals(body)
-        accesses = list(self._in_order(code))
+        accesses = list(self._in_order(body))
         accesses += [(ref, "set") for ref, what in accesses if what == "set late"]
         asserted = set()
         for ref, what in accesses:
@@ -579,9 +579,11 @@ class _Checker:
             return sub is None
         body = sub.get("body")
         return any(n.get("kind") == "Variable" and n.get("lifetime") == "Static"
-                   and (n.get("initializer") is not None or not _set_first(body, n.get("addr")))
+                   and (n.get("initializer") is not None or _starts_from(sub, n.get("addr"))
+                        or not _set_first(body, n.get("addr")))
                    for n in _nodes([sub.get("members"), body])) or any(
-            self.keeps_state(_addr(n.get("subroutine")), seen | {addr}) for n in _nodes(body)
+            self.keeps_state(_addr(n.get("subroutine")), seen | {addr})
+            for n in _nodes(self._with_locals(body))
             if n.get("kind") == "Call" and str(n.get("subroutine")) not in _FUNCTIONS | _TASKS)
 
     def _keeps_result(self, addr: int | None) -> bool:
@@ -606,7 +608,7 @@ class _Checker:
             return False
         seen, todo = set(), [addr]
         while todo:
-            for n in _nodes(self.subs[todo.pop()].get("body")):
+            for n in _nodes(self._with_locals(self.subs[todo.pop()].get("body"))):
                 called = _addr(n.get("subroutine")) if n.get("kind") == "Call" else None
                 if called == addr:
                     return True
@@ -627,16 +629,21 @@ class _Checker:
                 sub = self.subs[addr]
                 if only and sub.get("subroutineKind") != only:
                     continue
-                local = _declared(sub)
-                out |= {r for r in what(sub.get("body"))
+                local, body = _declared(sub), self._with_locals(sub.get("body"))
+                out |= {r for r in what(body)
                         if (r[0] if isinstance(r, tuple) else r) not in local}
-                out |= self.outside(sub.get("body"), what, "", seen | {addr})
+                out |= self.outside(body, what, "", seen | {addr})
         return out
 
     def _with_locals(self, stmt) -> list:
-        """A statement and the initialisers of the variables it declares."""
-        return [stmt, [self.variables.get(_addr(n.get("symbol")), {}).get("initializer")
-                       for n in _nodes(stmt) if n.get("kind") == "VariableDeclaration"]]
+        """A statement and the initialisers it runs, which the dump keeps elsewhere."""
+        return [stmt, [self._starts(n) for n in _nodes(stmt)
+                       if n.get("kind") == "VariableDeclaration"]]
+
+    def _starts(self, declaration: dict) -> dict | None:
+        """The initialiser that runs here; that of a static variable runs at start-up."""
+        var = self.variables.get(_addr(declaration.get("symbol")), {})
+        return var.get("initializer") if var.get("lifetime") == "Automatic" else None
 
     def _own(self, block) -> set[int]:
         """Signals only this block sets. It never waits for them; whether it
@@ -648,13 +655,15 @@ class _Checker:
         the old result when that signal changes, the netlist does not."""
         code = self._with_locals(stmt)
         own = self._own(stmt)
-        hidden = self._unseen(self.outside(code, _parts), _parts(code))
         if timing.get("kind") == "ImplicitEvent":
-            missing = hidden - own
-            if not self._changing(_reads(self._live(code))) - own:
+            live = self._live(code)
+            missing = self._unseen(self.outside(live, _parts), _parts(live)) - own
+            if not self._changing(_reads(live)) - own:
                 self.refuse("an `always @*` that reads no signal, so it never runs")
         else:
             listed = [ev["expr"] for ev in timing.get("events", [timing])]
+            if not self._changing(_reads(listed)):
+                self.refuse("an `always` whose sensitivity list never changes, so it never runs")
             whole = {self.same.get(a, a) for a in (
                 _addr(ex.get("symbol")) for ex in listed
                 if ex.get("kind") in ("NamedValue", "HierarchicalValue"))}
@@ -677,10 +686,11 @@ class _Checker:
             return [self._live(val) for val in node]
         if not isinstance(node, dict):
             return node
-        if node.get("kind") == "Conditional" and len(node.get("conditions", ())) == 1:
+        arms = {"Conditional": ("ifTrue", "ifFalse"), "ConditionalOp": ("left", "right")}
+        if node.get("kind") in arms and len(node.get("conditions", ())) == 1:
             value = _literal(node["conditions"][0].get("expr", {}).get("constant"))
             if isinstance(value, int):
-                return self._live(node.get("ifTrue" if value else "ifFalse"))
+                return self._live(node.get(arms[node["kind"]][0 if value else 1]))
         if node.get("kind") == "Case" and node.get("expr", {}).get("constant") is not None:
             value = _literal(node["expr"]["constant"])
             for item in node.get("items", ()):
@@ -705,6 +715,7 @@ class _Checker:
     def updates(self, node, where: str) -> None:
         """Refuse a function that reads a signal it is not given, called where
         only a change of its arguments evaluates it again."""
+        node = self._live(node)
         if self._unseen(self.outside(node, _parts), _parts(node)):
             self.refuse(f"a function that reads a signal which is not an argument, called in "
                         f"{where}")
@@ -735,12 +746,19 @@ class _Checker:
         elif _base(node) is not None:
             yield _addr(_base(node).get("symbol")), "read"
             yield from self._in_order(_split_target(node)[1], seen)
-        else:
-            yield from self._in_order([val for key, val in node.items() if key != "subroutine"],
-                                      seen)
-            addr = _addr(node.get("subroutine")) if kind == "Call" else None
+        elif kind == "VariableDeclaration":
+            yield from self._in_order(self._starts(node), seen)
+        elif kind == "Call":
+            # What an output argument is connected to is set after the body ran.
+            args = node.get("arguments") or []
+            outs = [a for a in args if isinstance(a, dict) and a.get("kind") == "Assignment"]
+            yield from self._in_order([a for a in args if a not in outs], seen)
+            addr = _addr(node.get("subroutine"))
             if addr in self.subs and addr not in seen:
                 yield from self._in_order(self.subs[addr].get("body"), seen | {addr})
+            yield from self._in_order(outs, seen)
+        else:
+            yield from self._in_order(list(node.values()), seen)
 
     def _fresh(self, node, seen: frozenset = frozenset()) -> set[int]:
         """Static variables of the called functions that every call sets first."""
@@ -751,7 +769,7 @@ class _Checker:
                 sub = self.subs[addr]
                 out |= {n["addr"] for n in _nodes([sub.get("members"), sub.get("body")])
                         if n.get("kind") == "Variable" and "addr" in n and self._forgets(sub, n)}
-                out |= self._fresh(sub.get("body"), seen | {addr})
+                out |= self._fresh(self._with_locals(sub.get("body")), seen | {addr})
         return out
 
     def lost_initials(self, root) -> set[str]:
@@ -781,7 +799,7 @@ class _Checker:
             read, late, names = set(), set(), set()
             fresh = self._fresh(body)
             top = _written(body)
-            accesses = list(self._in_order(self._with_locals(body)))
+            accesses = list(self._in_order(body))
             # A non-blocking assignment takes effect when the block is done.
             accesses += [(ref, "set") for ref, what in accesses if what == "set late"]
             for ref, what in accesses:
@@ -823,6 +841,9 @@ class _Checker:
                 self.not_a_stub(node.get("body"))
                 for connection in node.get("connections") or ():    # each waits on its own
                     self.updates(connection, "a port connection")
+            if kind == "Port" and "internalSymbol" not in node:
+                # The dump does not say which signals `.i({p, q})` drives.
+                self.refuse(f"the port '{node.get('name')}', which is not one whole signal")
             if kind == "ModportPort" and "internalSymbol" not in node and \
                     (node.get("explicitConnection") or {}).get("kind") != "NamedValue":
                 self.refuse(f"the modport port '{node.get('name')}', which is not one whole signal")
@@ -909,9 +930,9 @@ class _Checker:
         elif proc in ("AlwaysComb", "AlwaysLatch"):
             self.visit(body)
             self.asserted_early(body)
-            code = self._with_locals(body)
-            if self._changing(self.outside(code, _reads, "Task")) - self._own(body) \
-                    - self._changing(_reads(code) | self.outside(code, _reads, "Function")):
+            code = self._live(self._with_locals(body))
+            waits_on = _parts(code) | self.outside(code, _parts, "Function")
+            if self._unseen(self.outside(code, _parts, "Task"), waits_on) - self._own(body):
                 self.refuse(f"a task that reads a signal which is not an argument, called in "
                             f"`{'always_comb' if proc == 'AlwaysComb' else 'always_latch'}`")
         else:

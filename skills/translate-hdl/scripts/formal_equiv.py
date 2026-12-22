@@ -396,6 +396,14 @@ _LOGS = ("induct", "status", "gold_i", "gold_o", "gate_i", "gate_o")
 _KEEP_X = "opt -fine -keepdc"
 
 
+# Where several names on one side are one signal, equiv_make lets whatever reads
+# one of them on the other side read another one's $equiv. Nothing may then read
+# the first $equiv, and `clean` would drop it with the only check of that name.
+# One whose candidate side (B) is no signal, but a constant or undriven, may go.
+_MAKE = ("equiv_make gold gate equiv", "hierarchy -top equiv", "setattr -set keep 1 t:$equiv",
+         "opt_clean", "setattr -unset keep t:$equiv t:$equiv w:* %co1:+[B] %i %d", "clean -purge")
+
+
 def _tee(path: Path, cmd: str) -> str:
     return f"tee -q -o {path.as_posix()} {cmd}"
 
@@ -411,9 +419,7 @@ def _yosys_equiv_script(gold_cmds: list[str], gate_cmds: list[str], gold_top: st
         # The ports equiv_make will pair, as they really are after every rename.
         *(_tee(logs[f"{m}_{d}"], f"select -list {m}/{d}:*")
           for m in ("gold", "gate") for d in ("i", "o")),
-        "equiv_make gold gate equiv",
-        "hierarchy -top equiv",
-        "clean -purge",
+        *_MAKE,
         "opt -full",
         # equiv_struct merges structurally-equivalent points; it is what lets
         # induction close designs whose state is encoded differently (e.g. a VHDL
@@ -455,8 +461,7 @@ def _no_new_x_script(preps: list[str], steps: int, miter: Path, log: Path) -> st
     is an induction of its own, over the same $equiv points, that knows it.
     """
     return "\n".join([
-        *preps, *_combine(), "equiv_make gold gate equiv", "hierarchy -top equiv",
-        "clean -purge", _KEEP_X, "equiv_struct", *_point_miter(miter),
+        *preps, *_combine(), *_MAKE, _KEEP_X, "equiv_struct", *_point_miter(miter),
         _tee(log, f"sat -tempinduct -maxsteps {steps} -prove-asserts "
                   "-enable_undef -set-def-inputs -set-init-zero basemiter"),
     ]) + "\n"

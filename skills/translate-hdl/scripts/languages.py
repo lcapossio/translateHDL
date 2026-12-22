@@ -49,6 +49,7 @@ import rtlil
 import sv_ast
 import sv_feedback
 import sv_two_state
+import verilog_arrays
 from _common import ToolMissing, have, require, run, run_capture, run_output, tool
 
 
@@ -277,6 +278,15 @@ def _x_items_are_sound(yosys: str) -> bool:
     return bool(re.search(r"(?m)^SAT proof finished - no model found: SUCCESS!$", out))
 
 
+_ARRAY_INDEX = {
+    "cut": "ignores a write past the end of '{}', which it turns into registers (index it with "
+           "just the bits it needs",
+    "signed": "ignores a write to '{}' at a negative index (its index is signed; use an unsigned "
+              "one",
+    "unknown": "reads '{}' as an array (this one was not recognised",
+}
+
+
 def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | None) -> list[str]:
     """Commands that load a Verilog design without full_case and parallel_case.
 
@@ -299,6 +309,19 @@ def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | No
         refused = exc                   # it may stand only with the attributes
     if all(f.exists() for f in names):
         text, live = (f.read_text(encoding="utf-8", errors="surrogateescape") for f in names)
+        if "$mem2reg_" in text or re.search(r"(?m)^  memory ", text):
+            names[1].unlink()
+            _, parsed = run_output([tool("yosys"), "-"], root, input_text="\n".join(
+                [cmds[0].replace("read_verilog", "read_verilog -nomem2reg -dump_ast1", 1),
+                 *cmds[1:], f"write_rtlil {reach}"]) + "\n")
+            array, wrong = verilog_arrays.misplaced(
+                text, names[1].read_text(encoding="utf-8", errors="surrogateescape"), parsed) \
+                if names[1].exists() else ("an array", "unknown")
+            if wrong:
+                for f in names:
+                    f.unlink(missing_ok=True)
+                raise ToolMissing([f"a Yosys that {_ARRAY_INDEX[wrong].format(array)}; see "
+                                   "rules/proof_discipline.md)"])
         if _X_ITEM.search(live) and not _x_items_are_sound(tool("yosys")):
             raise ToolMissing(["a Yosys that never matches an x in a `case` item "
                                "(0.63 does; see rules/proof_discipline.md)"])

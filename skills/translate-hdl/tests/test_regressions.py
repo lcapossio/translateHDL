@@ -59,6 +59,62 @@ SV = {
         "logic [3:0] q, t; always_latch begin t = a; if (en) q = t; end assign y = {4'd0, q};",
         "reg [3:0] q; always @* if (en) q = a; always @* y = {4'd0, q};", PASS,
         "reg [3:0] q; always @* if (en) q = b; always @* y = {4'd0, q};", FAIL),
+    "latch-reads-later-set-in-local": (
+        "logic [3:0] q; always_latch if (en) begin automatic logic [3:0] old = q; q = b;\n"
+        "y = {4'd0, old}; end",
+        None, None, "always @* if (en) y = {4'd0, b};", SKIP),
+    "latch-reads-later-set-in-function-local": (
+        "logic [3:0] q; function automatic void f(input [3:0] x); logic [3:0] old = q; q = x;\n"
+        "y = {4'd0, old}; endfunction always_latch if (en) f(b);",
+        None, None, "always @* if (en) y = {4'd0, b};", SKIP),
+    "latch-reads-output-argument": (
+        "logic [3:0] q; function automatic void f(input [3:0] x, output [3:0] o);\n"
+        "y = {4'd0, q}; o = x; endfunction always_latch if (en) f(b, q);",
+        None, None, "always @* if (en) y = {4'd0, b};", SKIP),
+    "output-argument-then-read": (
+        "logic [3:0] q; function automatic void f(input [3:0] x, output [3:0] o); o = x;\n"
+        "endfunction always_comb begin automatic logic [3:0] n = ~a; f(n, q); y = {4'd0, q}; end",
+        "always @* y = {4'd0, ~a};", PASS, "always @* y = {4'd0, a};", FAIL),
+    "hidden-read-in-function-local": (
+        "function automatic [3:0] f(input [3:0] x); logic [3:0] k = b; return x ^ k; endfunction\n"
+        "assign y = {4'd0, f(a)};",
+        None, None, "always @* y = {4'd0, a ^ b};", SKIP),
+    "local-initialiser-sets-a-signal": (
+        "logic [3:0] q = 0; function automatic logic [3:0] g(input [3:0] x); q = x; return ~x;\n"
+        "endfunction function automatic logic [3:0] h(input [3:0] x); return x ^ q; endfunction\n"
+        "logic [3:0] r = 0; always_ff @(posedge clk) begin automatic logic [3:0] n = g(b); r <= n;\n"
+        "end assign y = {r, h(a)};",
+        None, None, "reg [3:0] q = 0, r = 0; always @(posedge clk) begin q <= b; r <= ~b; end\n"
+        "always @* y = {r, a ^ q};", SKIP),
+    "hidden-task-read-of-another-part": (
+        "logic [3:0] t; task automatic add(input [3:0] p, output [3:0] o); o = p + b; endtask\n"
+        "always_comb begin add(a, t); y = {3'd0, b[0], t}; end",
+        None, None, "wire [3:0] t = a + b; always @* y = {3'd0, b[0], t};", SKIP),
+    "hidden-read-beside-dead-branch": (
+        "parameter P = 5; function automatic [3:0] f(input [3:0] x); return x ^ b; endfunction\n"
+        "always @* if (P == 5) y = {4'd0, f(a)}; else y = {4'd0, b};",
+        None, None, "always @* y = {4'd0, a ^ b};", SKIP),
+    "hidden-read-beside-dead-operand": (
+        "parameter P = 5; function automatic [3:0] f(input [3:0] x); return x ^ b; endfunction\n"
+        "assign y = {4'd0, P == 5 ? f(a) : b};",
+        None, None, "always @* y = {4'd0, a ^ b};", SKIP),
+    "hidden-task-read-beside-dead-branch": (
+        "parameter P = 5; logic [3:0] t; task automatic add(input [3:0] p, output [3:0] o);\n"
+        "o = p + b; endtask always_comb if (P == 5) begin add(a, t); y = {4'd0, t}; end\n"
+        "else begin t = 0; y = {4'd0, b}; end",
+        None, None, "reg [3:0] t; always @* begin t = a + b; y = {4'd0, t}; end", SKIP),
+    "list-never-changes": (
+        "logic [3:0] t = 3, k = 2; always @(k) t = k; assign y = {4'd0, t};",
+        None, None, "wire [7:0] y; assign y = 8'd2;", SKIP),
+    "port-of-two-signals": (
+        "s u (.i(b), .j(a), .o(y)); endmodule\n"
+        "module s (input .i({p, q}), input logic [3:0] j, output logic [7:0] o);\n"
+        "logic [1:0] p, q; always @(j) o = {j, p, q};",
+        None, None, "always @* y = {a, b};", SKIP),
+    "static-read-in-initialiser": (
+        "function int f(input int i); int c; automatic int d = c; c = i; return d; endfunction\n"
+        "always_ff @(posedge clk) y <= f(6);",
+        None, None, "always @(posedge clk) y <= 0;", SKIP),
     "early-read-quoted-name": (
         "logic [3:0] \\t\"x ; always_comb begin y = {4'd0, \\t\"x }; \\t\"x = a; end",
         None, None, "always @* y = {4'd0, a};", SKIP),
@@ -346,6 +402,12 @@ MEM = ("reg [7:0] m [0:3]; reg k; initial begin y = 0; k = 0; end\n"
        "%s case (a[1:0]) 0: k <= 1; 1: k <= %s; default: k <= en; endcase if (k) y <= 1; end")
 DEFAULT_X = ("initial y = 0; always @(posedge clk) if (rst) y <= 0; else\n"
              "%s case (y[1:0]) 0: y <= b; 1: y <= %s; 2: y <= 3; default: y <= 8'bx; endcase")
+RESET_MEM = ("reg [3:0] f [0:3]; integer k; assign y = {4'd0, f[b[1:0]]};\n"
+             "always @(posedge clk or posedge rst) if (rst) for (k = 0; k < 4; k = k + 1) f[k] <= 0;\n"
+             "else if (en) f[%s] <= %s;")
+SIGNED_INDEX = ("reg [3:0] f [0:7]; integer k; initial for (k = 0; k < 8; k = k + 1) f[k] = 0;\n"
+                "assign y = {4'd0, f[a[2:0]]}; %s\nalways @(posedge clk) if (en) %s f[%s] <= a;")
+UNSIGNED_INDEX = SIGNED_INDEX % ("", "", "b[2:0]")
 FIFO = ("reg [3:0] m [0:5]; reg [2:0] w = 0, r = 0;\n"
         "always @(posedge clk) begin if (en) begin m[w] <= a; w <= w == 5 ? 0 : w + 1; end\n"
         "if (b[0]) r <= r == 5 ? 0 : r + 1; end\nalways @* y = {4'd0, m[r]%s};")
@@ -361,6 +423,48 @@ LATE_Q = ("reg [4:0] n = 0; reg [7:0] q = 0; assign y = q;\n"
           "always @(posedge clk) begin n <= n + 1; q <= %s; end")
 VIEWS = "`ifdef SYNTHESIS\nalways @* y = a;\n`else\nalways @* y = b;\n`endif"
 OTHER = {
+    # q, n and t are one signal in the golden, so each reads another one's pair.
+    "aliases-hide-a-register": (
+        "reg [3:0] q = 0; wire [3:0] n, t; always @(posedge clk) q <= b;\n"
+        "assign n = q; assign t = n; assign y = {4'd0, t};",
+        "reg [3:0] q = 0; wire [3:0] n, t; always @(posedge clk) q <= b;\n"
+        "assign n = q | (q & b); assign t = n | (n & b); assign y = {4'd0, t};", PASS,
+        "reg [3:0] q = 0; wire [3:0] n, t; always @(posedge clk) q <= a;\n"
+        "assign n = q | (q & b); assign t = n | (n & b); assign y = {4'd0, t};", FAIL),
+    "alias-of-an-undriven-name": (
+        "reg [3:0] q = 0; wire [3:0] n, t; always @(posedge clk) q <= b;\n"
+        "assign n = q; assign t = n; assign y = {4'd0, t};",
+        "reg [3:0] q = 0; wire [3:0] n, t; always @(posedge clk) q <= b; assign y = {4'd0, q};",
+        PASS,
+        "reg [3:0] q = 0; wire [3:0] n, t; always @(posedge clk) q <= b;\n"
+        "assign t = q & a; assign y = {4'd0, t};", FAIL),
+    "register-array-index-too-wide": (
+        RESET_MEM % ("a", "b"), None, None, RESET_MEM % ("a[1:0]", "b"), SKIP),
+    "register-array-read-too-wide": (
+        RESET_MEM.replace("b[1:0]", "b") % ("a[1:0]", "b"), None, None,
+        RESET_MEM % ("a[1:0]", "b"), SKIP),
+    "register-array-index-fits": (
+        RESET_MEM % ("a[1:0]", "b"), RESET_MEM % ("{a[1], a[0]}", "b"), PASS,
+        RESET_MEM % ("a[1:0]", "~b"), FAIL),
+    "signed-array-index": (
+        SIGNED_INDEX % ("wire signed [2:0] i = b[2:0];", "", "i"), None, None, UNSIGNED_INDEX, SKIP),
+    "signed-array-index-extended": (
+        SIGNED_INDEX % ("wire signed [1:0] i = b[1:0];", "", "i"), None, None,
+        SIGNED_INDEX % ("", "", "{b[1], b[1:0]}"), SKIP),
+    "signed-array-index-cast": (
+        SIGNED_INDEX % ("", "", "$signed(b[2:0])"), None, None, UNSIGNED_INDEX, SKIP),
+    "signed-array-index-variable": (
+        SIGNED_INDEX % ("reg signed [2:0] i;", "begin i = b[2:0]; if (en)", "i") + " end",
+        None, None, UNSIGNED_INDEX, SKIP),
+    "signed-array-index-function": (
+        SIGNED_INDEX % ("function signed [2:0] g(input [2:0] v); g = v; endfunction", "", "g(b[2:0])"),
+        None, None, UNSIGNED_INDEX, SKIP),
+    "signed-array-index-arithmetic": (
+        SIGNED_INDEX % ("wire signed [2:0] i = b[2:0];", "", "(en ? i : -i) + 3'sd1"), None, None,
+        SIGNED_INDEX % ("", "", "b[2:0] + 3'd1"), SKIP),
+    "signed-array-index-wide-enough": (
+        SIGNED_INDEX % ("wire signed [3:0] i = b;", "", "i"),
+        SIGNED_INDEX % ("", "if (!b[3])", "b[2:0]"), PASS, UNSIGNED_INDEX, FAIL),
     "constant-logic-driver": (
         "assign y = {7'd0, en};", None, None,
         "reg t; always @(en) t = en; always @(rst) t = rst & 1'b0; assign y = {7'd0, t};", SKIP),

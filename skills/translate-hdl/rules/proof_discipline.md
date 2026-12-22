@@ -77,12 +77,18 @@ divergence into a silent one. Identify and match across sides:
 - A comparison with a constant that holds `x` (`a == 4'b1x01`) SKIPs: it is x in
   simulation, and the solver would take the x for a 0.
 - A memory written on several clocks SKIPs: Yosys cannot build it.
+- A Verilog memory that Yosys turns into registers (one with an async reset, for
+  example) SKIPs if an index has more bits than it needs: Yosys cuts the index, so a
+  write past the end would hit another word. Write `m[a[1:0]]` on a copy.
+- A Verilog memory with a signed index SKIPs if a negative one, read as unsigned, is
+  the number of a real word: simulation ignores that write, the netlist does not. Use
+  an unsigned index, or a signed one with a bit to spare (an `integer` is fine).
 - `x` in a Verilog `case` item SKIPs on Yosys 0.63, which takes it as a wildcard.
 - **Verilog that simulates differently from its synthesis** is compared as
   synthesised: an incomplete sensitivity list, a signal read before the same
   combinational block assigns it, a function called in an `assign` that reads a
-  signal it is not given, an `always @*` that reads nothing (`always @* y = 1;` never
-  runs, so `y` stays x: use `assign`), code under `translate_off`. L2b likewise checks
+  signal it is not given, an `always @*` that reads nothing that changes (`always @* y = 1;`
+  never runs, so `y` stays x: use `assign`), code under `translate_off`. L2b likewise checks
   an assertion ahead of the assignment with the value assigned later. L2 can PASS while
   simulation differs, so run L3 too. In SystemVerilog the first four SKIP.
 - **`SYNTHESIS`**: Yosys defines it, simulators do not. If the sources ask for it, L2
