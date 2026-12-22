@@ -89,6 +89,7 @@ unproven and say so.
 | Refused | Write instead |
 | --- | --- |
 | `$readmemh`, `$sreadmemh`, `$sformat`, `$swrite`, `$random`, ... | an array or string literal: `initial rom = '{8'h11, 8'h22, ...};` |
+| `case`, or a condition that could be x, in an `initial` block or a function it calls | `if ... else` on parameters or 2-state variables (`int`, `bit`) |
 | `fork` in an `initial` block | `begin ... end`, or a declaration initialiser |
 | `@(...)`, `wait` or `#` inside a statement or `initial` | a counter or extra registers |
 | an assignment in an assertion's action block | an `if` beside the assertion |
@@ -96,9 +97,14 @@ unproven and say so.
 | `repeat`, `do ... while`, `disable`, `force` | a `for` or `while` loop, `break`, an `if` |
 | `iff` in an event control, `edge` | an enable inside the block |
 | `wand`, `wor`, `tri0`, `tri1`, `supply0`, `supply1`, drive strengths | the logic they stand for |
-| DPI imports, array and enum methods, classes | RTL functions |
+| DPI imports, array and enum methods, classes, `$rose`, `$fell`, `$stable`, `$changed`, `$sampled` | RTL functions |
+| `$info` and similar outside a procedural block | an `initial` block |
 
 `#` delays on a continuous assignment, and `q <= #1 d` in a clocked block, are
 accepted and ignored, as in Verilog. `$display` and similar are ignored.
+A combinational loop in either side's SystemVerilog fails instead of being proven.
+In a Verilog translation, do not read a held value in the block that holds it
+(`if (en) t = d; y = t;`): Yosys gives `y` a wrong value there and L2's verdict
+cannot be trusted. Move the read to its own `always @*` or `assign`.
 To support another construct, add it to `sv_ast.py` with a test that proves a
 right translation and refutes a wrong one.

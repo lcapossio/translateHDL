@@ -80,7 +80,8 @@ def _run_cocotb(root: Path, side: dict, bench: Path, build_dir: Path,
         "--sources", *sources,
     ]
     print("+ " + " ".join(cmd), flush=True)
-    proc = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, cwd=str(root), capture_output=True, check=False,
+                          encoding="utf-8", errors="replace")
     sys.stdout.write(proc.stdout)
     sys.stderr.write(proc.stderr)
     if proc.returncode == 77:

@@ -1393,6 +1393,19 @@ REFUSED = {
     "conditional-side-effect": "logic [7:0] c = 0;\n"
                                "function logic f(); c = c + 1; return 1; endfunction\n"
                                + SV_FF + "begin y <= a[0] ? f() : c; end",
+    "elaboration-info": '$info("x");\n' + SV_FF + "y <= a;",
+    "sampled": SV_FF + "y <= $sampled(a);",
+    # Wrong only on newer slang: it runs every matching arm, and takes x as true.
+    "initial-case": "logic [7:0] s; initial case (2) 2: s = 6; default: s = 1; endcase\n"
+                    "always @(posedge clk) y <= s;",
+    "initial-case-in-task": "logic [7:0] s; task t(); case (2) 2: s = 6; default: s = 1; endcase\n"
+                            "endtask initial t();\nalways @(posedge clk) y <= s;",
+    "initial-if-x": "logic [7:0] s, u; initial begin s = 1; if (u) s = 6; end\n"
+                    "always @(posedge clk) y <= s;",
+    "initial-while-x": "logic [7:0] s, u; initial begin s = 1; while (u) begin s = 6; u = 0; end\n"
+                       "end always @(posedge clk) y <= s;",
+    "initial-divide-by-zero": "logic [7:0] s; int u; initial begin s = 1; if (1 / u) s = 6; end\n"
+                              "always @(posedge clk) y <= s;",
     "force": "logic w; assign w = a[0]; initial force w = 1;\n" + SV_FF + "y <= w;",
     "supply": "supply1 w;\n" + SV_FF + "y <= w;",
     "strength": "wire w; assign (weak1, strong0) w = a[0]; assign w = a[1];\n" + SV_FF + "y <= w;",
@@ -1438,7 +1451,31 @@ PROVEN = {
              "y <= !(a[0] & a[1]);", "y <= !(a[0] | a[1]);"),
     "past": (SV_FF + "y <= $past(a);", "begin y <= c; c <= a; end", "y <= a;"),
     "clock-to-output-delay": (SV_FF + "y <= #1 a;", "y <= a;", "y <= ~a;"),
-    "display": (SV_FF + 'begin $display("%d", a); y <= a; end', "y <= a;", "y <= ~a;"),
+    "casex": (SV_FF + "casex (a) 2'b1x: y <= 1; default: y <= 0; endcase",
+              "y <= a[1];", "y <= a[0];"),
+    "structure-pattern": ("typedef struct packed {logic [3:0] p, q;} s_t; s_t s;\n"
+                          "always_comb s = '{q: 1, p: a}; " + SV_FF + "y <= s;",
+                          "y <= {2'b0, a, 4'd1};", "y <= {4'd1, 2'b0, a};"),
+    "array-pattern": ("logic [3:0] s [2]; always_comb s = '{a, 1}; " + SV_FF + "y <= {s[0], s[1]};",
+                      "y <= {2'b0, a, 4'd1};", "y <= {4'd1, 2'b0, a};"),
+    "replicated-pattern": ("logic [3:0] s [2]; always_comb s = '{2{a}}; " + SV_FF
+                           + "y <= {s[0], s[1]};", "y <= {2'b0, a, 2'b0, a};", "y <= a;"),
+    "bits-of-type": ("typedef logic [4:0] t_t; " + SV_FF + "y <= $bits(t_t);", "y <= 5;", "y <= 4;"),
+    "initial-memory-loop": ("logic [7:0] r [4]; initial for (int i = 0; i < 4; i++) r[i] = 8'(i * 3);\n"
+                            + SV_FF + "y <= r[a];", "y <= a * 3;", "y <= a * 2;"),
+    "initial-integer-loop": ("logic [7:0] r [4]; integer i; initial for (i = 0; i < 4; i = i + 1)\n"
+                             "r[i] = i + 3; " + SV_FF + "y <= r[a];", "y <= a + 3;", "y <= a;"),
+    "initial-sequence": ("logic [7:0] s, t; initial begin t = 4; s = t; t = 9; s = s + 1; end\n"
+                         "always @(posedge clk) y <= s;", "y <= 5;", "y <= 10;"),
+    "initial-if": ("localparam P = 2; logic [7:0] s; initial begin s = 0;\n"
+                   "for (int i = 0; i < 9; i++) begin if (i == 1) continue; if (i == 4) break;\n"
+                   "s += i; end if (P == 1) s = 0; else s = s + 1; end\n"
+                   "always @(posedge clk) y <= s;", "y <= 6;", "y <= 7;"),
+    "initial-constant-function": (
+        "function automatic logic [7:0] f(input int q); logic [7:0] r;\n"
+        "case (q) 2: r = 6; default: r = 1; endcase return r; endfunction\n"
+        "logic [7:0] s, t = f(2); initial s = f(2);\n"
+        "always @(posedge clk) y <= s + t;", "y <= 12;", "y <= 2;"),
     "module-level-assertion": ("p: assert property (@(posedge clk) a[0] |-> a[1]);\n"
                                "assert property (@(posedge clk) a[0]);\n" + SV_FF + "y <= a;",
                                "y <= a;", "y <= ~a;"),
@@ -1456,10 +1493,24 @@ def test_sv_accepted_construct_is_proven_and_refuted(tmp_path, name):
     good = _run(formal_equiv.prove, _sv_manifest(tmp_path, golden,
                                                  ("c.v", head + right + " endmodule\n")))
     assert good in ((PASS, BOUNDED) if "c" in re.findall(r"\w+", right) else (PASS,))
-    bad = _run(formal_equiv.prove, _sv_manifest(tmp_path, golden,
-                                                ("c.v", head + wrong + " endmodule\n")))
-    # Yosys stops on a $print cell once a proof does not close, in Verilog too.
-    assert bad == (SKIP if name == "display" else FAIL)
+    assert _run(formal_equiv.prove, _sv_manifest(
+        tmp_path, golden, ("c.v", head + wrong + " endmodule\n"))) == FAIL
+
+
+@needs_slang
+def test_sv_display_does_not_stop_a_proof(tmp_path):
+    golden = ("g.sv", SV_HEAD + SV_FF + 'begin $display("%d", a); y <= a; end endmodule\n')
+    assert _run(formal_equiv.prove, _sv_manifest(
+        tmp_path, golden, ("c.v", V_HEAD + "always @(posedge clk) y <= a; endmodule\n"))) == PASS
+
+
+@pytest.mark.skipif(not have("yosys"), reason="needs yosys")
+@pytest.mark.xfail(strict=True, reason="Yosys stops on a $print cell once a proof does not close")
+def test_display_does_not_stop_a_refutation(tmp_path):
+    body = "always @(posedge clk) begin %s y <= %sa; end endmodule\n"
+    man = _sv_manifest(tmp_path, ("g.v", V_HEAD + body % ('$display("%d", a);', "")),
+                       ("c.v", V_HEAD + body % ("", "~")))
+    assert _run(formal_equiv.prove, man) == FAIL
 
 
 HELD = {        # body with {} where the two candidates differ: held, or not
@@ -1491,6 +1542,49 @@ def test_sv_held_value_is_a_latch(tmp_path, name):
     assert _run(lint.lint, right) == PASS
     assert _run(formal_equiv.prove, right) == PASS
     assert _run(formal_equiv.prove, _sv_manifest(tmp_path, golden, verilog(not_held))) == FAIL
+
+
+READ_BACK = ("module m (input en, input [1:0] a, output reg y); reg t;\n"
+             "always @* begin if (en) t = a[0]; y = t; end endmodule\n")
+NOT_HELD = "module m (input en, input [1:0] a, output y); assign y = %sa[0]; endmodule\n"
+
+
+@needs_slang
+def test_sv_held_value_read_back_in_its_own_block(tmp_path):
+    golden = ("g.sv", READ_BACK.replace("reg", "logic").replace("always @*", "always_comb"))
+    split = READ_BACK.replace("begin if", "if").replace("y = t; end", "always @* y = t;")
+    assert _run(formal_equiv.prove, _sv_manifest(tmp_path, golden, ("c.v", split))) == PASS
+    for wrong in (NOT_HELD % "", NOT_HELD % "en & "):
+        assert _run(formal_equiv.prove, _sv_manifest(tmp_path, golden, ("c.v", wrong))) == FAIL
+
+
+@pytest.mark.skipif(not have("yosys"), reason="needs yosys")
+@pytest.mark.xfail(strict=True, reason="Yosys' proc_dlatch gives a reader inside the block the "
+                                       "new value where the latch holds the old one")
+def test_verilog_held_value_read_back_in_its_own_block(tmp_path):
+    man = _sv_manifest(tmp_path, ("g.v", READ_BACK), ("c.v", NOT_HELD % ""))
+    assert _run(formal_equiv.prove, man) == FAIL
+
+
+@needs_slang
+def test_sv_held_value_the_rewrite_misses_is_never_a_proof(tmp_path, monkeypatch):
+    src = ("g.sv", SV_HEAD + HELD["case"][0].format("") + "\nendmodule\n")
+    monkeypatch.setattr(languages, "_latch_held_values", lambda text: text)
+    res = formal_equiv.prove(_sv_manifest(tmp_path, src, src))
+    assert res.status == FAIL
+    assert "combinational loop" in res.items[0][2]
+
+
+def test_sv_held_value_must_not_be_read_outside_its_latch():
+    proc = ["  process $p", "    assign $r \\a", "    sync always", "      update $h $r", "  end"]
+    held = {"$r": "$h"}
+    languages._check_held(["  wire $r", *proc], held)
+    for left in ("    connect \\A $r", "  connect \\y { $r \\b }", "    assign \\y $r [1:0]",
+                 "      update \\y $r", "    switch $r"):
+        with pytest.raises(RuntimeError, match="held value"):
+            languages._check_held([*proc, "  process $q", left], held)
+    with pytest.raises(RuntimeError, match="writers"):
+        languages._check_held([*proc, "  process $q", "    assign $r \\b"], held)
 
 
 @needs_slang

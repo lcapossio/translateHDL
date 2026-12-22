@@ -23,12 +23,12 @@ _PLAIN = frozenset("""
     Root CompilationUnit Package Instance InstanceArray InstanceBody
     GenerateBlockArray StatementBlock Port InterfacePort Modport ModportPort
     NetType WildcardImport ExplicitImport EmptyMember TransparentMember Iterator
-    FormalArgument ElabSystemTask
+    FormalArgument
     NamedValue HierarchicalValue IntegerLiteral UnbasedUnsizedIntegerLiteral
-    StringLiteral RealLiteral UnaryOp BinaryOp Concatenation Replication Conversion
+    StringLiteral UnaryOp BinaryOp Concatenation Replication Conversion
     ElementSelect RangeSelect MemberAccess Inside ValueRange Streaming
     SimpleAssignmentPattern StructuredAssignmentPattern ReplicatedAssignmentPattern
-    EmptyArgument LValueReference DataType ArbitrarySymbol
+    EmptyArgument LValueReference DataType
 """.split())
 
 # Constant or declaration only: slang evaluates them itself. A subroutine is
@@ -86,7 +86,7 @@ _GATES = {"and", "nand", "or", "nor", "xor", "xnor", "buf", "not"}
 _FUNCTIONS = set("""
     $signed $unsigned $clog2 $bits $size $left $right $low $high $increment
     $dimensions $unpacked_dimensions $countones $onehot $onehot0
-    $past $rose $fell $stable $changed $sampled
+    $past
 """.split())
 # No effect on the design: dropping them is right as long as their arguments
 # have none either.
@@ -96,6 +96,7 @@ _TASKS = set("""
     $dumpfile $dumpvars $timeformat
 """.split())
 _INCREMENTS = {"Preincrement", "Predecrement", "Postincrement", "Postdecrement"}
+_TWO_STATE = re.compile(r"(?:bit|byte|shortint|int|longint)\b")
 _SHORT_CIRCUIT = {"LogicalAnd", "LogicalOr", "LogicalImplication"}
 
 
@@ -142,7 +143,8 @@ class _Checker:
     def __init__(self, root: dict):
         self.subs = {n["addr"]: n for n in _nodes(root)
                      if n.get("kind") == "Subroutine" and "addr" in n}
-        self.checked: set[int] = set()
+        self.checked: set[tuple[int, bool]] = set()
+        self.initial = False        # inside code that sets power-on values
         self.impure: dict[int, bool] = {}
         self.where = "the design"
 
@@ -198,6 +200,62 @@ class _Checker:
                 self.refuse(f"an assignment or side effect inside {what}")
             if n.get("kind") in ("Return", "Break", "Continue", "Timed", "Wait"):
                 self.refuse(f"control flow inside {what}")
+
+    # --- power-on values ----------------------------------------------------
+    # Newer slang runs every matching arm of a `case`, not the first, and takes
+    # an `if` or `while` whose condition is x. Simulation does neither.
+    def at_start(self, node) -> None:
+        """Visit code that runs once, before the first clock."""
+        outer, self.initial = self.initial, True
+        self.visit(node)
+        self.initial = outer
+
+    def known(self, node) -> None:
+        """Refuse a condition that might be x."""
+        if isinstance(node, list):
+            for val in node:
+                self.known(val)
+            return
+        if not isinstance(node, dict):
+            return
+        kind, const = node.get("kind"), node.get("constant")
+        if const is not None:
+            if re.search(r"[xz?]", str(const), re.IGNORECASE):
+                self.refuse("a condition that is x in an initial block")
+            return
+        if kind in ("NamedValue", "HierarchicalValue", "ElementSelect", "RangeSelect",
+                    "MemberAccess"):
+            if _TWO_STATE.match(_name(node.get("type")) if re.match(r"\d+ ", str(node.get("type")))
+                                else str(node.get("type"))):
+                return
+        elif kind in ("BinaryOp", "UnaryOp", "Conversion", None) \
+                and node.get("op") not in ("Divide", "Mod"):
+            self.known(list(node.values()))
+            return
+        self.refuse("a condition that could be x (not of a 2-state type such as `int`) "
+                    "in an initial block")
+
+    def on_Case(self, node, clocked):
+        if self.initial:
+            self.refuse("a `case` in an initial block or initialiser")
+        self.children(node, clocked)
+
+    def on_Conditional(self, node, clocked):
+        if self.initial:
+            self.known(node.get("conditions"))
+        self.children(node, clocked)
+
+    def on_WhileLoop(self, node, clocked):
+        if self.initial:
+            self.known(node.get("cond"))
+        self.children(node, clocked)
+
+    def on_Variable(self, node, clocked):
+        if node.get("lifetime") == "Static":
+            self.at_start(node.get("initializer"))
+            self.children(node, clocked, ("initializer",))
+        else:
+            self.children(node, clocked)
 
     # --- walk ---------------------------------------------------------------
     def visit(self, node, clocked: bool = False) -> None:
@@ -280,7 +338,9 @@ class _Checker:
                     or set(body) != {"kind", "timing", "stmt"}:
                 self.refuse("an `always` without an event control at its head")
             self.visit(body["stmt"], self.sensitivity(body["timing"]))
-        elif proc in ("AlwaysComb", "AlwaysLatch", "Initial"):
+        elif proc == "Initial":
+            self.at_start(body)
+        elif proc in ("AlwaysComb", "AlwaysLatch"):
             self.visit(body)
         else:
             self.refuse(f"procedure `{proc}`")
@@ -310,6 +370,8 @@ class _Checker:
     def on_ConditionalOp(self, node, clocked):
         for side in ("left", "right"):
             self.no_effects(node.get(side), "a branch of ?:")
+        if self.initial and node.get("constant") is None:
+            self.known(node.get("conditions"))
         self.children(node, clocked)
 
     def on_ImmediateAssertion(self, node, clocked):
@@ -328,15 +390,18 @@ class _Checker:
             addr = _addr(name)
             if addr not in self.subs:
                 self.refuse(f"a call to `{_name(name)}`")
-            if addr not in self.checked:
-                self.checked.add(addr)
+            # slang evaluates a constant call itself, correctly.
+            initial = self.initial and node.get("constant") is None
+            if (addr, initial) not in self.checked:
+                self.checked.add((addr, initial))
+                outer, self.initial = self.initial, initial
                 sub, where = self.subs[addr], self.where
                 self.where = f"'{sub.get('name')}'"
                 extra = set(sub) - _SUBROUTINE_FIELDS
                 if extra:
                     self.refuse(f"a subroutine with {', '.join(sorted(extra))}")
                 self.children(sub, False)
-                self.where = where
+                self.where, self.initial = where, outer
         self.children(node, clocked)
 
 

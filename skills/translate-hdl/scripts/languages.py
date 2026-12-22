@@ -524,7 +524,18 @@ class SystemVerilog(Verilog):
         text = re.sub(r"(?m)^\s*attribute \\(?:full|parallel)_case\b.*\n", "", text)
         # newline: the RTLIL reader refuses CRLF.
         netlist.write_text(_latch_held_values(text), encoding="utf-8", newline="\n")
-        return [f"read_rtlil {rel}", f"hierarchy -check -top {top}"]
+        cmds = [f"read_rtlil {rel}", f"hierarchy -check -top {top}"]
+        # A loop left over is a held value the rewrite missed, or one in the
+        # design; the solver may settle it at any value.
+        _, out = run_output([tool("yosys"), "-"], root,
+                            input_text="\n".join([*cmds, "proc", "flatten", "check"]) + "\n")
+        if not re.search(r"(?m)^Found and reported \d+ problems", out):
+            raise RuntimeError(f"yosys could not check the netlist of '{top}' for loops: "
+                               f"{out[-300:]}")
+        loop = re.search(r"found logic loop in module .*", out)
+        if loop:
+            raise RuntimeError(f"combinational loop in '{top}': {loop.group(0)}")
+        return cmds
 
     def lint(self, root, sources, *, std="2017", include_dirs=None, top=None,
              params=None) -> None:
@@ -616,15 +627,38 @@ def _latch_module(module: str, index: int) -> str:
     # the latch, `proc` replaces the result's held arm by a constant.
     names = re.compile(r"(?<![^\s{}])(?:" + "|".join(re.escape(r) for r in held) + r")(?![^\s{}])")
     lines = []
+    own = {f"      update {wire} {res}" for res, wire in held.items()}
     for line in module.split("\n"):
-        m = re.match(r" +(?:wire |update )| +assign (?:\{.*?\}|\S+)(?: \[[\d:]+\])? ", line)
+        m = re.match(r" +(?:assign|update) (?:\{.*?\}|\S+)(?: \[[\d:]+\])? ", line)
         keep = m.end() if m else 0
-        if line.lstrip().startswith(("wire ", "update ")):
+        if line in own or line.startswith("  wire "):
             keep = len(line)
         lines.append(line[:keep] + names.sub(lambda r: held[r.group(0)], line[keep:]))
     head, *rest = lines
     wires = [f"  wire width {widths[res]} {wire}" for res, wire in held.items()]
+    _check_held(rest, held)
     return "\n".join([head, *wires, *rest])
+
+
+def _check_held(lines: list[str], held: dict[str, str]) -> None:
+    """Raise unless each held result is only declared, assigned by one process
+    and stored in its latch. A reader left on it would see a constant."""
+    for res, wire in held.items():
+        writers, proc = set(), None
+        for line in lines:
+            if line.startswith("  process "):
+                proc = line
+            words = re.sub(r"[{}]", " ", line).split()
+            if res not in words:
+                continue
+            if words[0] == "wire" or words == ["update", wire, res]:
+                continue
+            target = re.match(r" +assign (\{[^}]*\}|\S+)(.*)$", line)
+            if not target or res in re.sub(r"[{}]", " ", target.group(2)).split():
+                raise RuntimeError(f"cannot model a held value: {line.strip()}")
+            writers.add(proc)
+        if len(writers) != 1:
+            raise RuntimeError(f"cannot model a held value: {res} has {len(writers)} writers")
 
 
 def _run_slang(root: Path, cmds: list[str], what: str, *, supported_only: bool = False) -> str:
