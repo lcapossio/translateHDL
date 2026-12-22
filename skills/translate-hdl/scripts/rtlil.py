@@ -20,6 +20,8 @@ class Module:
     source: dict[str, str] = field(default_factory=dict)        # wire -> name in the source
     connects: list[tuple[str, str]] = field(default_factory=list)
     cells: list[tuple[str, dict[str, str]]] = field(default_factory=list)   # type, port -> signal
+    params: list[dict[str, str]] = field(default_factory=list)              # of each cell
+    memories: dict[str, int] = field(default_factory=dict)                  # words
     processes: list[list[str]] = field(default_factory=list)
 
     def bits(self, sig: str) -> list[tuple[str, int] | str]:
@@ -93,6 +95,13 @@ def modules(text: str) -> list[Module]:
         elif line.startswith("  cell "):
             cell = {}
             mod.cells.append((words[1], cell))
+            mod.params.append({})
+        elif line.startswith("    parameter ") and cell is not None:
+            *_, name, value = line.split(None, 3 if words[1] in ("signed", "real") else 2)
+            mod.params[-1][name.lstrip("\\")] = value
+        elif line.startswith("  memory "):
+            mod.memories[words[-1].lstrip("\\")] = (
+                int(words[words.index("size") + 1]) if "size" in words else 1)
         elif line.startswith("    connect ") and cell is not None:
             _, port, sig = line.split(None, 2)
             cell[port.lstrip("\\")] = sig

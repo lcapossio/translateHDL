@@ -138,7 +138,103 @@ SV = {
         "input logic [3:0] a, output logic [7:0] y);\n"
         "T s; always_ff @(posedge clk) if (en) s.p <= a;\nassign y = {4'd0, s.p};",
         None, None, "reg [3:0] p = 0; always @(posedge clk) if (en) p <= a; always @* y = p;", SKIP),
+    "modport-expression": (
+        "logic [3:0] d; assign y = {4'd0, d}; bus i(); s u(i.p); always_comb i.t = a;\n"
+        "assign d = i.t; endmodule\ninterface bus; logic [3:0] t; modport p(input .q(t[3:0]));\n"
+        "endinterface\nmodule s(bus.p i);",
+        None, None, "always @* y = {4'd0, b};", SKIP),
+    "hidden-read-other-bit": (
+        "function automatic f(input x); return x ^ b[1]; endfunction\n"
+        "assign y = {7'd0, f(b[0])};", None, None, "always @* y = {7'd0, b[0] ^ b[1]};", SKIP),
+    "hidden-read-other-word": (
+        "logic [3:0] m [2]; assign m[0] = a; assign m[1] = b;\n"
+        "function automatic [3:0] f(input [3:0] x); return x ^ m[1]; endfunction\n"
+        "assign y = {4'd0, f(m[0])};", None, None, "always @* y = {4'd0, a ^ b};", SKIP),
+    "comb-latch-start-value": (
+        "logic [3:0] q = 9; always_comb if (en) q = b; assign y = {4'd0, q};",
+        "reg [3:0] q = 9; always @* if (en) q = b; always @* y = q;", SKIP,
+        "reg [3:0] q = 0; always @* if (en) q = b; always @* y = q;", SKIP),
+    "compound-index-effect": (
+        "logic [3:0] m [4]; int j; always_comb begin j = 0; m[0] = a; m[1] = b; m[2] = 0; m[3] = 0;\n"
+        "m[j++] += 3; y = {j[3:0], m[0]}; end",
+        None, None, "always @* begin y = 0; y[3:0] = a + 3; y[7:4] = 2; end", SKIP),
+    "increment-index-effect": (
+        "logic [3:0] m [4]; int j; always_comb begin j = 0; m[0] = a; m[1] = b; m[2] = 0; m[3] = 0;\n"
+        "m[j++]++; y = {j[3:0], m[0]}; end",
+        None, None, "always @* begin y = 0; y[3:0] = a + 1; y[7:4] = 2; end", SKIP),
+    "case-item-effect": (
+        "int j; always_comb begin j = 0; case (a[1:0]) j++: y = 1; j++: y = 2; default: y = 3; endcase\n"
+        "y[7:4] = j[3:0]; end", None, None,
+        "always @* begin y = a[1:0] == 0 ? 1 : a[1:0] == 1 ? 2 : 3; y[7:4] = 2; end", SKIP),
+    "x-to-two-state": (
+        "int t; always_comb t = en ? 32'(a) : 'x; assign y = t[7:0];",
+        None, None, "always @* y = a;", SKIP),
+    "division-to-two-state": (
+        "int t; always_comb t = a / b; assign y = t[7:0];",
+        None, None, "always @* y = b == 0 ? 255 : a / b;", SKIP),
+    "index-to-two-state": (
+        "bit t; always_comb t = a[b[2:0]]; assign y = {7'd0, t};",
+        None, None, "always @* y = b[2] ? 1 : a[b[1:0]];", SKIP),
+    "x-to-two-state-far": (
+        "logic [3:0] t; function automatic logic [3:0] f(input logic [3:0] v); return v; endfunction\n"
+        "always_comb t = en ? a : 4'bx; bit [3:0] u; always_comb u = f(t); assign y = {4'd0, u};",
+        None, None, "always @* y = a;", SKIP),
+    "outside-two-state-array": (
+        "bit [3:0] m [3]; assign m[0] = a; assign m[1] = b; assign m[2] = 4'd1;\n"
+        "assign y = {4'd0, m[a[1:0]]};", None, None,
+        "always @* case (a[1:0]) 0: y = a; 1: y = b; 2: y = 1; default: y = 7; endcase", SKIP),
+    "meaningful-attribute": (
+        "(* init = 4'd5 *) logic [3:0] q; always_ff @(posedge clk) if (en) q <= a;\n"
+        "assign y = {4'd0, q};",
+        None, None, "reg [3:0] q = 5; always @(posedge clk) if (en) q <= a; always @* y = q;", SKIP),
     # What the checks above must leave alone.
+    "modport-renamed": (
+        "bus i(); s u(i.p); always_comb i.t = a; assign y = {4'd0, i.r}; endmodule\n"
+        "interface bus; logic [3:0] t, r; modport p(input .q(t), output r); endinterface\n"
+        "module s(bus.p i); assign i.r = ~i.q;",
+        "always @* y = {4'd0, ~a};", PASS, "always @* y = {4'd0, a};", FAIL),
+    "hidden-read-covered": (
+        "function automatic f(input x); return x ^ b[1]; endfunction\n"
+        "assign y = {6'd0, b[1], f(b[0])};", "always @* y = {6'd0, b[1], b[0] ^ b[1]};", PASS,
+        "always @* y = {6'd0, b[1], b[0]};", FAIL),
+    "comb-latch-from-zero": (
+        "logic [3:0] q = 0; always_comb if (en) q = b; assign y = {4'd0, q};",
+        "reg [3:0] q = 0; always @* if (en) q = b; always @* y = q;", PASS,
+        "reg [3:0] q = 0; always @* if (en) q = a; always @* y = q;", FAIL),
+    "nested-latch": (
+        "logic [3:0] q; always_comb if (en) begin if (rst) q = a; else if (a[0]) q[1:0] = b[1:0]; end\n"
+        "assign y = {4'd0, q};",
+        "reg [3:0] q; always @* if (en) begin if (rst) q = a; else if (a[0]) q[1:0] = b[1:0]; end\n"
+        "always @* y = q;", PASS,
+        "reg [3:0] q; always @* if (en) begin if (rst) q = a; else if (a[0]) q[1:0] = b[2:1]; end\n"
+        "always @* y = q;", FAIL),
+    "nested-case-latch": (
+        "logic [3:0] q; always_latch case (a[1:0]) 0: case (b[1:0]) 1: q[3:2] = b[3:2]; 2: q = 7;\n"
+        "endcase 3: q = b; endcase\nassign y = {4'd0, q};",
+        "reg [3:0] q; always @* case (a[1:0]) 0: case (b[1:0]) 1: q[3:2] = b[3:2]; 2: q = 7;\n"
+        "endcase 3: q = b; endcase\nalways @* y = q;", PASS,
+        "reg [3:0] q; always @* case (a[1:0]) 0: case (b[1:0]) 1: q[3:2] = b[3:2]; 2: q = 6;\n"
+        "endcase 3: q = b; endcase\nalways @* y = q;", FAIL),
+    "partly-written-latch": (
+        "logic [3:0] q; always_latch if (en) q[rst] = a[0]; assign y = {6'd0, q[1:0]};",
+        "reg [3:0] q; always @* if (en) q[rst] = a[0]; assign y = {6'd0, q[1:0]};", BOUNDED,
+        "reg [3:0] q; always @* if (en) q[rst] = b[0]; assign y = {6'd0, q[1:0]};", FAIL),
+    "tool-attributes": (
+        "(* ram_style = \"block\", KEEP *) logic [3:0] m [4]; (* ASYNC_REG = \"TRUE\" *) logic [3:0] q;\n"
+        "always_ff @(posedge clk) begin if (en) m[a[1:0]] <= b; q <= m[a[3:2]]; end\n"
+        "assign y = {4'd0, q};",
+        "reg [3:0] m [0:3]; always @(posedge clk) begin if (en) m[a[1:0]] <= b; y <= m[a[3:2]]; end",
+        PASS, "reg [3:0] m [0:3];\n"
+        "always @(posedge clk) begin if (en) m[a[1:0]] <= a; y <= m[a[3:2]]; end", FAIL),
+    "static-local-in-condition": (
+        "function f(input [3:0] v); logic t; t = ^v; return t; endfunction\n"
+        "assign y = {7'd0, en ? f(a) : f(b)};",
+        "always @* y = {7'd0, en ? ^a : ^b};", PASS, "always @* y = {7'd0, en ? ^a : &b};", FAIL),
+    "two-state-in-range": (
+        "bit [3:0] m [4]; int n; always_comb begin n = 0; for (int i = 0; i < 4; i++) begin\n"
+        "m[i] = a ^ 4'(i); n += int'(a[i]); end end\nassign y = {n[3:0], m[b[1:0]]};",
+        "always @* begin y = 0; y[7:4] = a[0] + a[1] + a[2] + a[3]; y[3:0] = a ^ b[1:0]; end", PASS,
+        "always @* begin y = 0; y[7:4] = a[0] + a[1] + a[2]; y[3:0] = a ^ b[1:0]; end", FAIL),
     "generate-chain": (
         "logic [4:0] c; assign c[0] = en;\n"
         "for (genvar i = 0; i < 4; i++) begin : g always_comb c[i+1] = c[i] & a[i]; end\n"
@@ -222,10 +318,65 @@ y: out std_logic_vector(7 downto 0)); end;
 architecture r of m is begin y(7 downto 4) <= a;
 y(3 downto 0) <= b when en = '1' else "ZZZZ"; y(3 downto 0) <= "0000"; end;
 """
+LATE_X = ("reg [4:0] n = 0; always @(posedge clk) n <= n + 3'd1;\n"
+          "assign y = n == 5'd30 ? %s : {3'd0, n};")
+LATE_Q = ("reg [4:0] n = 0; reg [7:0] q = 0; assign y = q;\n"
+          "always @(posedge clk) begin n <= n + 1; q <= %s; end")
+VIEWS = "`ifdef SYNTHESIS\nalways @* y = a;\n`else\nalways @* y = b;\n`endif"
 OTHER = {
     "constant-logic-driver": (
         "assign y = {7'd0, en};", None, None,
         "reg t; always @(en) t = en; always @(rst) t = rst & 1'b0; assign y = {7'd0, t};", SKIP),
+    "divided-clock": (
+        "reg d = 0; reg [3:0] t = 0, q = 0; always @(posedge clk) begin d <= ~d; t <= a; end\n"
+        "always @(posedge d) q <= t; assign y = {4'd0, q};", None, None,
+        "reg d = 0; reg [3:0] t = 0, q = 0; always @(posedge clk) begin d <= ~d; t <= a; end\n"
+        "always @(posedge clk) if (!d) q <= t; assign y = {4'd0, q};", SKIP),
+    "clock-as-data": (
+        "reg [3:0] q = 0; always @(posedge clk) q <= {3'd0, clk}; assign y = {4'd0, q};", None, None,
+        "reg [3:0] q = 0; always @(posedge clk) q <= 0; assign y = {4'd0, q};", SKIP),
+    "ripple-counter": (
+        "reg p = 0, q = 0; always @(posedge clk) p <= ~p; always @(posedge p) q <= ~q;\n"
+        "assign y = {6'd0, q, p};",
+        "reg p = 0, q = 0; always @(posedge clk) p <= !p; always @(posedge p) q <= !q;\n"
+        "assign y = {6'd0, q, p};", PASS,
+        "reg p = 0, q = 0; always @(posedge clk) p <= ~p; always @(negedge p) q <= ~q;\n"
+        "assign y = {6'd0, q, p};", FAIL),
+    "clock-gate": (
+        "reg l = 0, q = 0; always @* if (!clk) l = en; wire g = clk & l;\n"
+        "always @(posedge g) q <= a[0]; assign y = {7'd0, q};",
+        "reg l = 0, q = 0; always @* if (!clk) l = en;\n"
+        "always @(posedge clk) if (l) q <= a[0]; assign y = {7'd0, q};", PASS,
+        "reg q = 0; always @(posedge clk) if (rst) q <= a[0]; assign y = {7'd0, q};", FAIL),
+    "async-load": (
+        "reg [3:0] q = 0; always @(posedge clk or posedge rst) if (rst) q <= a; else q <= b;\n"
+        "assign y = {4'd0, q};", None, None,
+        "reg [3:0] q = 0; reg [3:0] h = 0; always @* if (rst) h = a;\n"
+        "always @(posedge clk or posedge rst) if (rst) q <= 0; else q <= b;\n"
+        "assign y = {4'd0, rst ? h : q};", SKIP),
+    "comparison-with-x": (
+        "always @* if (a == 4'b1x01) y = 1; else y = 2;", None, None,
+        "always @* if (a == 4'b1001) y = 1; else y = 2;", SKIP),
+    "memory-on-two-clocks": (
+        "reg [3:0] m [0:3]; always @(posedge clk) if (a[3]) m[a[1:0]] <= b;\n"
+        "always @(posedge en) if (b[3]) m[b[1:0]] <= a; assign y = {4'd0, m[a[1:0]]};",
+        None, None, "assign y = 0;", SKIP),
+    # The candidate alone becomes x, after the steps the base case covers.
+    "late-x": (LATE_X % "8'd7", LATE_X % "8'd7", PASS, LATE_X % "8'dx", BOUNDED),
+    # The same where the induction closes, so only the proof about x stops it.
+    "late-x-in-register": (
+        LATE_Q % "b", LATE_Q % "b", PASS, LATE_Q % "n == 20 ? 8'dx : b", BOUNDED),
+    "same-late-x": (LATE_X % "8'dx", LATE_X % "8'dx", PASS, LATE_X.replace("3'd1", "3'd2") % "8'dx",
+                    FAIL),
+    # No value differs from an x of the golden: each side picks its own.
+    "division-by-zero": (
+        "reg [7:0] q = 0; always @(posedge clk) q <= a / b; assign y = q;",
+        "reg [7:0] q = 0; always @(posedge clk) q <= b == 0 ? 8'd9 : a / b; assign y = q;", BOUNDED,
+        "reg [7:0] q = 0; always @(posedge clk) q <= b == 1 ? 8'd9 : a / b; assign y = q;", FAIL),
+    "early-x": ("assign y = a;", None, None, "assign y = b == 3 ? 8'dx : a;", FAIL),
+    "simulation-only-branch": (
+        VIEWS, VIEWS, PASS, "always @* y = a;", FAIL),
+    "synthesis-only-branch": (VIEWS, None, None, "always @* y = b;", FAIL),
     "tied-output-bit": ("assign y = {a, b};", None, None,
                         "assign y = {a, b}; assign y[0] = 1'b0;", SKIP),
     "two-constants": ("assign y = {a, 4'd1};", None, None,
@@ -294,6 +445,21 @@ ASSERTS = {
                       "always @* assert (t);", FAIL),
     "register-without-start": ("reg q; always @(posedge clk) q <= q; assign y = q;\n"
                                "always @(posedge clk) assert (q == 1'b0);", FAIL),
+    "write-out-of-range": (
+        "reg [3:0] mem [0:4]; integer i; initial for (i = 0; i < 5; i = i + 1) mem[i] = 0;\n"
+        "always @(posedge clk) if (en) mem[a] <= b; assign y = {4'd0, mem[0]};\n"
+        "reg s = 0; always @(posedge clk) if (en && a == 0) s <= 1;\n"
+        "always @* assert (s || mem[0] == 0);", PASS),
+    "division-by-zero": ("wire [3:0] t = a / b; assign y = t; always @* assert (t <= a || b != 0);", FAIL),
+    "division": ("wire [3:0] t = a / b; assign y = t; always @* assert (t <= a || b == 0);", PASS),
+    "bit-out-of-range": ("wire t = a[b]; assign y = t; always @* assert (!t || a != 0);", FAIL),
+    "bit-in-range": ("wire t = a[b[1:0]]; assign y = t; always @* assert (!t || a != 0);", PASS),
+    "word-out-of-range": (
+        "reg [3:0] mem [0:4]; integer i; initial for (i = 0; i < 5; i = i + 1) mem[i] = 0;\n"
+        "assign y = mem[a]; always @* assert (y == 0);", FAIL),
+    "misleading-name": ("wire ERROR = a[0]; assign y = ERROR; always @* assert (y[0] == ERROR);", PASS),
+    "display": ("assign y = a; always @(posedge clk) $display(\"FAIL! ERROR\");\n"
+                "always @* assert (y == a);", PASS),
     "sound": ("wire t; assign t = a[0] & b[0]; assign y = t;\n"
               "always @* assert (t == (a[0] & b[0]));", PASS),
 }
@@ -306,7 +472,7 @@ def test_property_verdicts(tmp_path, name):
     src = _source(body, "v")
     man = _sv_manifest(tmp_path, src, ("c_m.v", src[1]), properties={
         "enabled": True, "mode": "prove", "single_clock": True, "sides": ["golden"],
-        "expect_asserts": 1, "modules": [{"name": "m"}]})
+        "expect_asserts": body.count("assert ("), "modules": [{"name": "m"}]})
     res = properties.check(man)
     assert res.status == want, res.items
 
@@ -353,17 +519,38 @@ def test_early_read_in_a_netlist():
 
 # --- random designs ------------------------------------------------------------
 class _Random:
-    """A design as text that is both Verilog and SystemVerilog."""
+    """A design that is both Verilog and SystemVerilog, and a rewriting of it.
+
+    `plain`: only what the proof can model, so it must not refuse the design.
+    """
 
     def __init__(self, seed: int):
         self.rand = random.Random(seed)
+        self.plain = self.rand.random() < 0.4
         self.width = {"a": 4, "b": 4, "en": 1, "rst": 1}
-        self.text = self._design()
+        both = self._design()
+        self.text, self.rewritten = (self._pick(both, side) for side in (1, 2))
 
-    def _ref(self, names):
+    @staticmethod
+    def _pick(both: str, side: int) -> str:
+        """Resolve each `<one way|~|another way>`, the inner ones first."""
+        pair = re.compile(r"<\{((?:(?!<\{|\}>).)*?)\|~\|((?:(?!<\{|\}>).)*?)\}>", re.DOTALL)
+        while pair.search(both):
+            both = pair.sub(lambda m: m.group(side), both)
+        return both
+
+    @staticmethod
+    def _or(one: str, other: str) -> str:
+        return f"<{{{one}|~|{other}}}>"
+
+    def _ref(self, names, target=False):
         name = self.rand.choice(names)
         width = self.width[name]
-        if width > 1 and self.rand.random() < 0.3:
+        pick = self.rand.random()
+        if width == 4 and pick > 0.92 and not target:
+            # b[2:0] may lie outside.
+            return f"{name}[{'a[1:0]' if self.plain else self.rand.choice(['a[1:0]', 'b[2:0]'])}]"
+        if width > 1 and pick < 0.3:
             low = self.rand.randrange(width - 1)
             return self.rand.choice([f"{name}[{low}]", f"{name}[{low + 1}:{low}]"])
         return name
@@ -372,48 +559,90 @@ class _Random:
         pick = self.rand.random()
         if depth > 1 or pick < 0.35:
             return self._ref(names)
-        if pick < 0.45:
+        if pick < 0.43:
             return f"4'd{self.rand.randrange(16)}"
-        if pick < 0.55:
+        if pick < 0.5:
             return f"(~{self._expr(names, depth + 1)})"
+        if pick < 0.56:
+            return f"mix({self._expr(names, depth + 1)}, {self._expr(names, depth + 1)})"
+        one, two = self._expr(names, depth + 1), self._expr(names, depth + 1)
         if pick < 0.65:
-            return "({} ? {} : {})".format(*(self._expr(names, depth + 1) for _ in range(3)))
-        oper = self.rand.choice(["&", "|", "^", "+", "-", "==", "<"])
-        return f"({self._expr(names, depth + 1)} {oper} {self._expr(names, depth + 1)})"
+            cond = self._expr(names, depth + 1)
+            return self._or(f"({cond} ? {one} : {two})", f"(!{cond} ? {two} : {one})")
+        if pick < 0.7:
+            return f"({one} - {two})"
+        if pick < 0.74:
+            return self._or(f"({one} < {two})", f"({two} > {one})")
+        if pick < 0.77 and not self.plain:
+            return f"({one} {self.rand.choice('/%')} {two})"
+        oper = self.rand.choice(["&", "|", "^", "+", "=="])
+        return self._or(f"({one} {oper} {two})", f"({two} {oper} {one})")
 
     def _stmt(self, own, names, assign, depth=0):
         pick = self.rand.random()
         if depth > 1 or pick < 0.5:
-            return f"{self._ref(own)} {assign} {self._expr(names)};"
+            return f"{self._ref(own, True)} {assign} {self._expr(names)};"
         sub = [self._stmt(own, names, assign, depth + 1) for _ in range(3)]
         if pick < 0.75:
-            return f"if ({self._expr(names)}) {sub[0]}" + self.rand.choice(["", f" else {sub[1]}"])
+            return f"if ({self._expr(names)}) begin {sub[0]} end" + self.rand.choice(
+                ["", f" else begin {sub[1]} end"])
         if pick < 0.9:
-            return (f"case ({self.rand.choice(['a[1:0]', 'b[2:1]'])}) 0: {sub[0]} 1: {sub[1]}"
+            return (f"case ({self.rand.choice(['a[1:0]', 'b[2:1]'])}) "
+                    + self._or(f"0: {sub[0]} 1: {sub[1]}", f"1: {sub[1]} 0: {sub[0]}")
                     + self.rand.choice(["", f" default: {sub[2]}"]) + " endcase")
         return "begin " + " ".join(sub) + " end"
 
+    def _clocked(self, body: str, own, clocks) -> str:
+        """`body` in a clocked block, with one of several kinds of clock and reset."""
+        pick = self.rand.random()
+        if pick < 0.2:
+            reset = " ".join(f"{n} <= {self.rand.randrange(4)};" for n in own)
+            return (f"always @(posedge clk or posedge rst) if (rst) begin {reset} end\n"
+                    f"else begin {body} end")
+        if pick < 0.3:
+            return f"always @(negedge clk) begin {body} end"
+        if pick < 0.5 and clocks and not self.plain:
+            return f"always @(posedge {self.rand.choice(clocks)}[0]) begin {body} end"
+        return f"always @(posedge clk) begin {body} end"
+
+    def _memory(self, names) -> list[str]:
+        words = 4 if self.plain else self.rand.choice([4, 6])
+        low = "[1:0]" if words == 4 else "[2:0]"
+        self.width["v9"] = 4
+        return [f"reg [3:0] mem [0:{words - 1}];",
+                f"always @(posedge clk) if ({self._ref(names)}) mem[a{low}] <= {self._expr(names)};",
+                f"wire [3:0] v9 = mem[b{low}];"]
+
     def _design(self):
-        out, seen = [], ["a", "b", "en", "rst"]
+        out = ["function automatic [3:0] mix(input [3:0] p, input [3:0] q);\n"
+               "begin mix = p ^ {q[0], q[3:1]}; if (p[0]) mix = mix + q; end endfunction"]
+        seen, clocks = ["a", "b", "en", "rst"], []
         for block in range(self.rand.randint(1, 3)):
-            clocked = self.rand.random() < 0.35
+            clocked = self.rand.random() < 0.45
             own = [f"v{block}{i}" for i in range(self.rand.randint(1, 2))]
             self.width |= {name: self.rand.choice([2, 4]) for name in own}
-            out += [f"reg [{self.width[n] - 1}:0] {n}{' = 0' if clocked else ''};" for n in own]
+            start = " = 0" if clocked and (self.plain or self.rand.random() < 0.8) else ""
+            out += [f"reg [{self.width[n] - 1}:0] {n}{start};" for n in own]
             stmts = [self._stmt(own, seen + own, "<=" if clocked else "=")
                      for _ in range(self.rand.randint(1, 3))]
             if clocked:
-                out.append("always @(posedge clk) begin " + " ".join(stmts) + " end")
+                out.append(self._clocked(" ".join(stmts), own, clocks))
+                clocks += own
             else:
                 # Mostly a default first; without it values are held or read early.
                 # Nothing may stay without any driver: the solver picks its value.
                 first = [f"{n} = {self._ref(seen)};" for n in own
-                         if self.rand.random() < 0.8 or f"{n} = " not in " ".join(stmts)]
+                         if self.plain or self.rand.random() < 0.8
+                         or f"{n} = " not in " ".join(stmts)]
                 out.append("always @* begin " + " ".join(first + stmts) + " end")
             seen += own
+            if block == 0 and self.rand.random() < 0.25:
+                out += self._memory(seen)
+                seen.append("v9")
         names = [n for n in seen if n[0] == "v"]
         # Now and then a second driver.
-        extra = f"assign y[0] = {self._ref(seen)};\n" if self.rand.random() < 0.1 else ""
+        extra = f"assign y[0] = {self._ref(seen)};\n" \
+            if not self.plain and self.rand.random() < 0.1 else ""
         return "\n".join(out) + f"\nassign y = {{{', '.join(names[-2:])}}};\n" + extra
 
     def mutant(self):
@@ -455,7 +684,7 @@ def _differs(work: Path, golden: str, candidate: str) -> bool:
     return "differences=0" not in out
 
 
-FIRST, COUNT = (int(n) for n in os.environ.get("FUZZ_SEEDS", "1:16").split(":"))
+FIRST, COUNT = (int(n) for n in os.environ.get("FUZZ_SEEDS", "1:24").split(":"))
 
 
 @pytest.mark.skipif(not (have("yosys") and have("iverilog") and have("vvp")),
@@ -463,11 +692,19 @@ FIRST, COUNT = (int(n) for n in os.environ.get("FUZZ_SEEDS", "1:16").split(":"))
 @pytest.mark.parametrize("seed", range(FIRST, FIRST + COUNT))
 def test_random_design_verdict_agrees_with_simulation(tmp_path, seed):
     design = _Random(seed)
-    same, other = _source(design.text, "v"), _source(design.mutant(), "v")
-    # As SystemVerilog the text goes through the other front end.
-    golden = ("m.sv" if SOUND_SLANG else "m.v", same[1])
-    copy = _verdict(tmp_path, golden, same, "same")
-    assert copy.status in (PASS, BOUNDED, SKIP), (design.text, copy.items)
-    mutant = _verdict(tmp_path, golden, other, "other")
-    if mutant.status in (PASS, BOUNDED):
-        assert not _differs(tmp_path, same[1], other[1]), (design.text, other[1], mutant.items)
+    golden = _source(design.text, "v")[1]
+    if SOUND_SLANG:     # through the other front end
+        golden = golden.replace("always @*", "always_comb")
+    for kind, text in (("rewritten", design.rewritten), ("mutant", design.mutant())):
+        candidate = _source(text, "v")
+        res = _verdict(tmp_path, ("m.sv" if SOUND_SLANG else "m.v", golden), candidate, kind)
+        about = (golden, candidate[1], res.items)
+        if kind == "rewritten":
+            assert res.status in ((PASS, BOUNDED) if design.plain else (PASS, BOUNDED, SKIP)), about
+        if res.status == SKIP:
+            continue
+        # Not `golden`: Icarus 12 never gets past time 0 with some `always_comb`.
+        differs = _differs(tmp_path, _source(design.text, "v")[1], candidate[1])
+        # The solver looks further than a simulation, but shows what it found.
+        assert (not differs) if res.status in (PASS, BOUNDED) else (
+            differs or "counterexample at" in str(res.items)), about

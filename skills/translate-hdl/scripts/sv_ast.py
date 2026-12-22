@@ -96,6 +96,17 @@ _TASKS = set("""
     $strobe $monitor $info $warning $error $fatal $finish $stop
     $dumpfile $dumpvars $timeformat
 """.split())
+# Hints for implementation tools, which change nothing that is simulated.
+_ATTRIBUTES = set("""
+    keep keep_hierarchy dont_touch mark_debug async_reg preserve noprune altera_attribute
+    ram_style rom_style ram_extract rom_extract ramstyle romstyle ram_decomp cascade_height
+    fsm_encoding fsm_extract fsm_safe_state enum_encoding shreg_extract srl_style use_dsp use_dsp48
+    multstyle max_fanout iob io_buffer_type clock_buffer_type direct_enable direct_reset
+    extract_enable extract_reset register_balancing equivalent_register_removal
+    syn_keep syn_preserve syn_noprune syn_ramstyle syn_romstyle syn_encoding syn_maxfan
+    syn_multstyle syn_srlstyle syn_hier full_case parallel_case
+    x_interface_info x_interface_parameter x_interface_mode
+""".split())
 _INCREMENTS = {"Preincrement", "Predecrement", "Postincrement", "Postdecrement"}
 _TWO_STATE = re.compile(r"(?:bit|byte|shortint|int|longint)\b")
 _SHORT_CIRCUIT = {"LogicalAnd", "LogicalOr", "LogicalImplication"}
@@ -187,6 +198,29 @@ def _named(node):
             yield from _named(_split_target(node)[1])
         else:
             yield from _named(list(node.values()))
+
+
+def _path(expr) -> tuple[str, ...]:
+    """The selects that lead from a signal to what is read of it."""
+    out: list[str] = []
+    while isinstance(expr, dict) and expr.get("kind") not in ("NamedValue", "HierarchicalValue"):
+        at = [expr.get(k) for k in ("selector", "left", "right", "member") if k in expr]
+        out.insert(0, " ".join(str(v if (v := _literal(a.get("constant"))) is not None
+                                   else json.dumps(a, sort_keys=True)) if isinstance(a, dict)
+                               else str(a) for a in at))
+        expr = expr.get("value")
+    return tuple(out)
+
+
+def _parts(node) -> set[tuple[int | None, tuple[str, ...]]]:
+    """Every signal read, with which part of it."""
+    return {(addr, _path(expr)) for addr, expr in _named(node)}
+
+
+def _not_in(parts: set, seen: set) -> set[int]:
+    """Signals with a part that `seen` does not hold, whole or as that part."""
+    return {addr for addr, path in parts
+            if not any((addr, path[:k]) in seen for k in range(len(path) + 1))}
 
 
 def _reads(node) -> set[int]:
@@ -319,8 +353,9 @@ class _Checker:
         self.signals = self.variables | {n["addr"]: n for n in _nodes(root)
                                          if n.get("kind") == "Net" and "addr" in n}
         # A modport names a signal of its interface a second time.
-        self.same = {n["addr"]: _addr(n.get("internalSymbol")) for n in _nodes(root)
-                     if n.get("kind") == "ModportPort" and "addr" in n}
+        self.same = {n["addr"]: _addr(n.get("internalSymbol",
+                                            (n.get("explicitConnection") or {}).get("symbol")))
+                     for n in _nodes(root) if n.get("kind") == "ModportPort" and "addr" in n}
         self.writers = self._count_writers(root)
         self.initial = False        # inside code that sets power-on values
         self.impure: dict[int, bool] = {}
@@ -379,7 +414,8 @@ class _Checker:
             own = {n.get("addr") for n in _nodes(sub)
                    if n.get("kind") == "FormalArgument"
                    or (n.get("kind") == "Variable"
-                       and (n.get("lifetime") == "Automatic" or n.get("name") == sub["name"]))}
+                       and (n.get("lifetime") == "Automatic" or n.get("name") == sub["name"]
+                            or self._forgets(sub, n)))}
             self.impure[addr] = any(
                 (n.get("kind") == "Assignment"
                  and any(t not in own for t in self._targets(n.get("left"))))
@@ -388,6 +424,15 @@ class _Checker:
                 or self._call_impure(n)
                 for n in _nodes(sub.get("body")))
         return self.impure[addr]
+
+    @staticmethod
+    def _forgets(sub: dict, var: dict) -> bool:
+        """Whether no call can see what an earlier one left in this static variable."""
+        try:
+            return var.get("initializer") is None \
+                and _set_after(sub.get("body"), var.get("addr")) is not False
+        except _ReadUnset:
+            return False
 
     def _call_impure(self, node: dict) -> bool:
         if node.get("kind") != "Call":
@@ -442,6 +487,8 @@ class _Checker:
     def on_Case(self, node, clocked):
         if self.initial:
             self.refuse("a `case` in an initial block or initialiser")
+        # slang evaluates every item, simulation stops at the first match.
+        self.no_effects([i.get("expressions") for i in node.get("items", ())], "a `case` item")
         self.children(node, clocked)
 
     def on_Conditional(self, node, clocked):
@@ -525,14 +572,16 @@ class _Checker:
         """`what` (_reads or _written) of the subroutines called in `node`, as
         far as it concerns signals declared outside them. `only`: the kind of
         subroutine to follow from `node` itself."""
-        out: set[int] = set()
+        out: set = set()
         for call in _nodes(node):
             addr = _addr(call.get("subroutine")) if call.get("kind") == "Call" else None
             if addr in self.subs and addr not in seen:
                 sub = self.subs[addr]
                 if only and sub.get("subroutineKind") != only:
                     continue
-                out |= what(sub.get("body")) - _declared(sub)
+                local = _declared(sub)
+                out |= {r for r in what(sub.get("body"))
+                        if (r[0] if isinstance(r, tuple) else r) not in local}
                 out |= self.outside(sub.get("body"), what, "", seen | {addr})
         return out
 
@@ -551,10 +600,9 @@ class _Checker:
         the old result when that signal changes, the netlist does not."""
         code = self._with_locals(stmt)
         own = self._own(stmt)
-        seen = self._changing(_reads(code))
-        hidden = self._changing(self.outside(code, _reads))
+        hidden = self._unseen(self.outside(code, _parts), _parts(code))
         if timing.get("kind") == "ImplicitEvent":
-            missing = hidden - seen - own
+            missing = hidden - own
             if not self._changing(_reads(self._live(code))) - own:
                 self.refuse("an `always @*` that reads no signal, so it never runs")
         else:
@@ -562,11 +610,17 @@ class _Checker:
             whole = {self.same.get(a, a) for a in (
                 _addr(ex.get("symbol")) for ex in listed
                 if ex.get("kind") in ("NamedValue", "HierarchicalValue"))}
-            missing = (hidden - whole - own) | {
+            missing = (self._changing(self.outside(code, _reads)) - whole - own) | {
                 a for a, expr in _named(code)
                 if self._changing([a]) - whole - own and not self._within(expr, listed)}
         if missing:
             self.refuse("a combinational `always` whose sensitivity list lacks a signal it reads")
+
+    def _unseen(self, hidden: set, seen: set) -> set[int]:
+        """Of the parts of signals in `hidden`, the signals not covered by `seen`."""
+        def real(parts):
+            return {(self.same.get(a, a), path) for a, path in parts}
+        return self._changing(_not_in(real(hidden), real(seen)))
 
     def _live(self, node):
         """This code without the branches that a constant condition rules out,
@@ -598,7 +652,7 @@ class _Checker:
     def updates(self, node, where: str) -> None:
         """Refuse a function that reads a signal it is not given, called where
         only a change of its arguments evaluates it again."""
-        if self._changing(self.outside(node, _reads)) - self._changing(_reads(node)):
+        if self._unseen(self.outside(node, _parts), _parts(node)):
             self.refuse(f"a function that reads a signal which is not an argument, called in "
                         f"{where}")
 
@@ -631,6 +685,27 @@ class _Checker:
             if addr in self.subs and addr not in seen:
                 yield from self._in_order(self.subs[addr].get("body"), seen | {addr})
 
+    def _fresh(self, node, seen: frozenset = frozenset()) -> set[int]:
+        """Static variables of the called functions that every call sets first."""
+        out: set[int] = set()
+        for call in _nodes(node):
+            addr = _addr(call.get("subroutine")) if call.get("kind") == "Call" else None
+            if addr in self.subs and addr not in seen:
+                sub = self.subs[addr]
+                out |= {n["addr"] for n in _nodes([sub.get("members"), sub.get("body")])
+                        if n.get("kind") == "Variable" and "addr" in n and self._forgets(sub, n)}
+                out |= self._fresh(sub.get("body"), seen | {addr})
+        return out
+
+    def lost_initials(self, root) -> set[str]:
+        """Names of the variables set in `always_comb` that do not start at 0.
+        slang drops the start value there, and a latch then needs it."""
+        sets = {a for n in _nodes(root) if n.get("procedureKind") == "AlwaysComb"
+                for a in self.sets(n)}
+        return {n.get("name") for a, n in self.variables.items()
+                if a in sets and n.get("initializer") is not None
+                and _literal(n["initializer"].get("constant")) != 0}
+
     def comb_blocks(self, root) -> list[CombBlock]:
         out = []
         for node in _nodes(root):
@@ -647,6 +722,7 @@ class _Checker:
             else:
                 continue
             read, late, names = set(), set(), set()
+            fresh = self._fresh(body)
             top = _written(body)
             accesses = list(self._in_order(self._with_locals(body)))
             # A non-blocking assignment takes effect when the block is done.
@@ -654,7 +730,7 @@ class _Checker:
             for ref, what in accesses:
                 addr = self.same.get(ref, ref)
                 var = self.signals.get(addr, self.args.get(addr, {}))
-                if var.get("lifetime") == "Automatic" or (statics_only and addr in top):
+                if var.get("lifetime") == "Automatic" or addr in fresh or (statics_only and addr in top):
                     continue
                 if what == "read":
                     read.add(addr)
@@ -679,6 +755,9 @@ class _Checker:
         kind = node.get("kind")
         if kind in _IGNORED:
             return
+        for attr in node.get("attributes") or ():
+            if str(attr.get("name")).lower() not in _ATTRIBUTES:
+                self.refuse(f"the attribute `{attr.get('name')}`")
         if "pattern" in node:
             self.refuse("pattern matching (`matches`)")
         if kind is None or kind in _PLAIN:
@@ -686,6 +765,13 @@ class _Checker:
                 self.where = f"instance '{node.get('name')}'"
                 self.not_a_stub(node.get("body"))
                 self.updates(node.get("connections"), "a port connection")
+            if kind == "ModportPort" and "internalSymbol" not in node and \
+                    (node.get("explicitConnection") or {}).get("kind") != "NamedValue":
+                self.refuse(f"the modport port '{node.get('name')}', which is not one whole signal")
+            if kind == "UnaryOp" and node.get("op") in _INCREMENTS:
+                self.no_effects(node.get("operand"), "the target of ++ or --")
+            if kind == "Inside":
+                self.no_effects(list(node.values()), "`inside`")
             if kind == "FormalArgument" and node.get("direction") not in ("In", "Out", "InOut"):
                 # slang drops what the call reads and writes through it.
                 self.refuse(f"the `ref` argument '{node.get('name')}'")
@@ -702,7 +788,7 @@ class _Checker:
             self.refuse("a delay or event control inside a statement")
         if kind not in _FIELDS:
             self.refuse(f"`{kind}`")
-        extra = set(node) - _FIELDS[kind]
+        extra = set(node) - _FIELDS[kind] - {"attributes"}
         if extra:
             self.refuse(f"`{kind}` with {', '.join(sorted(extra))}")
         for (known, field), values in _VALUES.items():
@@ -717,7 +803,7 @@ class _Checker:
 
     def children(self, node: dict, clocked: bool, skip: tuple[str, ...] = ()) -> None:
         for key, val in node.items():
-            if key not in skip:
+            if key not in skip and key != "attributes":
                 where = self.where
                 self.visit(val, clocked)
                 self.where = where
@@ -793,6 +879,9 @@ class _Checker:
         if any(n.get("kind") == "Streaming" and n.get("sliceSize") not in (0, 1)
                for n in _nodes(node.get("left"))):
             self.refuse("an assignment to a streaming concatenation with slices")
+        if node.get("op"):
+            # slang evaluates the index twice: to read, and to write.
+            self.no_effects(node.get("left"), "the target of a compound assignment")
         self.children(node, clocked, ("timingControl",))
 
     def on_ConditionalOp(self, node, clocked):
@@ -831,7 +920,7 @@ class _Checker:
                 outer, self.initial = self.initial, initial
                 sub, where = self.subs[addr], self.where
                 self.where = f"'{sub.get('name')}'"
-                extra = set(sub) - _SUBROUTINE_FIELDS
+                extra = set(sub) - _SUBROUTINE_FIELDS - {"attributes"}
                 if extra:
                     self.refuse(f"a subroutine with {', '.join(sorted(extra))}")
                 self.children(sub, False)
@@ -848,6 +937,10 @@ def check(root: dict | None) -> None:
     if not any(n.get("kind") == "InstanceBody" for n in _nodes(root)):
         raise BadDump("slang's AST holds no elaborated module")
     _Checker(root).visit(root)
+
+
+def lost_initials(root: dict) -> set[str]:
+    return _Checker(root).lost_initials(root)
 
 
 def comb_blocks(root: dict) -> list[CombBlock]:

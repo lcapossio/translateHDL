@@ -48,6 +48,7 @@ import netlist_check
 import rtlil
 import sv_ast
 import sv_feedback
+import sv_two_state
 from _common import ToolMissing, have, require, run, run_capture, run_output, tool
 
 
@@ -318,6 +319,39 @@ def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | No
     return cmds
 
 
+_COMMENT = re.compile(r'"(?:[^"\\\n]|\\.)*"|//[^\n]*|/\*.*?\*/', re.DOTALL)
+_INCLUDE = re.compile(r'(?m)^\s*`include\s+(?:"([^"]+)"|<([^>]+)>|(\S+))')
+_SYNTHESIS = re.compile(r"`(?:ifdef|ifndef|elsif|undef|define)\s+SYNTHESIS\b|`SYNTHESIS\b")
+
+
+def asks_for_synthesis(root: Path, sources: list[str], include_dirs: list[str] | None) -> bool:
+    """Whether these Verilog sources may differ between synthesis and simulation.
+
+    Yosys defines SYNTHESIS, simulators do not. A file that cannot be found
+    counts as one that asks.
+    """
+    todo, seen = [Path(root) / s for s in sources], set()
+    while todo:
+        path = todo.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return True
+        text = _COMMENT.sub(lambda m: m.group(0) if m.group(0)[0] == '"' else " ", text)
+        if _SYNTHESIS.search(text):
+            return True
+        for quoted, angled, macro in _INCLUDE.findall(text):
+            places = [Path(root), path.parent, *(Path(root) / d for d in include_dirs or [])]
+            found = [p / (quoted or angled) for p in places if (p / (quoted or angled)).is_file()]
+            if macro or not found:
+                return True
+            todo += found
+    return False
+
+
 class CombinationalLoop(ToolMissing):
     """A loop in a SystemVerilog side: a lint error, and nothing L2 can prove."""
 
@@ -360,7 +394,9 @@ class Language:
     def yosys_read(self, root: Path, top: str, sources: list[str], *,
                    params: dict[str, int] | None = None, std: str = "08",
                    workdir: Path | None = None,
-                   include_dirs: list[str] | None = None) -> list[str]:
+                   include_dirs: list[str] | None = None,
+                   synthesis: bool = True) -> list[str]:
+        # synthesis: whether SYNTHESIS is defined (Verilog only).
         raise NotImplementedError
 
     def yosys_read_formal(self, root: Path, top: str, sources: list[str], *,
@@ -459,9 +495,9 @@ class Verilog(Language):
              *_icarus_include_args(include_dirs), *icarus_sources(sources)], root)
 
     def yosys_read(self, root, top, sources, *, params=None, std="2001", workdir=None,
-                   include_dirs=None) -> list[str]:
+                   include_dirs=None, synthesis=True) -> list[str]:
         require("yosys")
-        cmds = [f"read_verilog{_yosys_incdirs(root, include_dirs)} "
+        cmds = [f"read_verilog{'' if synthesis else ' -nosynthesis'}{_yosys_incdirs(root, include_dirs)} "
                 + " ".join(yosys_path(s) for s in sources)]
         pre, chparam = verilog_param_cmds(top, params)
         cmds += [*pre, f"hierarchy -check -top {top}{chparam}"]
@@ -697,6 +733,7 @@ class SystemVerilog(Verilog):
             raise ToolMissing([f"a SystemVerilog reader that can build this: {exc}"]) from exc
         if params:
             sv_ast.check_params(sv_ast.split_dump(out)[0], top, params)
+        ast = out
         text = netlist.read_text(encoding="utf-8")
         text = _CASE_ATTRIBUTES.sub("", text)
         text = _latch_held_values(text)
@@ -710,14 +747,23 @@ class SystemVerilog(Verilog):
         cmds = [f"read_rtlil {rel}", f"hierarchy -check -top {top}"]
         # A loop left over is a held value the rewrite missed, or one in the
         # design; the solver may settle it at any value.
+        flat = netlist.with_name(f"_sv_flat_{top}.il")
+        flat.unlink(missing_ok=True)
         out = _check_latches(root, cmds, top, "proc", *netlist_check.FLATTEN_ALL, "flatten",
-                             "check")
+                             "check", f"write_rtlil {yosys_path(os.path.relpath(flat, root))}")
         if not re.search(r"(?m)^Found and reported \d+ problems", out):
             raise RuntimeError(f"yosys could not check the netlist of '{top}' for loops: "
                                f"{out[-300:]}")
         loop = re.search(r"found logic loop in module .*", out)
         if loop:
             raise CombinationalLoop(f"combinational loop in '{top}': {loop.group(0)}")
+        lost = sv_feedback.latches(flat.read_text(encoding="utf-8")) \
+            & sv_ast.lost_initials(sv_ast.split_dump(ast)[0])
+        flat.unlink()
+        if lost:
+            raise ToolMissing([f"a SystemVerilog reader that keeps the start value of "
+                               f"'{min(lost)}', a latch in an `always_comb` (`always_latch` "
+                               "keeps it; see rules/systemverilog.md, section 4)"])
         return cmds
 
     def lint(self, root, sources, *, std="2017", include_dirs=None, top=None,
@@ -727,10 +773,10 @@ class SystemVerilog(Verilog):
         _run_slang(root, [*setup, f"{read} --ast-compilation-only"], "lint")
 
     def yosys_read(self, root, top, sources, *, params=None, std="2017", workdir=None,
-                   include_dirs=None) -> list[str]:
+                   include_dirs=None, synthesis=True) -> list[str]:
         # Assertions are L2b's business; read_verilog drops them here too.
         return self._read(root, top, sources, params, std, include_dirs, workdir,
-                          " --ignore-assertions")
+                          " --ignore-assertions" + ("" if synthesis else " --no-synthesis-define"))
 
     def yosys_read_formal(self, root, top, sources, *, props=None, params=None,
                           std="2017", workdir=None, include_dirs=None) -> list[str]:
@@ -787,6 +833,49 @@ def _latch_module(module: str, index: int) -> str:
               re.findall(r"(?m)^  wire (?:width (\d+) )?(\S+)$", module)}
     held: dict[str, str] = {}       # process result -> wire holding it
 
+    def bits_of(part: str) -> tuple[str, int, int]:
+        """(wire, lowest bit, width) of a signal with at most one select."""
+        name, _, sel = part.partition(" ")
+        hi, _, lo = sel.strip("[]").partition(":")
+        if not sel:
+            return name, 0, int(widths.get(name, 1))
+        return name, int(lo or hi), int(hi) - int(lo or hi) + 1
+
+    def inner_holds(body: str, mine: list[str]) -> str:
+        """The same for a nested `if` or `case`: slang gives each its own
+        result, which starts as the old value and ends in the outer one."""
+        home = {res: (res, 0) for res in mine}      # result -> its place in a held one
+        moves = [(bits_of(to), bits_of(what)) for to, what in re.findall(
+            r"(?m)^ +assign (\S+(?: \[[\d:]+\])?) (\S+(?: \[[\d:]+\])?)$", body)]
+        clash, seen, grown = set(), set(), True
+        while grown:
+            grown = False
+            for (to, low, width), (what, at, size) in moves:
+                if to in home and to not in clash and what[0] == "$" and at == 0 \
+                        and size == width == int(widths.get(what, 0)) and what not in mine:
+                    place = (home[to][0], home[to][1] + low)
+                    if home.setdefault(what, place) != place:
+                        clash.add(what)
+                    else:
+                        grown |= what not in seen
+                    seen.add(what)
+        olds = {}
+        for sig, res in drivers:
+            if res in mine:
+                olds.setdefault(res, []).append(bits_of(sig))
+
+        def swap(m: re.Match) -> str:
+            to, low, width = bits_of(m.group(2))
+            what, at, size = bits_of(m.group(3))
+            if to in mine or to not in home or to in clash or size != width:
+                return m.group(0)
+            res, base = home[to]
+            if not any(what == name and at == first + base + low for name, first, _ in olds[res]):
+                return m.group(0)
+            return f"{m.group(1)}{held[res]} [{base + low + width - 1}:{base + low}]"
+
+        return re.sub(r"(?m)^( +assign (\S+(?: \[[\d:]+\])?) )(\S+(?: \[[\d:]+\])?)$", swap, body)
+
     def hold(proc: re.Match) -> str:
         mine = []
         for res, sig in re.findall(r"(?m)^ +assign (\S+) (.+)$", proc.group(1)):
@@ -800,6 +889,7 @@ def _latch_module(module: str, index: int) -> str:
             sigs = "|".join(re.escape(sig) for sig, val in drivers if val == res)
             body = re.sub(rf"(?m)^( +assign {re.escape(res)}) (?:{sigs})$",
                           lambda m, wire=held[res]: f"{m.group(1)} {wire}", body)
+        body = inner_holds(body, mine)
         return (body + "    sync always\n"
                 + "".join(f"      update {held[res]} {res}\n" for res in mine) + "  end\n")
 
@@ -865,6 +955,7 @@ def _run_slang(root: Path, cmds: list[str], what: str, *, supported_only: bool =
     if supported_only:
         try:
             sv_ast.check(ast)
+            sv_two_state.check(ast)
         except sv_ast.Unsupported as exc:
             raise ToolMissing([f"a front end known to handle {exc} "
                                "(see rules/systemverilog.md, section 4)"]) from exc
@@ -944,7 +1035,7 @@ class Vhdl(Language):
             cf.unlink()
 
     def yosys_read(self, root, top, sources, *, params=None, std="08", workdir=None,
-                   include_dirs=None) -> list[str]:
+                   include_dirs=None, synthesis=True) -> list[str]:
         require("ghdl", "yosys")
         workdir = workdir or root
         net = workdir / f"_vhdl_netlist_{top}.v"

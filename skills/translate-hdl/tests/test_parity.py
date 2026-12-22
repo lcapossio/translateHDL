@@ -803,7 +803,7 @@ def _main_run(status=None, base=None, ports=_PORTS, log="", induct=_INDUCT_K2, m
     return runs
 
 
-def _fake_yosys(monkeypatch, tmp_path, runs):
+def _fake_yosys(monkeypatch, tmp_path, runs, may_be_x=False):
     # Drive _prove_yosys with canned yosys runs, in order. A main run with
     # `miter` leaves the base miter file behind, as the real one does.
     it = iter([r for group in runs for r in (group if isinstance(group, list) else [group])])
@@ -821,6 +821,7 @@ def _fake_yosys(monkeypatch, tmp_path, runs):
                         lambda *a, **k: ([], {"a": "i", "y": "o"}))
     monkeypatch.setattr(formal_equiv, "_run_logged", run_logged)
     monkeypatch.setattr(formal_equiv.netlist_check, "problems", lambda *a: ("", ""))
+    monkeypatch.setattr(formal_equiv.netlist_check, "makes_x", lambda *a: may_be_x)
     st, detail = formal_equiv._prove_yosys(Path("."), {"golden": {}, "candidate": {}}, "t", "t",
                                            {}, {}, tmp_path, None, 8, 0, "clk2fflogic")
     _fake_yosys.scripts = scripts
@@ -858,8 +859,23 @@ def test_base_case_verdicts(monkeypatch, tmp_path):
     # Induction closed at step 2 and the base case holds for 3 steps -> PASS.
     st, detail = fy(monkeypatch, tmp_path, [_main_run(_PROVEN, _SAT_OK)])
     assert st == PASS and "3 steps" in detail and "-seq 3 " in fy.scripts[-1]
-    # Induction closed but the sides disagree from the initial state -> FAIL.
-    st, detail = fy(monkeypatch, tmp_path, [_main_run(_PROVEN, _SAT_FAIL)])
+    # Induction closed but the sides disagree from the initial state -> FAIL,
+    # whether or not an output shows it within the depth.
+    for shown in (_SAT_FAIL, _SAT_OK):
+        st, detail = fy(monkeypatch, tmp_path, [_main_run(_PROVEN, _SAT_FAIL), _bounded(shown)])
+        assert st == FAIL and "initial state" in detail
+    # ... and no verdict if that could not be looked for.
+    st, detail = fy(monkeypatch, tmp_path, [_main_run(_PROVEN, _SAT_FAIL), _bounded(None)])
+    assert st == SKIP
+    # The candidate may be x: PASS only with a proof that knows x.
+    x_run = [_main_run(_PROVEN, _SAT_OK), ("", {"x": "Induction step proven: SUCCESS!\n"}, False)]
+    assert fy(monkeypatch, tmp_path, x_run, True)[0] == PASS
+    for said in (None, _SAT_OK, "Reached maximum number of time steps -> proof failed.\n"):
+        for shown, want in ((_SAT_FAIL, FAIL), (_SAT_OK, SKIP), (None, SKIP)):
+            st, _ = fy(monkeypatch, tmp_path, [_main_run(_PROVEN, _SAT_OK), (
+                "", {"x": said}, False), _bounded(shown)], True)
+            assert st == want
+    st, detail = fy(monkeypatch, tmp_path, [_main_run(_PROVEN, _SAT_FAIL), _bounded(_SAT_FAIL)])
     assert st == FAIL and "initial state" in detail
     # Yosys died in the base check, or never wrote the miter -> SKIP, never PASS.
     assert fy(monkeypatch, tmp_path, [_main_run(_PROVEN, "ERROR: out of memory")])[0] == SKIP

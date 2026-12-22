@@ -88,14 +88,45 @@ _DEFAULT_DEPTH = 20
 _DEFAULT_TIMEOUT = 300
 
 
+# What these cells give for a division by zero or a bit out of range is x in
+# simulation. Yosys picks a value; an assertion must hold for every one.
+_FREE_X = r"""
+module \$shiftx (A, B, Y);
+  parameter A_SIGNED = 0; parameter B_SIGNED = 0;
+  parameter A_WIDTH = 1; parameter B_WIDTH = 1; parameter Y_WIDTH = 1;
+  input [A_WIDTH-1:0] A; input [B_WIDTH-1:0] B; output [Y_WIDTH-1:0] Y;
+  wire [Y_WIDTH-1:0] value, inside, free;
+  \$shift #(.A_SIGNED(0), .B_SIGNED(B_SIGNED), .A_WIDTH(A_WIDTH), .B_WIDTH(B_WIDTH),
+    .Y_WIDTH(Y_WIDTH)) data (.A(A), .B(B), .Y(value));
+  \$shift #(.A_SIGNED(0), .B_SIGNED(B_SIGNED), .A_WIDTH(A_WIDTH), .B_WIDTH(B_WIDTH),
+    .Y_WIDTH(Y_WIDTH)) range (.A({A_WIDTH{1'b1}}), .B(B), .Y(inside));
+  \$anyseq #(.WIDTH(Y_WIDTH)) any (.Y(free));
+  assign Y = (value & inside) | (free & ~inside);
+endmodule
+""" + "".join(rf"""
+module \${kind} (A, B, Y);
+  parameter A_SIGNED = 0; parameter B_SIGNED = 0;
+  parameter A_WIDTH = 1; parameter B_WIDTH = 1; parameter Y_WIDTH = 1;
+  input [A_WIDTH-1:0] A; input [B_WIDTH-1:0] B; output [Y_WIDTH-1:0] Y;
+  wire [Y_WIDTH-1:0] value, free;
+  \${kind} #(.A_SIGNED(A_SIGNED), .B_SIGNED(B_SIGNED), .A_WIDTH(A_WIDTH), .B_WIDTH(B_WIDTH),
+    .Y_WIDTH(Y_WIDTH)) data (.A(A), .B(B), .Y(value));
+  \$anyseq #(.WIDTH(Y_WIDTH)) any (.Y(free));
+  assign Y = |B ? value : free;
+endmodule
+""" for kind in ("div", "mod", "divfloor", "modfloor"))
+
+
 def _prep(cmds: list[str], top: str, stat_json: Path) -> list[str]:
     # Same normalization as Layer 2 (memory_map/async2sync) so a design that is
-    # provable there is provable here; `prep -top` also runs proc/opt and keeps
-    # the formal cells. `-flatten` so properties can reference submodule state.
+    # provable there is provable here. Not `prep`: its `wreduce` shortens the
+    # address of a memory write, and one out of range then hits a word.
     # `tee -o <file> stat -json` captures the cell inventory of the design the
     # solver is about to see - writing it to a file rather than scraping stdout
     # keeps the vacuity check independent of Yosys' human-readable stat format.
     tmp = stat_json.parent
+    free_x = tmp / f"{stat_json.stem}_free_x.v"
+    free_x.write_text(_FREE_X, encoding="utf-8", newline="\n")
     return [
         "design -reset", *cmds,
         f"hierarchy -top {top}", *netlist_check.FLATTEN_ALL,
@@ -105,8 +136,14 @@ def _prep(cmds: list[str], top: str, stat_json: Path) -> list[str]:
         # An assertion that sees an x fails in simulation, and `opt` picks the
         # value that makes it hold. Free values must satisfy it either way.
         "setundef -undriven -anyseq",
-        f"prep -top {top} -flatten",
-        "memory_map", "async2sync",
+        "opt_expr -keepdc", "opt_clean", "memory_map",
+        # -max_iter 1: the replacements use the cells they replace.
+        f"techmap -max_iter 1 -map {free_x.as_posix()}",
+        # Again: reading a memory out of range gives an x too.
+        "setundef -undriven -anyseq",
+        "async2sync",
+        # A $display is not part of what is proven, and `sat` cannot take it.
+        "delete */t:$print",
         *netlist_check.loop_commands(tmp, stat_json.stem),
         # -keepdc: else a register without an initial value is taken to start
         # at whatever it is set to later.
@@ -115,14 +152,21 @@ def _prep(cmds: list[str], top: str, stat_json: Path) -> list[str]:
     ]
 
 
-def _sat_cmd(mode: str, depth: int) -> str:
+def _sat_log(stat_json: Path) -> Path:
+    return stat_json.with_name(f"{stat_json.stem}_sat.txt")
+
+
+def _sat_cmd(mode: str, depth: int, log: Path) -> str:
     # -set-assumes: without it Yosys' `sat` IGNORES $assume cells, so any
     # property resting on a legal-environment assumption fails spuriously.
     common = "-prove-asserts -set-assumes -show-inputs -show-public"
+    # The verdict is read from what this command alone prints (`tee -o`): a
+    # source, a signal name or a $display can put any text in the whole log.
+    tee = f"tee -o {log.as_posix()} sat"
     if mode == "prove":
         # Temporal induction: unbounded proof, no depth bound on the claim.
-        return f"sat -tempinduct {common}"
-    return f"sat -seq {depth} {common}"
+        return f"{tee} -tempinduct {common}"
+    return f"{tee} -seq {depth} {common}"
 
 
 def _count_asserts(stat_json: Path) -> int | None:
@@ -181,7 +225,7 @@ def _error_report(out: str, limit: int = 6) -> str:
     ERROR line together with the source-located diagnostics preceding it.
     """
     lines = out.splitlines()
-    idx = next((i for i in range(len(lines) - 1, -1, -1) if "ERROR" in lines[i]), None)
+    idx = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].startswith("ERROR: ")), None)
     if idx is None:
         return ""
     picked = [lines[idx].strip()]
@@ -198,12 +242,17 @@ def _error_report(out: str, limit: int = 6) -> str:
     return "; ".join(picked)
 
 
+_ERROR = re.compile(r"^ERROR: ", re.MULTILINE)
+_VIOLATED = re.compile(r"^SAT .*finished - model found.*: FAIL!\s*$", re.MULTILINE)
+_HOLDS = re.compile(r"^(?:SAT proof finished - no model found|Induction step proven): SUCCESS!\s*$",
+                    re.MULTILINE)
+
+
 def _verdict(out: str, mode: str, depth: int) -> tuple[str, str]:
-    if "ERROR" in out:
-        return FAIL, f"yosys error: {_error_report(out)}"
-    if "FAIL!" in out:
+    """`out`: what the `sat` command printed."""
+    if _VIOLATED.search(out):
         return FAIL, f"property violated ({mode}); {_ce_summary(out)}"
-    if "SUCCESS!" not in out:
+    if not _HOLDS.search(out):
         # No definitive verdict: induction did not close, or the run stopped
         # early. Nothing was proved and nothing was refuted -> no evidence.
         return SKIP, f"inconclusive ({mode}): solver produced no verdict; see log"
@@ -227,7 +276,9 @@ def _check_module(root: Path, script: str, mode: str, depth: int, timeout: float
         return SKIP, (f"inconclusive: solver exceeded {timeout:g}s. A true property that is "
                       f"not k-inductive never closes - strengthen it, or use mode: bmc")
 
-    if "ERROR" in out and "SUCCESS!" not in out and "FAIL!" not in out:
+    log = _sat_log(stat_json)
+    said = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
+    if _ERROR.search(out) and not _HOLDS.search(said) and not _VIOLATED.search(said):
         report = _error_report(out)
         if any(marker in report.lower() for marker in _GHDL_UNSUPPORTED):
             # The command exists but this build refuses to elaborate VHDL. That
@@ -239,6 +290,9 @@ def _check_module(root: Path, script: str, mode: str, depth: int, timeout: float
 
     # --- vacuity gate: did the properties we declared actually get in? -------
     found = _count_asserts(stat_json)
+    if found is None and not log.exists():
+        return SKIP, ("yosys stopped before the proof: "
+                      f"{_error_report(out) or 'it crashed (the log has no error message)'}")
     if found is None:
         return FAIL, ("could not read the cell inventory of the prepared design, so property "
                       "ingestion is unverifiable - refusing to report a proof")
@@ -253,7 +307,7 @@ def _check_module(root: Path, script: str, mode: str, depth: int, timeout: float
     broken, unsure = netlist_check.problems(stat_json.parent, stat_json.stem, top)
     if broken:
         return SKIP, f"cannot model the design: {broken} (see rules/proof_discipline.md)"
-    status, detail = _verdict(out, mode, depth)
+    status, detail = _verdict(said, mode, depth)
     if unsure and status in (PASS, BOUNDED):
         return SKIP, f"no assertion failed, but not proven: {unsure}"
     return status, f"{detail} [{found}/{expect} assert cell(s) verified present]"
@@ -389,7 +443,7 @@ def check(manifest_path: str) -> LayerResult:
                         res.add(tag, SKIP if isinstance(exc, ToolMissing) else FAIL, str(exc))
                         continue
                     script = "\n".join([*_prep(cmds, top, stat_json),
-                                        _sat_cmd(mode, depth)]) + "\n"
+                                        _sat_cmd(mode, depth, _sat_log(stat_json))]) + "\n"
                     status, detail = _check_module(root, script, mode, depth, timeout,
                                                    stat_json, expect, top, yosys_args)
                     res.add(tag, status, detail)

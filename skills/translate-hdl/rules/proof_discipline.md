@@ -14,6 +14,16 @@ divergence into a silent one. Identify and match across sides:
   register on the wrong clock, edge or reset is caught. Under
   `clock_model: global` every flop steps on one implicit clock and clock
   assignment is NOT compared - state that in the report.
+- **Clocks made inside the design**: the clock model samples a register's data from
+  just before its clock edge. Simulation does not, if the data changes together with
+  that edge: a register clocked by another register (a divider, a strobe) that samples
+  signals of the original clock, or a clock also used as data. L2 and L2b SKIP such a
+  design. Ripple counters, clock gates (latch and AND) and separate input clocks are
+  compared. Use an enable instead, or prove the parts on each clock on their own.
+  In VHDL, `clk2 <= clk;` delays the clock by a delta cycle; that is **not** modelled.
+- **Asynchronous loads**: a register that loads a changing value in its reset branch, or
+  has both a set and a reset, SKIPs. The netlist follows the value while the reset is
+  active; simulation only loads at the edges in the sensitivity list.
 - **Reset & initial state**: kind, polarity, power-on values. Under
   `clk2fflogic` async resets are modelled as async; under `global`,
   `async2sync` makes them comparable to synchronous ones. `equiv_induct`
@@ -42,7 +52,8 @@ divergence into a silent one. Identify and match across sides:
 - **Tri-states**: the solver has no `z`, so a net with one, or with several drivers
   (a constant counts as one), SKIPs. On a copy, split it into data and enable.
   All of this holds for L2b too.
-- **Assertions (L2b)**: a condition that can be x counts as violated, and a register
+- **Assertions (L2b)**: a condition that can be x counts as violated (also through a
+  division by zero, or a bit or word out of range), and a register
   without a start value can start with any. An `assume` that can never hold
   (`assume (0)`) proves everything and is **not** detected: show that each assumption
   can be met.
@@ -60,13 +71,25 @@ divergence into a silent one. Identify and match across sides:
 - Verilog `full_case` on a combinational `case` that leaves values uncovered SKIPs:
   Yosys makes them don't-cares, simulation holds the old value. Add a `default`.
   `parallel_case` is ignored: the first match wins, as in simulation.
+- A comparison with a constant that holds `x` (`a == 4'b1x01`) SKIPs: it is x in
+  simulation, and the solver would take the x for a 0.
+- A memory written on several clocks SKIPs: Yosys cannot build it.
 - `x` in a Verilog `case` item SKIPs on Yosys 0.63, which takes it as a wildcard.
 - **Verilog that simulates differently from its synthesis** is compared as
   synthesised: an incomplete sensitivity list, a signal read before the same
   combinational block assigns it, a function called in an `assign` that reads a
-  signal it is not given, code under `translate_off`. L2 can PASS while
-  simulation differs, so run L3 too. In SystemVerilog the first three SKIP.
-- **X / undefined**: faithful synthesizable RTL must not depend on `x` / `'U'`.
+  signal it is not given, an `always @*` that reads nothing (`always @* y = 1;` never
+  runs, so `y` stays x: use `assign`), code under `translate_off`. L2 can PASS while
+  simulation differs, so run L3 too. In SystemVerilog the first four SKIP.
+- **`SYNTHESIS`**: Yosys defines it, simulators do not. If the sources ask for it, L2
+  proves the design both with and without it, and reports the worse verdict and which
+  of the two it was. The other layers read the design with it defined.
+- **X / undefined**: faithful synthesizable RTL must not depend on `x` / `'U'`. Where
+  the golden is x (a division by zero, an index out of range), the candidate may be
+  anything. If the candidate has an x of its own, PASS also needs a proof that it is x
+  only where the golden is; else the result is BOUNDED, or FAIL if an output shows it.
+  Where both sides can be x, the netlists may pass it on differently from simulation:
+  a candidate that differs only in being x is then a SKIP. Run L3 for those.
 
 If a module only proves under constrained inputs, the divergence lives in
 unreachable or don't-care space. **Record it, don't hide it.**

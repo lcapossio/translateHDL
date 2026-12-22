@@ -164,3 +164,23 @@ def early_reads(netlist: str, blocks: list[CombBlock]) -> list[str]:
                 elif not latch and bit in sets and name in mine:
                     found.add(name)
     return sorted(found)
+
+
+def latches(netlist: str) -> set[str]:
+    """Source names of the signals that a latch holds, in a flat netlist."""
+    out = set()
+    for mod in rtlil.modules(netlist):
+        held = {b for kind, pins in mod.cells if kind.endswith(("dlatch", "dlatchsr"))
+                for b in mod.bits(pins["Q"]) if not isinstance(b, str)}
+        wires = [*mod.connects, *((pins["Y"], pins["A"]) for kind, pins in mod.cells
+                                  if kind in ("$buf", "$pos", "$_BUF_"))]
+        grown = True
+        while grown:
+            grown = False
+            for left, right in wires:
+                for a, b in zip(mod.bits(left), mod.bits(right), strict=False):
+                    if b in held and a not in held:
+                        held.add(a)
+                        grown = True
+        out |= {_source(mod, wire) for wire, _ in held if wire in mod.source}
+    return out

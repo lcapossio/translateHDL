@@ -8,10 +8,12 @@
 * Several drivers on one net, or a `z`: the solver knows only 0, 1 and x.
 * A combinational loop: the solver may find no value for it at all, and from a
   contradiction everything can be proven.
+* A register the clock model gets wrong, or a comparison with x (see
+  sim_check).
 * A net that is used but not driven: it is x, and x agrees with everything.
 
-The first three leave no verdict to trust. The last one can only hide a
-difference, so a counterexample still counts.
+Only the last one leaves a verdict to trust: it can hide a difference, but a
+counterexample still counts.
 
 The netlist is recorded twice. Drivers and `z` must be seen before any
 optimisation, which keeps one driver and drops the others. Loops must be seen
@@ -25,6 +27,7 @@ import re
 from pathlib import Path
 
 import rtlil
+import sim_check
 
 # After `hierarchy -top`, before `flatten`, which leaves a module (or an
 # instance) with this attribute as it is.
@@ -139,9 +142,23 @@ def problems(tmp: Path, tag: str, top: str) -> tuple[str, str]:
         return "tri-state (`z`) logic", ""
     if any(_LOOP.match(w) for w in _WARNING.findall(text["loops"])):
         return "combinational loop (through logic, a latch or an async reset)", ""
+    why = sim_check.problem(main, known)
+    if why:
+        return why, ""
     # Anything else `check` says is a problem this module does not know.
     for w in warnings:
         if not (_LOOP.match(w) or _UNDRIVEN.match(w)):
             return f"yosys warns: {w}", ""
     nets = [n for w in _WARNING.findall(text["used"]) for n in _UNDRIVEN.findall(w)]
     return "", f"no driver for {_some(nets)}" if nets else ""
+
+
+def makes_x(tmp: Path, tag: str, top: str) -> bool:
+    """Whether some value in this design can be x other than by its inputs.
+
+    Only for a design `problems` found nothing wrong with.
+    """
+    text = _files(tmp, tag)["rtlil"].read_text(encoding="utf-8", errors="replace")
+    known = rtlil.names(text)
+    return any(sim_check.makes_x(m) for m in rtlil.modules(text)
+               if known.get(m.name, m.name).lstrip("\\") == top)

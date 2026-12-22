@@ -28,7 +28,8 @@ them changes evaluation order and creates races. Mirror the original's intent.
 A combinational `always @*` / VHDL `process(all-inputs)` must be complete.
 Missing signals create latches in synthesis and mismatches in simulation. Use
 `@*` / VHDL-2008 `process(all)` or list every read signal. L2 compares Verilog as
-synthesised and does not see an incomplete list; only simulation does.
+synthesised and does not see an incomplete list; only simulation does. A block that
+reads nothing (`always @* y = 1;`) never runs: use `assign`.
 
 ## Signed vs unsigned
 VHDL `numeric_std` makes signedness explicit; Verilog defaults to unsigned unless

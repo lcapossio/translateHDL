@@ -57,7 +57,10 @@ Interfaces below the top are fine.
   marks slang derives from them. A translation that relies on such a don't-care
   therefore FAILs; cover every value or add a `default`.
 - A value held by `always_comb` or `always_latch` (a `case` that misses a code
-  and has no `default`) is compared as the latch it simulates as.
+  and has no `default`) is compared as the latch it simulates as, also under a
+  nested `if` or `case`.
+- Hints for implementation tools (`ram_style`, `keep`, `ASYNC_REG`, `mark_debug`,
+  `X_INTERFACE_INFO`, `full_case`, ...) are accepted and change nothing.
 - **Simulation (L3)**: Icarus `-g2012`, which covers less of the language (no
   interfaces). Sources slang accepts and Icarus does not SKIP L3, so the run is
   INCOMPLETE; with a `cocotb_bench` they FAIL it. Then leave out the
@@ -98,15 +101,22 @@ version SKIPs every SystemVerilog design. 0.72 is fine.
 | a constant call of a function that keeps a static variable between calls | `function automatic` |
 | a function without `automatic` that may return before its result is set whole (also one that sets it bit by bit in a loop), or uses it earlier | `function automatic`, or set the result first |
 | `always @(...)` without an edge whose list lacks a signal the block reads, also inside a function it calls; `always @*` that reads no signal | `always_comb` |
-| a function that reads a signal of its module, called in an `assign`, a net declaration or a port connection; such a task called in `always_comb` | pass the signal as an argument |
+| a function that reads a signal of its module (or another bit or element of the one it is given), called in an `assign`, a net declaration or a port connection; such a task called in `always_comb` | pass the signal as an argument |
 | a signal read before the same combinational block assigns it, also through `<=`, a static variable of a function, or a held value that is set again later | assign it first, with `=`; move the read of a held value to its own block |
-| `ref` arguments | `input`, `output` or `inout` arguments, or the return value |
+| `ref` arguments, and `inout` ones on the slang in 0.72 | `input` and `output` arguments, or the return value |
 | an assignment to `{<<n{...}}` with n above 1 | one assignment per slice |
 | a module with ports but no contents | its real source, or a model of it |
 | `fork` in an `initial` block | `begin ... end`, or a declaration initialiser |
 | `@(...)`, `wait` or `#` inside a statement or `initial` | a counter or extra registers |
 | an assignment in an assertion's action block | an `if` beside the assertion |
 | a function with side effects after `&&`, `||` or in `?:` | call it first, then use the result |
+| a side effect in a `case` item or in `inside` | assign first, then compare |
+| a side effect in the index of a compound assignment: `m[j++] += 3` | `m[j] += 3; j++;` |
+| an x that ends in a 2-state type (`int`, `bit`), where simulation makes it 0: an `'x`, a division or modulo by a variable, an index that can be out of range | `logic`, or guard the divisor or index |
+| an array of a 2-state type read with an index that can be out of range | an array whose size is a power of two, or a guard |
+| a start value other than 0 for a latch in `always_comb` | `always_latch` |
+| a modport port that is not one whole signal: `.q(bus[3:0])` | a signal of its own |
+| an attribute that is not a known hint for implementation tools, such as `init` or `blackbox` | remove it, or write what it does |
 | `repeat`, `do ... while`, `disable`, `force` | a `for` or `while` loop, `break`, an `if` |
 | `iff` in an event control, `edge` | an enable inside the block |
 | `wand`, `wor`, `tri0`, `tri1`, `supply0`, `supply1`, drive strengths | the logic they stand for |

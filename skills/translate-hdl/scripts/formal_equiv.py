@@ -125,7 +125,7 @@ from _common import (
 
 
 def _read_cmds(root: Path, side: dict, top: str, params: dict, tmp: Path,
-               wrapper: str | None, tag: str) -> list[str]:
+               wrapper: str | None, tag: str, synthesis: bool = True) -> list[str]:
     lang = languages.get(side["language"])
     sources = resolve_sources(root, side["sources"])
     if wrapper:
@@ -138,7 +138,7 @@ def _read_cmds(root: Path, side: dict, top: str, params: dict, tmp: Path,
     workdir = tmp / tag
     workdir.mkdir(exist_ok=True)
     return lang.yosys_read(root, top, sources, params=params, std=std, workdir=workdir,
-                           include_dirs=resolve_include_dirs(root, side))
+                           include_dirs=resolve_include_dirs(root, side), synthesis=synthesis)
 
 
 CLOCK_MODELS = ("clk2fflogic", "global")
@@ -297,9 +297,9 @@ def _port_dirs(inputs: list[str], outputs: list[str]) -> dict[str, str]:
 
 
 def _list_names(root: Path, cmds: list[str], top: str, clock_model: str,
-                tmp: Path, tag: str) -> tuple[list[str], dict[str, str]] | None:
+                tmp: Path, tag: str) -> tuple[list[str], dict[str, str]] | str:
     # The public wires of the normalized side and its ports (name ->
-    # direction), or None on any failure.
+    # direction), or why yosys could not list them.
     files = [tmp / f"{tag}_{kind}.txt" for kind in ("wires", "inputs", "outputs")]
     # tmp is shared by every config of a run: never read a previous config's list.
     for f in files:
@@ -309,9 +309,9 @@ def _list_names(root: Path, cmds: list[str], top: str, clock_model: str,
                         *(f"tee -q -o {f.as_posix()} select -list {sel}"
                           for f, sel in zip(files, ("w:*", "i:*", "o:*"))),
                         *netlist_check.loop_commands(tmp, tag)]) + "\n"
-    run_output([tool("yosys"), "-q", "-"], root, input_text=script)
+    _, log = run_output([tool("yosys"), "-q", "-"], root, input_text=script)
     if not all(f.exists() for f in files):
-        return None
+        return _error_tail(log)
     wires, inputs, outputs = (_select_names(f, top) for f in files)
     return wires, _port_dirs(inputs, outputs)
 
@@ -357,7 +357,7 @@ def _port_mismatch(gold: tuple[list[str], dict[str, str]],
 
 
 def _side_prep(cmds: list[str], top: str, name: str, clock_model: str,
-               renames: list[tuple[str, str]] | None = None) -> list[str]:
+               renames: list[tuple[str, str]] | None = None, opt: str = "opt -full") -> list[str]:
     # Read one side and normalize it for SAT-based equivalence:
     #   memory_map       -> turn ROM/RAM ($mem) into logic the solver can reason about
     #   clk2fflogic      -> clocks/async resets become plain inputs on one global
@@ -374,7 +374,7 @@ def _side_prep(cmds: list[str], top: str, name: str, clock_model: str,
     demote = ([f"cd {top}", *(f"rename {old} {new}" for old, new in renames), "cd .."]
               if renames else [])
     return [
-        *_normalize(cmds, top, clock_model), *demote, "rename -unescape", "opt -full",
+        *_normalize(cmds, top, clock_model), *demote, "rename -unescape", opt,
         f"rename {top} {name}", f"design -stash {name}",
     ]
 
@@ -391,6 +391,9 @@ def _combine() -> list[str]:
 # that decides it (`tee -q -o`), never from the whole log: a source file name
 # or an elaboration-time $display can print any text there.
 _LOGS = ("induct", "status", "gold_i", "gold_o", "gate_i", "gate_o")
+# `opt -full` gives an x whatever value makes the logic smallest, even with
+# -keepdc (it includes -mux_undef).
+_KEEP_X = "opt -fine -keepdc"
 
 
 def _tee(path: Path, cmd: str) -> str:
@@ -424,16 +427,35 @@ def _yosys_equiv_script(gold_cmds: list[str], gate_cmds: list[str], gold_top: st
         # sides cannot diverge once every $equiv point has agreed for k steps;
         # it never looks at the initial state. Save a miter over the same
         # $equiv cells the induction used (saved before any was proven).
-        # Every flop is zero-initialised by now (zinit -all in _normalize; run
-        # again in case opt left any): equiv_miter drops init attributes, and
-        # -set-init-zero restores exactly those values.
         "design -load base",
-        "zinit -all",
-        "equiv_miter -assert -undef basemiter equiv",
-        "hierarchy -top basemiter",
-        "flatten",
-        "opt_clean",
-        f"write_rtlil {base_miter.as_posix()}",
+        *_point_miter(base_miter),
+    ]) + "\n"
+
+
+def _point_miter(path: Path) -> list[str]:
+    # Every flop is zero-initialised by now (zinit -all in _normalize; run
+    # again in case opt left any): equiv_miter drops init attributes, and
+    # -set-init-zero restores exactly those values.
+    return ["zinit -all", "equiv_miter -assert -undef basemiter equiv",
+            "hierarchy -top basemiter", "flatten", "opt_clean",
+            f"write_rtlil {path.as_posix()}"]
+
+
+# Per SAT instance; a proof that takes longer is not made.
+_X_TIMEOUT = 300
+
+
+def _no_new_x_script(preps: list[str], steps: int, miter: Path, log: Path) -> str:
+    """Prove that the candidate is x only where the golden is.
+
+    equiv_induct knows no x, and the base case only covers its few steps. This
+    is an induction of its own, over the same $equiv points, that knows it.
+    """
+    return "\n".join([
+        *preps, *_combine(), "equiv_make gold gate equiv", "hierarchy -top equiv",
+        "clean -purge", _KEEP_X, "equiv_struct", *_point_miter(miter),
+        _tee(log, f"sat -tempinduct -maxsteps {steps} -timeout {_X_TIMEOUT} -prove-asserts "
+                  "-enable_undef -set-def-inputs -set-init-zero basemiter"),
     ]) + "\n"
 
 
@@ -472,23 +494,20 @@ def _induct_steps(text: str | None, induct_depth: int) -> int:
     return induct_depth
 
 
-def _bounded_miter_script(gold_cmds: list[str], gate_cmds: list[str], gold_top: str,
-                          gate_top: str, depth: int, clock_model: str,
-                          gold_renames: list | None, gate_renames: list | None,
-                          log: Path) -> str:
+def _bounded_miter_script(preps: list[str], depth: int, log: Path, with_x: bool = False) -> str:
     # Bounded equivalence: prove no input sequence makes the designs differ within
     # `depth` cycles of reset. Not a full proof, but it tells "proof limitation"
     # (induction can't close, but no divergence exists) apart from a real bug
     # (a concrete counterexample trace). -show-inputs/-show-public expose the
     # per-cycle stimulus + the `trigger` wire so a counterexample is parseable.
+    # `with_x`: an x in the candidate alone is a difference, one in the golden none.
     return "\n".join([
-        *_side_prep(gold_cmds, gold_top, "gold", clock_model, gold_renames),
-        *_side_prep(gate_cmds, gate_top, "gate", clock_model, gate_renames),
-        *_combine(),
-        "miter -equiv -make_assert -flatten gold gate miter",
+        *preps, *_combine(),
+        f"miter -equiv{' -ignore_gold_x' if with_x else ''} -make_assert -flatten gold gate miter",
         "hierarchy -top miter",
-        "opt -full",
-        _tee(log, f"sat -seq {depth} -prove-asserts -show-inputs -show-public"),
+        _KEEP_X if with_x else "opt -full",
+        _tee(log, f"sat -seq {depth} -prove-asserts -show-inputs -show-public"
+                  + (" -enable_undef -set-def-inputs" if with_x else "")),
     ]) + "\n"
 
 
@@ -511,7 +530,8 @@ def _extract_ce(out: str) -> dict | None:
     Yosys prints a per-cycle table (cycle, escaped-name, ..., value) followed by
     "SAT proof finished - model found: FAIL!" when a divergence exists. We
     locate the first cycle where the miter's `\\trigger` wire is 1 and return
-    the input (`\\in_*`) stimulus up to and including that cycle.
+    the input (`\\in_*`) stimulus up to and including that cycle. `only_x`: no
+    output bit differs in value; the candidate is just x where the golden is not.
     """
     if "model found" not in out or "FAIL" not in out:
         return None
@@ -534,7 +554,12 @@ def _extract_ce(out: str) -> dict | None:
             break
         inputs = {k: v for k, v in cycles[c].items() if k.startswith("in_")}
         trace.append((c, inputs))
-    return {"cycle": div, "trace": trace}
+    at = cycles[div]
+    pairs = [(v, at[f"gate_{k[5:]}"]) for k, v in at.items()
+             if k.startswith("gold_") and f"gate_{k[5:]}" in at]
+    differ = any({a, b} == {"0", "1"} for gold, gate in pairs for a, b in zip(gold, gate, strict=False))
+    return {"cycle": div, "trace": trace,
+            "only_x": not differ and any("x" in gate for _, gate in pairs)}
 
 
 def _format_ce(ce: dict) -> str:
@@ -558,6 +583,7 @@ def _error_tail(out: str) -> str:
 # Verdict lines, matched as whole lines of a `tee -o` file (see _LOGS).
 _STATUS_RE = re.compile(r"^\s*Of those cells (\d+) are proven and (\d+) are unproven\.\s*$", re.MULTILINE)
 _PROVEN_RE = re.compile(r"^\s*Equivalence successfully proven!\s*$", re.MULTILINE)
+_INDUCT_OK_RE = re.compile(r"^\s*Induction step proven: SUCCESS!\s*$", re.MULTILINE)
 _SAT_OK_RE = re.compile(r"^\s*SAT proof finished - no model found: SUCCESS!\s*$", re.MULTILINE)
 _SAT_FAIL_RE = re.compile(r"^\s*SAT proof finished - model found: FAIL!\s*$", re.MULTILINE)
 
@@ -590,14 +616,16 @@ def _final_port_mismatch(got: dict[str, str | None]) -> str | None:
 def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
                  gparams: dict, cparams: dict, tmp: Path,
                  wrapper: str | None, induct_depth: int,
-                 bounded_depth: int, clock_model: str) -> tuple[str, str]:
-    gold = _read_cmds(root, man["golden"], gold_top, gparams, tmp, wrapper, "gold")
-    gate = _read_cmds(root, man["candidate"], gate_top, cparams, tmp, None, "gate")
+                 bounded_depth: int, clock_model: str,
+                 synthesis: bool = True) -> tuple[str, str]:
+    gold = _read_cmds(root, man["golden"], gold_top, gparams, tmp, wrapper, "gold", synthesis)
+    gate = _read_cmds(root, man["candidate"], gate_top, cparams, tmp, None, "gate", synthesis)
     # Same scope and collision rules on both sides (see the module docstring).
     gold_names = _list_names(root, gold, gold_top, clock_model, tmp, "gold")
     gate_names = _list_names(root, gate, gate_top, clock_model, tmp, "gate")
-    if gold_names is None or gate_names is None:
-        return SKIP, "L2 could not run: yosys could not elaborate a side to list its names"
+    for side, names in (("golden", gold_names), ("candidate", gate_names)):
+        if isinstance(names, str):
+            return SKIP, f"L2 could not run: yosys could not build the {side}: {names}"
     mismatch = _port_mismatch(gold_names, gate_names)
     if mismatch:
         return FAIL, mismatch
@@ -614,7 +642,9 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
     gold_ren = _prepass_renames(gold_names, gate_names)
     gate_ren = _prepass_renames(gate_names, gold_names)
     status, detail = _equivalence(root, gold, gate, gold_top, gate_top, tmp, induct_depth,
-                                  bounded_depth, clock_model, gold_ren, gate_ren)
+                                  bounded_depth, clock_model, gold_ren, gate_ren,
+                                  netlist_check.makes_x(tmp, "gold", gold_top),
+                                  netlist_check.makes_x(tmp, "gate", gate_top))
     if status in (PASS, BOUNDED):
         for side, (_, why) in checked.items():
             if why:
@@ -626,7 +656,47 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
 
 def _equivalence(root: Path, gold: list[str], gate: list[str], gold_top: str, gate_top: str,
                  tmp: Path, induct_depth: int, bounded_depth: int, clock_model: str,
-                 gold_ren: list, gate_ren: list) -> tuple[str, str]:
+                 gold_ren: list, gate_ren: list, gold_x: bool, gate_x: bool) -> tuple[str, str]:
+    """`gold_x`, `gate_x`: that side has values that could be x."""
+    def preps(opt: str = "opt -full") -> list[str]:
+        return [*_side_prep(gold, gold_top, "gold", clock_model, gold_ren, opt),
+                *_side_prep(gate, gate_top, "gate", clock_model, gate_ren, opt)]
+
+    def sat(name: str, script_for) -> tuple[str, str]:
+        """(what the solver said, the whole log)"""
+        file = {name: tmp / f"l2_{name}.txt"}
+        full, said = _run_logged(root, script_for(file[name]), file)
+        return said[name] or "", full
+
+    def bounded(what: str, with_x: bool, passed: str | None = None) -> tuple[str, str]:
+        """Look for a difference at the outputs. Without one: `passed`, or
+        BOUNDED if the manifest asks for a depth."""
+        depth = bounded_depth if bounded_depth > 0 else _CE_PROBE_DEPTH
+        out, full = sat("bounded", lambda log: _bounded_miter_script(
+            preps(_KEEP_X if with_x else "opt -full"), depth, log, with_x))
+        if _SAT_FAIL_RE.search(out):
+            ce = _extract_ce(out)
+            if ce and ce["only_x"] and gold_x:
+                # Where both can be x, the two front ends may build logic that
+                # passes an x on differently, while simulation agrees.
+                return SKIP, (f"{what}; the candidate may be x where the golden is not, which only "
+                              f"simulation can settle: {_format_ce(ce)}")
+            if ce and ce["only_x"]:
+                what += "; the candidate becomes x"
+            # A divergence whose trace does not parse is still a FAIL.
+            return FAIL, f"{what}; " + (_format_ce(ce) if ce else
+                                        "bounded miter found a counterexample")
+        if not _SAT_OK_RE.search(out):
+            return SKIP, f"{what}; bounded check could not run — {_error_tail(full)}"
+        if passed is not None:
+            return SKIP, passed
+        if bounded_depth > 0:
+            return BOUNDED, (f"{what}, but bounded-equivalent for {depth} solver steps from reset "
+                             f"({_steps_note(depth, clock_model)}; no counterexample); "
+                             "full proof needs a stronger engine")
+        return FAIL, (f"{what}; no shallow counterexample within {depth} solver steps (likely a "
+                      "proof limitation, not a bug). Set formal.bounded_depth to claim BOUNDED.")
+
     logs = {k: tmp / f"l2_{k}.txt" for k in _LOGS}
     base_miter = tmp / "l2_basemiter.il"
     base_miter.unlink(missing_ok=True)
@@ -652,18 +722,26 @@ def _equivalence(root: Path, gold: list[str], gate: list[str], gold_top: str, ga
             return SKIP, f"L2 base check could not run: no miter — {_error_tail(log)}"
         # Agreement for every step the induction assumed, plus the one it proved.
         depth = _induct_steps(got["induct"], induct_depth) + 1
-        blog = {"base": tmp / "l2_base.txt"}
-        bfull, bgot = _run_logged(root, _base_script(base_miter, depth, blog["base"]), blog)
-        base = bgot["base"] or ""
-        if _SAT_OK_RE.search(base):
-            return PASS, (f"equiv_induct + equiv_status: equivalence successfully proven; "
-                          f"base case holds for {depth} steps from the initial state")
+        base, full = sat("base", lambda log: _base_script(base_miter, depth, log))
         if _SAT_FAIL_RE.search(base):
-            return FAIL, (f"induction closed, but the sides disagree at an $equiv point within "
-                          f"{depth} solver steps of the initial state "
-                          f"({_steps_note(depth, clock_model)}): initial values "
-                          f"differ, or uninitialised state is not reset the same way")
-        return SKIP, f"L2 base check could not run — {_error_tail(bfull)}"
+            # Perhaps only at a point inside, which no output shows.
+            return bounded("induction closed, but the sides disagree inside within "
+                           f"{depth} solver steps of the initial state "
+                           f"({_steps_note(depth, clock_model)}): initial values "
+                           "differ, or uninitialised state is not reset the same way", True)
+        if not _SAT_OK_RE.search(base):
+            return SKIP, f"L2 base check could not run — {_error_tail(full)}"
+        proven = ("equiv_induct + equiv_status: equivalence successfully proven; "
+                  f"base case holds for {depth} steps from the initial state")
+        if not gate_x:
+            return PASS, proven
+        said, _ = sat("x", lambda log: _no_new_x_script(
+            preps(_KEEP_X), max(depth, induct_depth), tmp / "l2_xmiter.il", log))
+        if _INDUCT_OK_RE.search(said):
+            return PASS, f"{proven}; the candidate is x only where the golden is"
+        what = "equal as long as the candidate is not x, which is not proven"
+        return bounded(what, True, None if bounded_depth > 0 else
+                       f"{what}. Set formal.bounded_depth to claim BOUNDED.")
     if n == 0:
         return SKIP, f"L2: equiv_status reported no unproven cells but no proof — {_error_tail(status)}"
 
@@ -672,30 +750,37 @@ def _equivalence(root: Path, gold: list[str], gate: list[str], gold_top: str, ga
     # up to a depth (proof limitation, BOUNDED). Probe depth defaults to a small
     # value when the manifest does not set bounded_depth, so the verdict carries
     # actionable info without extra configuration.
-    probe_depth = bounded_depth if bounded_depth > 0 else _CE_PROBE_DEPTH
-    blog = {"bounded": tmp / "l2_bounded.txt"}
-    bscript = _bounded_miter_script(gold, gate, gold_top, gate_top, probe_depth, clock_model,
-                                    gold_ren, gate_ren, blog["bounded"])
-    bfull, bgot = _run_logged(root, bscript, blog)
-    bout = bgot["bounded"] or ""
-    ce = _extract_ce(bout) if _SAT_FAIL_RE.search(bout) else None
-    if ce is not None:
-        return FAIL, f"{n} unproven $equiv cell(s); {_format_ce(ce)}"
-    if _SAT_OK_RE.search(bout):
-        if bounded_depth > 0:
-            return BOUNDED, (f"{n} cell(s) not inductively closed, but bounded-equivalent "
-                             f"for {bounded_depth} solver steps from reset "
-                             f"({_steps_note(bounded_depth, clock_model)}; no counterexample); "
-                             f"full proof needs a stronger engine")
-        return FAIL, (f"{n} unproven $equiv cell(s); no shallow counterexample within "
-                      f"{probe_depth} solver steps (likely a proof limitation, not a bug). "
-                      f"Set formal.bounded_depth to claim BOUNDED.")
-    if _SAT_FAIL_RE.search(bout):
-        # The solver found a divergence but its trace did not parse: still a FAIL.
-        return FAIL, f"{n} unproven $equiv cell(s); bounded miter found a counterexample"
-    # The bounded miter never reached a SAT verdict: it could not run.
-    return SKIP, (f"{n} unproven $equiv cell(s); bounded check could not run — "
-                  f"{_error_tail(bfull)}")
+    # Without x, each side gets a value of its own for a division by zero, and
+    # the difference between the two would be reported.
+    return bounded(f"{n} unproven $equiv cell(s)", gold_x or gate_x)
+
+
+def _prove_views(root: Path, man: dict, gold_top: str, gate_top: str, gparams: dict,
+                 cparams: dict, tmp: Path, wrapper: str | None, *depths) -> tuple[str, str]:
+    """Prove the design as synthesis reads it and, if its sources ask for
+    SYNTHESIS, also as simulation does. The worse verdict counts."""
+    views = [True]
+    if any(languages.asks_for_synthesis(
+            root, [*resolve_sources(root, man[side]["sources"]),
+                   *(resolve_sources(root, [wrapper]) if wrapper else [])],
+            resolve_include_dirs(root, man[side]))
+           for side in ("golden", "candidate") if man[side]["language"].lower() != "vhdl"):
+        views.append(False)
+    found = []
+    for synthesis in views:
+        # A folder of its own: nothing the other run left may be read.
+        work = Path(tempfile.mkdtemp(prefix="view_", dir=tmp))
+        try:
+            status, detail = _prove_yosys(root, man, gold_top, gate_top, gparams, cparams, work,
+                                          wrapper, *depths, synthesis=synthesis)
+        except ToolMissing as exc:
+            status, detail = SKIP, str(exc)
+        except (RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
+            status, detail = FAIL, f"could not run: {exc}"
+        if len(views) > 1:
+            detail = f"with{'' if synthesis else 'out'} SYNTHESIS defined: {detail}"
+        found.append((status, detail))
+    return min(found, key=lambda f: (FAIL, SKIP, BOUNDED, PASS).index(f[0]))
 
 
 def _yosys_has_unescape(root: Path) -> bool:
@@ -767,8 +852,8 @@ def prove(manifest_path: str) -> LayerResult:
                     # Per proof: one that cannot run must not hide what the
                     # others found.
                     try:
-                        status, detail = _prove_yosys(root, man, gold_top, gate_top,
-                                                      gparams, cparams, tmp, wrapper, induct_depth,
+                        status, detail = _prove_views(root, man, gold_top, gate_top, gparams,
+                                                      cparams, tmp, wrapper, induct_depth,
                                                       bounded_depth, clock_model)
                     except ToolMissing as exc:
                         status, detail = SKIP, str(exc)
