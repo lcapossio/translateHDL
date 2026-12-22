@@ -101,8 +101,10 @@ version SKIPs every SystemVerilog design. 0.72 is fine.
 | a constant call of a function that keeps a static variable between calls | `function automatic` |
 | a function without `automatic` that may return before its result is set whole (also one that sets it bit by bit in a loop), or uses it earlier | `function automatic`, or set the result first |
 | `always @(...)` without an edge whose list lacks a signal the block reads, also inside a function it calls; `always @*` that reads no signal | `always_comb` |
-| a function that reads a signal of its module (or another bit or element of the one it is given), called in an `assign`, a net declaration or a port connection; such a task called in `always_comb` | pass the signal as an argument |
+| a function that reads a signal of its module (or another bit or element of the one it is given), called in an `assign`, a net declaration, a port connection or a clock edge; such a task called in `always_comb` | pass the signal as an argument |
 | a signal read before the same combinational block assigns it, also through `<=`, a static variable of a function, or a held value that is set again later | assign it first, with `=`; move the read of a held value to its own block |
+| an assertion that reads a signal before the same combinational block sets it | set it first |
+| a recursive function without `automatic` | `function automatic` |
 | `ref` arguments, and `inout` ones on the slang in 0.72 | `input` and `output` arguments, or the return value |
 | an assignment to `{<<n{...}}` with n above 1 | one assignment per slice |
 | a module with ports but no contents | its real source, or a model of it |

@@ -237,6 +237,12 @@ def _written(node) -> set[int]:
     return out
 
 
+def _starts_from(sub: dict, addr: int | None) -> bool:
+    """Whether the initialiser of a variable in this subroutine reads `addr`."""
+    return any(addr in _reads(n.get("initializer"))
+               for n in _nodes([sub.get("members"), sub.get("body")]) if n.get("kind") == "Variable")
+
+
 def _statements(node) -> list:
     """The statements of a block, in order."""
     while isinstance(node, dict) and node.get("kind") == "Block":
@@ -429,10 +435,35 @@ class _Checker:
     def _forgets(sub: dict, var: dict) -> bool:
         """Whether no call can see what an earlier one left in this static variable."""
         try:
-            return var.get("initializer") is None \
+            return var.get("initializer") is None and not _starts_from(sub, var.get("addr")) \
                 and _set_after(sub.get("body"), var.get("addr")) is not False
         except _ReadUnset:
             return False
+
+    @staticmethod
+    def _maybe_unset(body, addr: int | None) -> bool:
+        """Whether this code may read a signal it has not set yet."""
+        try:
+            return not _set_after(body, addr)
+        except _ReadUnset:
+            return True
+
+    def asserted_early(self, body) -> None:
+        """Refuse an assertion that sees a signal as it was before this
+        combinational block sets it; the netlist checks a later value."""
+        code = self._with_locals(body)
+        accesses = list(self._in_order(code))
+        accesses += [(ref, "set") for ref, what in accesses if what == "set late"]
+        asserted = set()
+        for ref, what in accesses:
+            addr = self.same.get(ref, ref)
+            var = self.signals.get(addr, self.args.get(addr, {}))
+            if what == "asserted":
+                asserted.add(addr)
+            elif what.startswith("set") and addr in asserted \
+                    and var.get("lifetime") != "Automatic" and self._maybe_unset(body, ref):
+                self.refuse(f"an assertion that reads '{var.get('name')}' before the same "
+                            "block sets it")
 
     def _call_impure(self, node: dict) -> bool:
         if node.get("kind") != "Call":
@@ -560,12 +591,29 @@ class _Checker:
         if sub.get("defaultLifetime") != "Static":
             return False
         try:
-            return any(_set_after(sub.get("body"), n["addr"]) is False
+            return any(_starts_from(sub, n["addr"])
+                       or _set_after(sub.get("body"), n["addr"]) is False
                        for n in _nodes(sub.get("members"))
                        if n.get("kind") == "Variable" and "addr" in n
                        and "compiler_generated" in str(n.get("flags")))
         except _ReadUnset:
             return True
+
+    def _calls_itself(self, addr: int) -> bool:
+        """Whether a static subroutine can be entered again before it is done:
+        both calls then share its arguments, slang gives each its own."""
+        if self.subs[addr].get("defaultLifetime") != "Static":
+            return False
+        seen, todo = set(), [addr]
+        while todo:
+            for n in _nodes(self.subs[todo.pop()].get("body")):
+                called = _addr(n.get("subroutine")) if n.get("kind") == "Call" else None
+                if called == addr:
+                    return True
+                if called in self.subs and called not in seen:
+                    seen.add(called)
+                    todo.append(called)
+        return False
 
     # --- when simulation runs a combinational block ---------------------------
     def outside(self, node, what, only: str = "", seen: frozenset = frozenset()) -> set[int]:
@@ -633,7 +681,9 @@ class _Checker:
             value = _literal(node["conditions"][0].get("expr", {}).get("constant"))
             if isinstance(value, int):
                 return self._live(node.get("ifTrue" if value else "ifFalse"))
-        if node.get("kind") == "Case" and node.get("expr", {}).get("constant") is not None:
+        if node.get("kind") == "Case" and node.get("expr", {}).get("constant") is not None \
+                and all(e.get("constant") is not None for i in node.get("items", ())
+                        for e in i.get("expressions", ())):
             value = _literal(node["expr"]["constant"])
             arms = [i.get("stmt") for i in node.get("items", ()) if value in {
                 _literal(e.get("constant")) for e in i.get("expressions", ())}]
@@ -657,7 +707,7 @@ class _Checker:
                         f"{where}")
 
     def _in_order(self, node, seen: frozenset = frozenset()):
-        """(address, "read", "set" or "set late") for every access, in order."""
+        """(address, "read", "asserted", "set" or "set late") for every access, in order."""
         if isinstance(node, list):
             for val in node:
                 yield from self._in_order(val, seen)
@@ -667,6 +717,10 @@ class _Checker:
         if kind in ("ForLoop", "ForeachLoop", "WhileLoop"):
             once = [e for val in node.values() for e in self._in_order(val, seen)]
             yield from once + once
+        elif kind == "ImmediateAssertion":
+            for val in node.values():
+                for addr, what in self._in_order(val, seen):
+                    yield addr, "asserted" if what == "read" else what
         elif kind == "Assignment" or (kind == "UnaryOp" and node.get("op") in _INCREMENTS):
             target = node.get("left", node.get("operand"))
             sets, reads = _split_target(target)
@@ -732,7 +786,7 @@ class _Checker:
                 var = self.signals.get(addr, self.args.get(addr, {}))
                 if var.get("lifetime") == "Automatic" or addr in fresh or (statics_only and addr in top):
                     continue
-                if what == "read":
+                if what in ("read", "asserted"):
                     read.add(addr)
                     continue
                 names.add(var.get("name"))
@@ -764,7 +818,8 @@ class _Checker:
             if kind == "Instance":
                 self.where = f"instance '{node.get('name')}'"
                 self.not_a_stub(node.get("body"))
-                self.updates(node.get("connections"), "a port connection")
+                for connection in node.get("connections") or ():    # each waits on its own
+                    self.updates(connection, "a port connection")
             if kind == "ModportPort" and "internalSymbol" not in node and \
                     (node.get("explicitConnection") or {}).get("kind") != "NamedValue":
                 self.refuse(f"the modport port '{node.get('name')}', which is not one whole signal")
@@ -823,7 +878,8 @@ class _Checker:
     def on_PrimitiveInstance(self, node, clocked):
         if _name(node.get("primitiveType")) not in _GATES:
             self.refuse(f"primitive `{_name(node.get('primitiveType'))}`")
-        self.updates(node.get("ports"), "a gate connection")
+        for port in node.get("ports") or ():
+            self.updates(port, "a gate connection")
         self.children(node, clocked, ("delay",))
 
     def on_ProceduralBlock(self, node, _clocked):
@@ -844,10 +900,12 @@ class _Checker:
             self.visit(body["stmt"], clocked)
             if not clocked:
                 self.wakes_up(body["timing"], body["stmt"])
+                self.asserted_early(body["stmt"])
         elif proc == "Initial":
             self.at_start(body)
         elif proc in ("AlwaysComb", "AlwaysLatch"):
             self.visit(body)
+            self.asserted_early(body)
             code = self._with_locals(body)
             if self._changing(self.outside(code, _reads, "Task")) - self._own(body) \
                     - self._changing(_reads(code) | self.outside(code, _reads, "Function")):
@@ -866,6 +924,7 @@ class _Checker:
         if kind == "SignalEvent" and set(timing) == {"kind", "expr", "edge"} \
                 and timing["edge"] in ("None", "PosEdge", "NegEdge"):
             self.visit(timing["expr"])
+            self.updates(timing["expr"], "an event control")
             return timing["edge"] != "None"
         self.refuse(f"`always` with event control `{kind}`"
                     + (" and iff" if "iff" in timing else ""))
@@ -911,6 +970,9 @@ class _Checker:
             if node.get("constant") is not None and self.keeps_state(addr):
                 self.refuse(f"a constant call of '{self.subs[addr].get('name')}', which keeps a "
                             "static variable between calls (declare it `automatic`)")
+            if self._calls_itself(addr):
+                self.refuse(f"the recursive function '{self.subs[addr].get('name')}' "
+                            "(declare it `automatic`)")
             if self._keeps_result(addr):
                 self.refuse(f"the function '{self.subs[addr].get('name')}', whose result is not "
                             "always set (declare it `automatic`)")

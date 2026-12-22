@@ -52,6 +52,40 @@ def _verdict(tmp_path, golden, candidate, name):
 # --- SystemVerilog: golden, right, its verdict, wrong, its verdict -----------
 # None: no translation of that kind is worth a run.
 SV = {
+    "latch-reads-later-set": (
+        "logic [3:0] q, t; always_latch begin if (en) q = t; t = a; end assign y = {4'd0, q};",
+        None, None, "reg [3:0] q; always @* if (en) q = a; always @* y = {4'd0, q};", SKIP),
+    "latch-reads-earlier-set": (
+        "logic [3:0] q, t; always_latch begin t = a; if (en) q = t; end assign y = {4'd0, q};",
+        "reg [3:0] q; always @* if (en) q = a; always @* y = {4'd0, q};", PASS,
+        "reg [3:0] q; always @* if (en) q = b; always @* y = {4'd0, q};", FAIL),
+    "early-read-quoted-name": (
+        "logic [3:0] \\t\"x ; always_comb begin y = {4'd0, \\t\"x }; \\t\"x = a; end",
+        None, None, "always @* y = {4'd0, a};", SKIP),
+    "early-read-backslash-name": (
+        "logic [3:0] \\t\\x ; always_comb begin y = {4'd0, \\t\\x }; \\t\\x = a; end",
+        None, None, "always @* y = {4'd0, a};", SKIP),
+    "hidden-read-other-port": (
+        "function automatic [3:0] f(input [3:0] x); return x ^ b; endfunction\n"
+        "s u (.i(f(a)), .j(b), .o(y)); endmodule\n"
+        "module s (input logic [3:0] i, j, output logic [7:0] o); assign o = {4'd0, i};",
+        None, None, "always @* y = {4'd0, a ^ b};", SKIP),
+    "hidden-read-clock-edge": (
+        "function automatic logic g(input logic c); return c & en; endfunction\n"
+        "always_ff @(posedge g(clk)) y <= {4'd0, a};",
+        None, None, "wire g = clk & en; always @(posedge g) y <= {4'd0, a};", SKIP),
+    "static-recursion": (
+        "function [3:0] f(input [3:0] n); if (n == 0) f = 0;\n"
+        "else begin f = f(n - 4'd1); f = f + n; end endfunction assign y = {4'd0, f(4'd3)};",
+        None, None, "always @* y = 8'd6;", SKIP),
+    "static-result-in-initialiser": (
+        "function [3:0] f(input [3:0] n); automatic logic [3:0] o = f; f = n; f = f ^ o;\n"
+        "endfunction always_ff @(posedge clk) y <= {4'd0, f(a)};",
+        None, None, "always @(posedge clk) y <= {4'd0, a};", SKIP),
+    "case-true-reads-items": (
+        "logic t; always @* case (1'b1) a[0]: t = 1; default: t = 0; endcase\n"
+        "assign y = {7'd0, t};",
+        "always @* y = {7'd0, a[0]};", PASS, "always @* y = {7'd0, a[1]};", FAIL),
     "ref-argument": (
         "logic [3:0] t; function automatic void inc(ref logic [3:0] x); x = x + 4'd1; endfunction\n"
         "always_comb begin t = a; inc(t); y = {4'd0, t}; end",
@@ -468,11 +502,38 @@ ASSERTS = {
 @needs_yosys
 @pytest.mark.parametrize("name", ASSERTS)
 def test_property_verdicts(tmp_path, name):
-    body, want = ASSERTS[name]
-    src = _source(body, "v")
-    man = _sv_manifest(tmp_path, src, ("c_m.v", src[1]), properties={
+    _check_assertions(tmp_path, *ASSERTS[name], 0, "v")
+
+
+SV_ASSERTS = {
+    "asserted-before-set": ("logic [3:0] t; always_comb begin assert (t == a); t = a;\n"
+                            "y = {4'd0, t}; end", SKIP),
+    "assumed-before-set": ("logic [3:0] t; always_comb begin assume (t == b); t = a;\n"
+                           "y = {4'd0, t}; end always_comb assert (a == b);", SKIP),
+    "asserted-after-set": ("logic [3:0] t; always_comb begin t = a; assert (t == a);\n"
+                           "y = {4'd0, t}; end", PASS),
+    "asserted-then-set-again": ("logic [3:0] t; always_comb begin t = a; assert (t == a);\n"
+                                "t = b; y = {4'd0, t}; end", PASS),
+    "asserted-in-loop": ("always_comb begin for (int i = 0; i < 4; i++) begin y[i] = a[i];\n"
+                         "y[i + 4] = 0; end for (int j = 0; j < 4; j++) assert (y[j] == a[j]); end",
+                         PASS, 4),       # unrolled
+    "asserted-wrong": ("logic [3:0] t; always_comb begin t = a; assert (t == b);\n"
+                       "y = {4'd0, t}; end", FAIL),
+}
+
+
+@needs_slang
+@pytest.mark.parametrize("name", SV_ASSERTS)
+def test_systemverilog_property_verdicts(tmp_path, name):
+    body, want, *count = SV_ASSERTS[name]
+    _check_assertions(tmp_path, body, want, *(count or [0]), "sv")
+
+
+def _check_assertions(tmp_path, body, want, count, lang):
+    src = _source(body, lang)
+    man = _sv_manifest(tmp_path, src, ("c_" + src[0], src[1]), properties={
         "enabled": True, "mode": "prove", "single_clock": True, "sides": ["golden"],
-        "expect_asserts": body.count("assert ("), "modules": [{"name": "m"}]})
+        "expect_asserts": count or body.count("assert ("), "modules": [{"name": "m"}]})
     res = properties.check(man)
     assert res.status == want, res.items
 

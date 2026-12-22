@@ -62,6 +62,13 @@ def uncomment(text: str) -> str:
     return re.sub(r'(?m)^([^"\n]*?) +# .*$', r"\1", text)
 
 
+def _unquote(text: str) -> str:
+    """The value of an RTLIL string."""
+    codes = {"n": "\n", "t": "\t"}
+    return re.sub(r"\\([0-7]{1,3}|.)", lambda m: chr(int(m[1], 8)) if m[1][0] in "01234567"
+                  else codes.get(m[1], m[1]), text[1:-1])
+
+
 def modules(text: str) -> list[Module]:
     """The modules of an RTLIL file; names are those of the file."""
     out: list[Module] = []
@@ -89,7 +96,7 @@ def modules(text: str) -> list[Module]:
                 if way in words[:-1]:
                     mod.ports[name] = way
             if "hdlname" in attrs:
-                mod.source[name] = attrs["hdlname"].strip('"')
+                mod.source[name] = _unquote(attrs["hdlname"])
             elif name.startswith("\\"):
                 mod.source[name] = name[1:]
         elif line.startswith("  cell "):

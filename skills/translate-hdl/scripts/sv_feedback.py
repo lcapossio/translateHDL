@@ -161,7 +161,12 @@ def early_reads(netlist: str, blocks: list[CombBlock]) -> list[str]:
                     if any(name in block.names and mine & block.names
                            and name not in block.settled for block in blocks):
                         found.add(name)
-                elif not latch and bit in sets and name in mine:
+                elif latch:
+                    # What the block assigned before is resolved, so a signal
+                    # it sets that is still read by name is set later.
+                    if any(name in block.names and mine & block.names for block in blocks):
+                        found.add(name)
+                elif bit in sets and name in mine:
                     found.add(name)
     return sorted(found)
 

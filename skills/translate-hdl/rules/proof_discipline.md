@@ -33,6 +33,9 @@ divergence into a silent one. Identify and match across sides:
   sides (FPGA power-up), so a dropped `= 0` initialiser is not reported.
   GHDL optimises its netlist before L2 sees it and may fold an uninitialised
   VHDL signal (`'U'` is a synthesis don't-care), which then has no zero start.
+  A VHDL integer or subtype whose range does not begin at 0 (`integer range 3 to 12`)
+  starts at its first value in simulation, but at 0 here: the right translation FAILs
+  and one that starts at 0 PASSes. Give it an initial value on a copy of the golden.
 - **Ports**: both sides must have the same port names (after unescaping, one
   to one) with the same directions, or L2 FAILs before proving anything.
   `inout` ports are not modelled (equiv_make leaves their external drive
