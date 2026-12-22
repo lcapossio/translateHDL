@@ -1204,8 +1204,8 @@ def _sv_manifest(tmp_path, golden, candidate, *, top="m", module=None, **section
     sides = {}
     for side, (name, text) in (("golden", golden), ("candidate", candidate)):
         (tmp_path / name).write_text(text)
-        sides[side] = {"language": "systemverilog" if name.endswith(".sv") else "verilog",
-                       "top": top, "sources": [name]}
+        lang = {".sv": "systemverilog", ".vhd": "vhdl"}.get(Path(name).suffix, "verilog")
+        sides[side] = {"language": lang, "top": top, "sources": [name]}
     man = {**sides, "synth": {"enabled": True},
            "formal": {"enabled": True, "induct_depth": 6, "bounded_depth": 12,
                       "modules": [{"name": top, **(module or {})}]}, **sections}
@@ -1844,8 +1844,8 @@ def test_sv_held_value_the_rewrite_misses_is_never_a_proof(tmp_path, monkeypatch
     src = ("g.sv", SV_HEAD + HELD["case"][0].format("") + "\nendmodule\n")
     monkeypatch.setattr(languages, "_latch_held_values", lambda text: text)
     res = formal_equiv.prove(_sv_manifest(tmp_path, src, src))
-    assert res.status == FAIL
-    assert "combinational loop" in res.items[0][2]
+    assert res.status == SKIP
+    assert "read before it is assigned" in res.items[0][2]
 
 
 def test_sv_held_value_must_not_be_read_outside_its_latch():

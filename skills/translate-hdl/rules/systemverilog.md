@@ -94,10 +94,13 @@ version SKIPs every SystemVerilog design. 0.72 is fine.
 | --- | --- |
 | `$readmemh`, `$sreadmemh`, `$sformat`, `$swrite`, `$random`, ... | an array or string literal: `initial rom = '{8'h11, 8'h22, ...};` |
 | `case`, or a condition that could be x, in an `initial` block or a function it calls | `if ... else` on parameters or 2-state variables (`int`, `bit`) |
-| an unpacked struct or union without an initialiser (defaults of its members are lost) | `struct packed`, or `s_t s = '{...};` |
+| an unpacked struct or union without an initialiser, also as a function's return value (defaults of its members are lost) | `struct packed`, or `s_t s = '{...};` |
 | a constant call of a function that keeps a static variable between calls | `function automatic` |
-| `always @(...)` without an edge whose list lacks a signal the block reads, also inside a function it calls | `always_comb` |
-| a signal read before the same combinational block assigns it | assign it first |
+| `always @(...)` without an edge whose list lacks a signal the block reads, also inside a function it calls; `always @*` that reads no signal | `always_comb` |
+| a function that reads a signal of its module, called in an `assign`, a net declaration or a port connection; such a task called in `always_comb` | pass the signal as an argument |
+| a signal read before the same combinational block assigns it, also through `<=`, a static variable of a function, or a held value that is set again later | assign it first, with `=`; move the read of a held value to its own block |
+| `ref` arguments | `input`, `output` or `inout` arguments, or the return value |
+| an assignment to `{<<n{...}}` with n above 1 | one assignment per slice |
 | a module with ports but no contents | its real source, or a model of it |
 | `fork` in an `initial` block | `begin ... end`, or a declaration initialiser |
 | `@(...)`, `wait` or `#` inside a statement or `initial` | a counter or extra registers |
@@ -111,9 +114,11 @@ version SKIPs every SystemVerilog design. 0.72 is fine.
 
 `#` delays on a continuous assignment, and `q <= #1 d` in a clocked block, are
 accepted and ignored, as in Verilog. `$display` and similar are ignored.
-A combinational loop in either side's SystemVerilog fails instead of being proven.
-A held value that is read and then assigned again in one block can be reported as
-such a loop; move the read to its own block.
+Legal code that slang cannot build, such as a register with both an asynchronous set
+and reset or one clocked on both edges, SKIPs; code it finds wrong FAILs.
+A combinational loop FAILs L1 and SKIPs L2.
+A static function that returns without setting its result keeps the old one in
+simulation. The netlist has x there, so even a right translation FAILs.
 Code between `// synopsys translate_off` and `translate_on` is not compared.
 To support another construct, add it to `sv_ast.py` with a test that proves a
 right translation and refutes a wrong one.

@@ -206,6 +206,10 @@ pair. `tests/fixtures/svpkt/` does the same for SystemVerilog, with a broken
 translation that differs only at a non-default parameter. The broken case must fail every comparison layer — that's how we know the
 harness actually detects divergence instead of rubber-stamping.
 
+`tests/test_regressions.py` holds designs that once got a wrong verdict, and compares
+the verdict on random designs with Icarus. `FUZZ_SEEDS=1000:200 pytest
+tests/test_regressions.py -k random` tries more of them.
+
 ## Toolchain
 
 GHDL · Icarus Verilog · Yosys (with ghdl-yosys-plugin for VHDL/PSL properties

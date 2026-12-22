@@ -29,17 +29,23 @@ divergence into a silent one. Identify and match across sides:
   undriven): a design with one SKIPs L2; prove it through a wrapper that
   splits each pin into in/out/enable.
 - **Hierarchy**: every submodule is flattened and compared, `keep_hierarchy` or not.
-- **Black boxes / sub-IP**: a module without contents, or marked `blackbox`, SKIPs:
+- **Black boxes / sub-IP**: a module without contents, or marked `blackbox`, SKIPs
+  (one that has no outputs either, such as a monitor stub, is left out):
   nothing that depends on it would be compared. Give both sides the same model of
   it, or prove the modules around it.
 - **Undriven nets** that an output depends on are x, and x agrees with anything: a
   difference still FAILs, but a proof becomes a SKIP.
 - **Loops**: a combinational loop is never proven, also through latches or an async
   reset (a register that clears itself, a master/slave latch pair): the solver may
-  find no value for it, and then everything holds. L2 SKIPs; a loop in the logic of a
-  SystemVerilog side FAILs as "could not run", which is no evidence of a divergence.
-- **Tri-states**: the solver has no `z`, so a net with one, or with several drivers,
-  SKIPs. On a copy, split it into data and enable.
+  find no value for it, and then everything holds. L2 SKIPs, even if no output depends
+  on the loop. In SystemVerilog a loop in plain logic also FAILs L1.
+- **Tri-states**: the solver has no `z`, so a net with one, or with several drivers
+  (a constant counts as one), SKIPs. On a copy, split it into data and enable.
+  All of this holds for L2b too.
+- **Assertions (L2b)**: a condition that can be x counts as violated, and a register
+  without a start value can start with any. An `assume` that can never hold
+  (`assume (0)`) proves everything and is **not** detected: show that each assumption
+  can be met.
 - **Memory init**: RAM/ROM contents must match. Uninitialised state is only
   assumed equal once it is paired by name; both sides are `rename -unescape`d
   so generate-scoped names (`gen.mem` vs GHDL's `gen_mem`) line up. State that
@@ -54,10 +60,12 @@ divergence into a silent one. Identify and match across sides:
 - Verilog `full_case` on a combinational `case` that leaves values uncovered SKIPs:
   Yosys makes them don't-cares, simulation holds the old value. Add a `default`.
   `parallel_case` is ignored: the first match wins, as in simulation.
+- `x` in a Verilog `case` item SKIPs on Yosys 0.63, which takes it as a wildcard.
 - **Verilog that simulates differently from its synthesis** is compared as
   synthesised: an incomplete sensitivity list, a signal read before the same
-  combinational block assigns it, code under `translate_off`. L2 can PASS while
-  simulation differs, so run L3 too. In SystemVerilog the first two SKIP.
+  combinational block assigns it, a function called in an `assign` that reads a
+  signal it is not given, code under `translate_off`. L2 can PASS while
+  simulation differs, so run L3 too. In SystemVerilog the first three SKIP.
 - **X / undefined**: faithful synthesizable RTL must not depend on `x` / `'U'`.
 
 If a module only proves under constrained inputs, the divergence lives in
