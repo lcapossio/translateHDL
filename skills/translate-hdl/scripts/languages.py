@@ -466,13 +466,15 @@ class SystemVerilog(Verilog):
 
     def lint(self, root, sources, *, std="2017", include_dirs=None) -> None:
         # No top here, so slang picks every uninstantiated module; L1's Yosys
-        # structural check then elaborates the manifest's top.
+        # structural check then elaborates the manifest's top. Not --lint-only:
+        # newer yosys-slang releases reject it.
         missing = self.missing_tools(root)
         if missing:
             raise ToolMissing(missing)
         files = " ".join(self._path(root, s) for s in sources)
         script = "\n".join([*_slang_setup(tool("yosys")),
-                            f"{self._base(root, std, include_dirs)} --lint-only {files}"]) + "\n"
+                            f"{self._base(root, std, include_dirs)} --ast-compilation-only "
+                            f"{files}"]) + "\n"
         _, out = run_output([tool("yosys"), "-"], root, input_text=script)
         _slang_verdict(out, "lint")
 
