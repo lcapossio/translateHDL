@@ -45,7 +45,9 @@ from pathlib import Path
 
 import latch_check
 import netlist_check
+import rtlil
 import sv_ast
+import sv_feedback
 from _common import ToolMissing, have, require, run, run_capture, run_output, tool
 
 
@@ -225,14 +227,52 @@ def _check_latches(root: Path, cmds: list[str], top: str, *then: str) -> str:
     return out
 
 
-def _has_invented_default(rtlil: str) -> bool:
-    """Whether a `case` in this netlist has the default that full_case adds.
+def _has_invented_default(netlist: str) -> bool:
+    """Whether a full_case switch in this netlist has the default it adds.
 
-    read_verilog gives every value the case does not cover an x. A default
-    written in the source starts with an empty `assign { } { }` instead.
+    read_verilog gives every value such a `case` does not cover an x. Unlike a
+    default from the source, that arm has no source location.
     """
-    return bool(re.search(r"(?m)^ +case *\n(?:^ +attribute .*\n)*^ +assign (?!\{ \} )\S.* "
-                          r"(?:\d+'x+|\{[^\n]*'x+[^\n]*\})$", rtlil))
+    known = rtlil.names(netlist)
+    switches: list[list[bool]] = []     # per open switch: full_case, in the invented arm
+    attrs = ""
+    for line in rtlil.uncomment(netlist).splitlines():
+        words = line.split()
+        if words[:1] == ["attribute"]:
+            attrs += f" {words[1]} "
+            continue
+        if words[:1] == ["switch"]:
+            switches.append([" \\full_case " in attrs, False])
+        elif words[:1] == ["end"] and switches:
+            switches.pop()
+        elif words[:1] == ["case"] and switches:
+            switches[-1][1] = switches[-1][0] and len(words) == 1 and " \\src " not in attrs
+        elif words[:1] == ["assign"] and switches and switches[-1][1]:
+            target, value = rtlil.assignment(line) or ("", "")
+            # The address of a memory write that does not happen may be x.
+            if "$memwr$" not in known.get(target, target) and re.search(r"'[01-]*x", value):
+                return True
+        attrs = ""
+    return False
+
+
+# In simulation an x in a `case` item never matches a 0 or 1.
+_X_ITEM = re.compile(r"(?m)^ +case (?:.*[ ,])?\d+'[01-]*x")
+_X_ITEM_PROBE = """module probe (input [1:0] a, output reg y);
+  always @* case (a) 2'b0x: y = 1; 2'b1x: y = 1; default: y = 0; endcase
+endmodule
+"""
+
+
+@lru_cache(maxsize=None)
+def _x_items_are_sound(yosys: str) -> bool:
+    """Whether this Yosys knows that; 0.63 takes the x for a wildcard."""
+    with tempfile.TemporaryDirectory(prefix="thdl_xitem_") as tmp:
+        (Path(tmp) / "probe.v").write_text(_X_ITEM_PROBE, encoding="utf-8")
+        _, out = run_output([yosys, "-"], Path(tmp), input_text="\n".join([
+            "read_verilog probe.v", "hierarchy -top probe", "proc",
+            "sat -prove y 0 -enable_undef -set-def-inputs probe"]) + "\n")
+    return bool(re.search(r"(?m)^SAT proof finished - no model found: SUCCESS!$", out))
 
 
 def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | None) -> list[str]:
@@ -257,6 +297,9 @@ def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | No
         refused = exc                   # it may stand only with the attributes
     if all(f.exists() for f in names):
         text, live = (f.read_text(encoding="utf-8", errors="surrogateescape") for f in names)
+        if _X_ITEM.search(live) and not _x_items_are_sound(tool("yosys")):
+            raise ToolMissing(["a Yosys that never matches an x in a `case` item "
+                               "(0.63 does; see rules/proof_discipline.md)"])
         if _CASE_ATTRIBUTES.search(text):
             if _has_invented_default(live):
                 raise ToolMissing(["a Yosys that holds the old value where a `full_case` case has "
@@ -272,6 +315,18 @@ def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | No
     if refused:
         raise refused
     return cmds
+
+
+class CombinationalLoop(ToolMissing):
+    """A loop in a SystemVerilog side: a lint error, and nothing L2 can prove."""
+
+    def __init__(self, what: str):
+        super().__init__([what])
+        self.args = (what,)
+
+
+class Rejected(RuntimeError):
+    """slang reported errors."""
 
 
 class Language:
@@ -631,14 +686,26 @@ class SystemVerilog(Verilog):
         netlist = Path(workdir or root) / f"_sv_netlist_{top}.il"
         netlist.unlink(missing_ok=True)     # never a previous configuration's
         rel = yosys_path(os.path.relpath(netlist, root))
-        out = _run_slang(root, [*setup, f"{read} --no-proc --dump-ast", f"write_rtlil {rel}"],
-                         f"elaboration of '{top}'", supported_only=True)
+        try:
+            out = _run_slang(root, [*setup, f"{read} --no-proc --dump-ast", f"write_rtlil {rel}"],
+                             f"elaboration of '{top}'", supported_only=True)
+        except Rejected as exc:
+            # Raises if the design itself is wrong. What is left is legal code
+            # that has no netlist here (a register with async set and reset).
+            _run_slang(root, [*setup, f"{read} --ast-compilation-only"], f"elaboration of '{top}'")
+            raise ToolMissing([f"a SystemVerilog reader that can build this: {exc}"]) from exc
         if params:
             sv_ast.check_params(sv_ast.split_dump(out)[0], top, params)
         text = netlist.read_text(encoding="utf-8")
         text = _CASE_ATTRIBUTES.sub("", text)
+        text = _latch_held_values(text)
+        early = sv_feedback.early_reads(text, sv_ast.comb_blocks(sv_ast.split_dump(out)[0]))
+        if early:
+            raise ToolMissing([f"a front end known to handle '{early[0]}' read before it is "
+                               "assigned in a combinational block (see "
+                               "rules/systemverilog.md, section 4)"])
         # newline: the RTLIL reader refuses CRLF.
-        netlist.write_text(_latch_held_values(text), encoding="utf-8", newline="\n")
+        netlist.write_text(text, encoding="utf-8", newline="\n")
         cmds = [f"read_rtlil {rel}", f"hierarchy -check -top {top}"]
         # A loop left over is a held value the rewrite missed, or one in the
         # design; the solver may settle it at any value.
@@ -649,7 +716,7 @@ class SystemVerilog(Verilog):
                                f"{out[-300:]}")
         loop = re.search(r"found logic loop in module .*", out)
         if loop:
-            raise RuntimeError(f"combinational loop in '{top}': {loop.group(0)}")
+            raise CombinationalLoop(f"combinational loop in '{top}': {loop.group(0)}")
         return cmds
 
     def lint(self, root, sources, *, std="2017", include_dirs=None, top=None,
@@ -805,10 +872,11 @@ def _run_slang(root: Path, cmds: list[str], what: str, *, supported_only: bool =
                 raise RuntimeError(f"{what} cannot be checked: {exc}") from exc
     if built:
         return out
-    diags = [ln for ln in lines if re.search(r"\berror:", ln, re.IGNORECASE)]
+    diags = [ln for ln in lines
+             if re.search(r"\berror:", ln, re.IGNORECASE) and not ln.startswith(('"', "{"))]
     if not any(re.search(r":\d+: *error:", ln, re.IGNORECASE) for ln in diags):
-        diags = [ln for ln in lines if ln][-8:]     # the reason is not on an error line
-    raise RuntimeError(f"slang rejected {what}: " + ("; ".join(diags[:8]) or "no output"))
+        diags = [ln for ln in lines if ln and ln[0] not in '"{}[]'][-8:]     # the reason is not on an error line
+    raise Rejected(f"slang rejected {what}: " + ("; ".join(diags[:8]) or "no output"))
 
 
 class Vhdl(Language):

@@ -77,6 +77,8 @@ def _lint_side(root: Path, side: dict, res: LayerResult, label: str, params: dic
                 ok, detail = _yosys_check(root, lang, side["top"], sources,
                                           params, std, incdirs)
                 res.add(f"{label}: yosys structural check", PASS if ok else FAIL, detail)
+            except languages.CombinationalLoop as exc:
+                res.add(f"{label}: yosys structural check", FAIL, str(exc))
             except ToolMissing as exc:
                 res.add(f"{label}: yosys structural check", SKIP, str(exc))
             except Exception as exc:  # noqa: BLE001 - report any structural failure
