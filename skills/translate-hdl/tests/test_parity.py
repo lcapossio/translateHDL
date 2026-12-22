@@ -1226,12 +1226,13 @@ def test_sv_wide_integer_parameter_is_refused(tmp_path):
 
 @needs_slang
 def test_sv_readmem_is_never_compared(tmp_path):
-    # slang drops the call: any two ROMs would be equivalent.
+    # Some slang versions drop the call: any two ROMs would be equivalent.
     rom = ("module m (input logic clk, input logic [1:0] a, output logic [7:0] y);\n"
            "logic [7:0] r [4]; initial $readmemh(\"%s\", r);\n"
            "always_ff @(posedge clk) y <= r[a]; endmodule\n")
-    man = _sv_manifest(tmp_path, ("g.sv", rom % "a.hex"), ("c.sv", rom % "missing.hex"))
+    man = _sv_manifest(tmp_path, ("g.sv", rom % "a.hex"), ("c.sv", rom % "b.hex"))
     (tmp_path / "a.hex").write_text("11\n22\n33\n44\n")
+    (tmp_path / "b.hex").write_text("55\n66\n77\n88\n")
     for layer in (lint.lint, formal_equiv.prove, synth_compare.compare):
         assert _run(layer, man) == SKIP, layer
 

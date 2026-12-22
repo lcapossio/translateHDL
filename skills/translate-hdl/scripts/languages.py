@@ -454,9 +454,7 @@ class SystemVerilog(Verilog):
             probe = Path(tmp) / "param_probe.sv"
             probe.write_text(f"module translatehdl_param_probe;\n"
                              f"  {top} #({overrides}) dut ();\nendmodule\n", encoding="utf-8")
-            # --relax-enum-conversions: -G sets an enum parameter from an
-            # integer, an instance override would not.
-            _run_slang(root, [*setup, f"{base} --ast-compilation-only --relax-enum-conversions "
+            _run_slang(root, [*setup, f"{base} --ast-compilation-only "
                                       f"--top translatehdl_param_probe {files} "
                                       f"{self._path(root, probe)}"],
                        f"parameters {vals} of '{top}'")
@@ -473,6 +471,8 @@ class SystemVerilog(Verilog):
         files = " ".join(self._path(root, s) for s in sources)
         vals = self._param_values(params)
         if vals:
+            # A manifest sets an enum parameter by its integer value.
+            base += " --relax-enum-conversions"
             self._check_params(root, top, files, vals, base, setup)
         gen = "".join(f" -G {k}={v}" for k, v in vals.items())
         return setup, base + (f" --top {top}{gen}" if top else "") + f" {files}"
@@ -495,10 +495,12 @@ class SystemVerilog(Verilog):
                          f"elaboration of '{top}'")
         call = re.search(r'"subroutine": "(\$readmem[hb])"', out)
         if call:
-            # slang drops the call without a warning: the memory would be
-            # compared as if it were never initialised.
+            # Older slang front ends drop the call without a warning, and the
+            # memory would be compared as if it were never initialised. Newer
+            # ones load it; refused on both, so a verdict does not depend on
+            # the version.
             raise ToolMissing([f"a SystemVerilog front end that loads {call.group(1)} contents "
-                               "(slang ignores the call; see rules/systemverilog.md)"])
+                               "(not every slang version does; see rules/systemverilog.md)"])
         text = netlist.read_text(encoding="utf-8")
         # newline: the RTLIL reader refuses CRLF.
         netlist.write_text(re.sub(r"(?m)^\s*attribute \\(?:full|parallel)_case\b.*\n", "", text),
@@ -556,7 +558,9 @@ def _run_slang(root: Path, cmds: list[str], what: str) -> str:
     if (any(re.match(r"Build succeeded: 0 errors\b", ln) for ln in lines) and marker in lines):
         return out
     diags = [ln for ln in lines if "error:" in ln or ln.startswith("ERROR")]
-    raise RuntimeError(f"slang rejected {what}: " + ("; ".join(diags[:6]) or "no verdict printed"))
+    if not any("error:" in ln for ln in diags):
+        diags = [ln for ln in lines if ln][-8:]     # the reason is not on an error line
+    raise RuntimeError(f"slang rejected {what}: " + ("; ".join(diags[:8]) or "no output"))
 
 
 class Vhdl(Language):

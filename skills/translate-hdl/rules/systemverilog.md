@@ -56,8 +56,8 @@ Interfaces below the top are fine.
   the register, the first matching arm wins. The harness removes the "don't care"
   marks slang derives from them. A translation that relies on such a don't-care
   therefore FAILs; cover every value or add a `default`.
-- `$readmemh` / `$readmemb`: slang ignores the call, so a design that uses one
-  SKIPs instead of comparing uninitialised memories. Give the contents as an
+- `$readmemh` / `$readmemb`: older slang versions silently ignore the call, so a
+  design that uses one SKIPs instead of comparing uninitialised memories. Give the contents as an
   array initialiser (`initial rom = '{8'h11, 8'h22, ...};`) to prove it.
 - **Simulation (L3)**: Icarus `-g2012`, which covers less of the language (no
   interfaces). Sources slang accepts and Icarus does not SKIP L3, so the run is
