@@ -114,8 +114,9 @@ version SKIPs every SystemVerilog design. 0.72 is fine.
 
 `#` delays on a continuous assignment, and `q <= #1 d` in a clocked block, are
 accepted and ignored, as in Verilog. `$display` and similar are ignored.
-Legal code that slang cannot build, such as a register with both an asynchronous set
-and reset or one clocked on both edges, SKIPs; code it finds wrong FAILs.
+Legal code that the slang in use cannot build SKIPs, such as a register clocked on
+both edges or, on 0.72, one with both an asynchronous set and reset. Code it finds
+wrong FAILs.
 A combinational loop FAILs L1 and SKIPs L2.
 A static function that returns without setting its result keeps the old one in
 simulation. The netlist has x there, so even a right translation FAILs.

@@ -160,11 +160,6 @@ SV = {
         "always @(a) y = {4'd0, R[a[1:0]]};",
         "always @* case (a[1:0]) 0: y = 3; 1: y = 9; 2: y = 1; default: y = 12; endcase", PASS,
         "always @* case (a[1:0]) 0: y = 3; 1: y = 9; 2: y = 1; default: y = 13; endcase", FAIL),
-    "set-and-reset": (
-        "always_ff @(posedge clk or posedge rst or posedge en)\n"
-        "if (rst) y <= 0; else if (en) y <= 255; else y <= {4'd0, a};",
-        "always @(posedge clk or posedge rst or posedge en)\n"
-        "if (rst) y <= 0; else if (en) y <= 255; else y <= {4'd0, a};", SKIP, None, None),
 }
 
 
@@ -177,6 +172,17 @@ def test_systemverilog_verdicts(tmp_path, name):
             res = _verdict(tmp_path, _source(golden, "sv"), _source(body, "v"),
                            "right" if body is right else "wrong")
             assert res.status == want, res.items
+
+
+@needs_slang
+def test_register_with_async_set_and_reset(tmp_path):
+    """slang in Yosys 0.72 cannot build it, later ones can."""
+    body = ("(posedge clk or posedge rst or posedge en)\n"
+            "if (rst) y <= 0; else if (en) y <= {}; else y <= {{4'd0, a}};")
+    golden = _source("always_ff @" + body.format(255), "sv")
+    right, wrong = (_verdict(tmp_path, golden, _source("always @" + body.format(n), "v"), str(n))
+                    for n in (255, 254))
+    assert (right.status, wrong.status) in ((PASS, FAIL), (SKIP, SKIP)), (right.items, wrong.items)
 
 
 # --- Verilog and VHDL --------------------------------------------------------
