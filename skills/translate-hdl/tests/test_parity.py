@@ -803,13 +803,13 @@ def _main_run(status=None, base=None, ports=_PORTS, log="", induct=_INDUCT_K2, m
     return runs
 
 
-def _fake_yosys(monkeypatch, tmp_path, runs, may_be_x=False):
+def _fake_yosys(monkeypatch, tmp_path, runs, may_be_x=False, bounded_depth=0):
     # Drive _prove_yosys with canned yosys runs, in order. A main run with
     # `miter` leaves the base miter file behind, as the real one does.
     it = iter([r for group in runs for r in (group if isinstance(group, list) else [group])])
     scripts = []
 
-    def run_logged(root, script, logs):
+    def run_logged(root, script, logs, timeout=None):
         scripts.append(script)
         log, got, miter = next(it)
         if miter:
@@ -823,7 +823,7 @@ def _fake_yosys(monkeypatch, tmp_path, runs, may_be_x=False):
     monkeypatch.setattr(formal_equiv.netlist_check, "problems", lambda *a: ("", ""))
     monkeypatch.setattr(formal_equiv.netlist_check, "makes_x", lambda *a: may_be_x)
     st, detail = formal_equiv._prove_yosys(Path("."), {"golden": {}, "candidate": {}}, "t", "t",
-                                           {}, {}, tmp_path, None, 8, 0, "clk2fflogic")
+                                           {}, {}, tmp_path, None, 8, bounded_depth, "clk2fflogic")
     _fake_yosys.scripts = scripts
     return st, detail
 
@@ -862,7 +862,8 @@ def test_base_case_verdicts(monkeypatch, tmp_path):
     # Induction closed but the sides disagree from the initial state -> FAIL,
     # whether or not an output shows it within the depth.
     for shown in (_SAT_FAIL, _SAT_OK):
-        st, detail = fy(monkeypatch, tmp_path, [_main_run(_PROVEN, _SAT_FAIL), _bounded(shown)])
+        st, detail = fy(monkeypatch, tmp_path, [_main_run(_PROVEN, _SAT_FAIL), _bounded(shown),
+                                                _bounded(shown)])
         assert st == FAIL and "initial state" in detail
     # ... and no verdict if that could not be looked for.
     st, detail = fy(monkeypatch, tmp_path, [_main_run(_PROVEN, _SAT_FAIL), _bounded(None)])
@@ -871,11 +872,22 @@ def test_base_case_verdicts(monkeypatch, tmp_path):
     x_run = [_main_run(_PROVEN, _SAT_OK), ("", {"x": "Induction step proven: SUCCESS!\n"}, False)]
     assert fy(monkeypatch, tmp_path, x_run, True)[0] == PASS
     for said in (None, _SAT_OK, "Reached maximum number of time steps -> proof failed.\n"):
-        for shown, want in ((_SAT_FAIL, FAIL), (_SAT_OK, SKIP), (None, SKIP)):
+        for shown, want in ((_SAT_FAIL, FAIL), (_SAT_OK, SKIP)):
             st, _ = fy(monkeypatch, tmp_path, [_main_run(_PROVEN, _SAT_OK), (
-                "", {"x": said}, False), _bounded(shown)], True)
+                "", {"x": said}, False), _bounded(_SAT_OK), _bounded(shown)], True)
             assert st == want
-    st, detail = fy(monkeypatch, tmp_path, [_main_run(_PROVEN, _SAT_FAIL), _bounded(_SAT_FAIL)])
+    # A search that knows x and takes too long is tried once more, less deep.
+    # What that one shows is all the verdict may claim.
+    for plain, short, want in ((_SAT_OK, _SAT_OK, BOUNDED), (_SAT_OK, _SAT_FAIL, FAIL),
+                               (_SAT_OK, None, SKIP), (_SAT_FAIL, _SAT_OK, SKIP),
+                               (_SAT_FAIL, _SAT_FAIL, FAIL), (_SAT_FAIL, None, SKIP)):
+        st, detail = fy(monkeypatch, tmp_path, [_main_run(_UNPROVEN), _bounded(plain),
+                                                _bounded(None), _bounded(short)], True, 80)
+        assert st == want, detail
+        assert "-seq 20 " in fy.scripts[-1]
+        assert st != BOUNDED or "for 20 of them" in detail
+    st, detail = fy(monkeypatch, tmp_path, [_main_run(_PROVEN, _SAT_FAIL), _bounded(_SAT_FAIL),
+                                            _bounded(_SAT_FAIL)])
     assert st == FAIL and "initial state" in detail
     # Yosys died in the base check, or never wrote the miter -> SKIP, never PASS.
     assert fy(monkeypatch, tmp_path, [_main_run(_PROVEN, "ERROR: out of memory")])[0] == SKIP

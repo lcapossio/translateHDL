@@ -82,7 +82,8 @@ divergence into a silent one. Identify and match across sides:
   synthesised: an incomplete sensitivity list, a signal read before the same
   combinational block assigns it, a function called in an `assign` that reads a
   signal it is not given, an `always @*` that reads nothing (`always @* y = 1;` never
-  runs, so `y` stays x: use `assign`), code under `translate_off`. L2 can PASS while
+  runs, so `y` stays x: use `assign`), code under `translate_off`. L2b likewise checks
+  an assertion ahead of the assignment with the value assigned later. L2 can PASS while
   simulation differs, so run L3 too. In SystemVerilog the first four SKIP.
 - **`SYNTHESIS`**: Yosys defines it, simulators do not. If the sources ask for it, L2
   proves the design both with and without it, and reports the worse verdict and which
@@ -93,6 +94,8 @@ divergence into a silent one. Identify and match across sides:
   only where the golden is; else the result is BOUNDED, or FAIL if an output shows it.
   Where both sides can be x, the netlists may pass it on differently from simulation:
   a candidate that differs only in being x is then a SKIP. Run L3 for those.
+  These searches are slow and stop after a minute; a BOUNDED then says for how many
+  of its steps x was checked. Quote that too.
 
 If a module only proves under constrained inputs, the divergence lives in
 unreachable or don't-care space. **Record it, don't hide it.**

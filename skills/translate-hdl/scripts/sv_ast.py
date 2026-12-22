@@ -681,13 +681,16 @@ class _Checker:
             value = _literal(node["conditions"][0].get("expr", {}).get("constant"))
             if isinstance(value, int):
                 return self._live(node.get("ifTrue" if value else "ifFalse"))
-        if node.get("kind") == "Case" and node.get("expr", {}).get("constant") is not None \
-                and all(e.get("constant") is not None for i in node.get("items", ())
-                        for e in i.get("expressions", ())):
+        if node.get("kind") == "Case" and node.get("expr", {}).get("constant") is not None:
             value = _literal(node["expr"]["constant"])
-            arms = [i.get("stmt") for i in node.get("items", ()) if value in {
-                _literal(e.get("constant")) for e in i.get("expressions", ())}]
-            return self._live([*arms[:1]] or node.get("defaultCase"))
+            for item in node.get("items", ()):
+                items = [e.get("constant") for e in item.get("expressions", ())]
+                if value in {_literal(c) for c in items}:
+                    return self._live(item.get("stmt"))
+                if None in items:       # only simulation knows whether it matches
+                    break
+            else:
+                return self._live(node.get("defaultCase"))
         return {key: self._live(val) for key, val in node.items()}
 
     @staticmethod

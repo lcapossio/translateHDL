@@ -86,6 +86,9 @@ SV = {
         "logic t; always @* case (1'b1) a[0]: t = 1; default: t = 0; endcase\n"
         "assign y = {7'd0, t};",
         "always @* y = {7'd0, a[0]};", PASS, "always @* y = {7'd0, a[1]};", FAIL),
+    "case-true-first-item-constant": (
+        "logic t; always @* case (1'b1) 1'b1: t = 1; a[0]: t = b[0]; endcase\n"
+        "assign y = {7'd0, t};", None, None, "always @* y = 8'd1;", SKIP),
     "ref-argument": (
         "logic [3:0] t; function automatic void inc(ref logic [3:0] x); x = x + 4'd1; endfunction\n"
         "always_comb begin t = a; inc(t); y = {4'd0, t}; end",

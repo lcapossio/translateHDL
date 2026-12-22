@@ -441,8 +441,11 @@ def _point_miter(path: Path) -> list[str]:
             f"write_rtlil {path.as_posix()}"]
 
 
-# Per SAT instance; a proof that takes longer is not made.
-_X_TIMEOUT = 300
+# Seconds for a search that knows x, which is far slower than one that does not.
+# A limit on the process: YoWASP ignores `sat -timeout`.
+_X_TIMEOUT = 60
+# Solver steps to try when the full depth takes too long.
+_X_DEPTH = 20
 
 
 def _no_new_x_script(preps: list[str], steps: int, miter: Path, log: Path) -> str:
@@ -454,7 +457,7 @@ def _no_new_x_script(preps: list[str], steps: int, miter: Path, log: Path) -> st
     return "\n".join([
         *preps, *_combine(), "equiv_make gold gate equiv", "hierarchy -top equiv",
         "clean -purge", _KEEP_X, "equiv_struct", *_point_miter(miter),
-        _tee(log, f"sat -tempinduct -maxsteps {steps} -timeout {_X_TIMEOUT} -prove-asserts "
+        _tee(log, f"sat -tempinduct -maxsteps {steps} -prove-asserts "
                   "-enable_undef -set-def-inputs -set-init-zero basemiter"),
     ]) + "\n"
 
@@ -588,12 +591,16 @@ _SAT_OK_RE = re.compile(r"^\s*SAT proof finished - no model found: SUCCESS!\s*$"
 _SAT_FAIL_RE = re.compile(r"^\s*SAT proof finished - model found: FAIL!\s*$", re.MULTILINE)
 
 
-def _run_logged(root: Path, script: str, logs: dict[str, Path]) -> tuple[str, dict[str, str | None]]:
+def _run_logged(root: Path, script: str, logs: dict[str, Path],
+                timeout: float | None = None) -> tuple[str, dict[str, str | None]]:
     # Run one yosys script; return its whole log (for error messages only) and
     # the text of each `tee -o` file, None for one the run never reached.
     for f in logs.values():
         f.unlink(missing_ok=True)
-    _, log = run_output([tool("yosys"), "-"], root, input_text=script)
+    try:
+        _, log = run_output([tool("yosys"), "-"], root, input_text=script, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return f"stopped after {timeout:g} s", dict.fromkeys(logs)
     return log, {k: f.read_text(encoding="utf-8") if f.exists() else None
                  for k, f in logs.items()}
 
@@ -662,18 +669,35 @@ def _equivalence(root: Path, gold: list[str], gate: list[str], gold_top: str, ga
         return [*_side_prep(gold, gold_top, "gold", clock_model, gold_ren, opt),
                 *_side_prep(gate, gate_top, "gate", clock_model, gate_ren, opt)]
 
-    def sat(name: str, script_for) -> tuple[str, str]:
+    def sat(name: str, script_for, timeout: float | None = None) -> tuple[str, str]:
         """(what the solver said, the whole log)"""
         file = {name: tmp / f"l2_{name}.txt"}
-        full, said = _run_logged(root, script_for(file[name]), file)
+        full, said = _run_logged(root, script_for(file[name]), file, timeout)
         return said[name] or "", full
+
+    def search(depth: int, with_x: bool) -> tuple[str, str]:
+        return sat("bounded", lambda log: _bounded_miter_script(
+            preps(_KEEP_X if with_x else "opt -full"), depth, log, with_x),
+            _X_TIMEOUT if with_x else None)
 
     def bounded(what: str, with_x: bool, passed: str | None = None) -> tuple[str, str]:
         """Look for a difference at the outputs. Without one: `passed`, or
         BOUNDED if the manifest asks for a depth."""
         depth = bounded_depth if bounded_depth > 0 else _CE_PROBE_DEPTH
-        out, full = sat("bounded", lambda log: _bounded_miter_script(
-            preps(_KEEP_X if with_x else "opt -full"), depth, log, with_x))
+        out, full = search(depth, False)
+        differ, note = bool(_SAT_FAIL_RE.search(out)), ""
+        # Without x a golden x gets a value of its own on each side, so that
+        # search finds too much; and it cannot see an x of the candidate.
+        if with_x and (differ or (gate_x and _SAT_OK_RE.search(out))):
+            for steps in sorted({depth, min(depth, _X_DEPTH)}, reverse=True):
+                out, full = search(steps, True)
+                if _SAT_FAIL_RE.search(out) or _SAT_OK_RE.search(out):
+                    break
+            if differ and steps < depth and _SAT_OK_RE.search(out):
+                return SKIP, (f"{what}; they differ within {depth} solver steps, perhaps only "
+                              "where the golden is x, which took too long to tell")
+            if steps < depth:
+                note = f"; the candidate is x only where the golden is for {steps} of them"
         if _SAT_FAIL_RE.search(out):
             ce = _extract_ce(out)
             if ce and ce["only_x"] and gold_x:
@@ -692,7 +716,7 @@ def _equivalence(root: Path, gold: list[str], gate: list[str], gold_top: str, ga
             return SKIP, passed
         if bounded_depth > 0:
             return BOUNDED, (f"{what}, but bounded-equivalent for {depth} solver steps from reset "
-                             f"({_steps_note(depth, clock_model)}; no counterexample); "
+                             f"({_steps_note(depth, clock_model)}; no counterexample){note}; "
                              "full proof needs a stronger engine")
         return FAIL, (f"{what}; no shallow counterexample within {depth} solver steps (likely a "
                       "proof limitation, not a bug). Set formal.bounded_depth to claim BOUNDED.")
@@ -736,7 +760,7 @@ def _equivalence(root: Path, gold: list[str], gate: list[str], gold_top: str, ga
         if not gate_x:
             return PASS, proven
         said, _ = sat("x", lambda log: _no_new_x_script(
-            preps(_KEEP_X), max(depth, induct_depth), tmp / "l2_xmiter.il", log))
+            preps(_KEEP_X), max(depth, induct_depth), tmp / "l2_xmiter.il", log), _X_TIMEOUT)
         if _INDUCT_OK_RE.search(said):
             return PASS, f"{proven}; the candidate is x only where the golden is"
         what = "equal as long as the candidate is not x, which is not proven"
