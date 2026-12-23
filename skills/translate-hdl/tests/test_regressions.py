@@ -1189,7 +1189,8 @@ def test_random_design_verdict_agrees_with_simulation(tmp_path, seed):
 
 
 # --- the netlist that the proofs with x use, against the source in Icarus ------
-REGS = "reg [3:0] m [0:3]; integer k; initial for (k = 0; k < 4; k = k + 1) m[k] = k;\n"
+# Not in a loop: Yosys 0.63 crashes while it reads some of those.
+REGS = "reg [3:0] m [0:3]; initial begin m[0] = 0; m[1] = 1; m[2] = 2; m[3] = 3; end\n"
 IN_SIMULATION = {
     "if": "always @* if (t) y = 1; else y = 2;",
     "if-not": "always @* if (!t) y = 1; else y = 2;",

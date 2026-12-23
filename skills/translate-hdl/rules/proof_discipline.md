@@ -95,6 +95,7 @@ divergence into a silent one. Identify and match across sides:
   `reg [8:1] m [0:3]`) SKIPs: Yosys writes other bits. Declare the word as `[n:0]` on a
   copy, or write it whole.
 - `x` in a Verilog `case` item SKIPs on Yosys 0.63, which takes it as a wildcard.
+- Some `for` loops in an `initial` SKIP on Yosys 0.63, which crashes reading them.
 - **Verilog that simulates differently from its synthesis** is compared as
   synthesised: an incomplete sensitivity list, a signal read before the same
   combinational block assigns it, a function called in an `assign` that reads a
