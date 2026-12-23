@@ -101,7 +101,9 @@ divergence into a silent one. Identify and match across sides:
   combinational block assigns it, a function called in an `assign` that reads a
   signal it is not given, an `always @*` that reads nothing that changes (`always @* y = 1;`
   never runs, so `y` stays x: use `assign`) or only signals with a start value (it then
-  does not run before one of them changes), code under `translate_off`. L2b likewise checks
+  does not run before one of them changes), code under `translate_off`,
+  a register written with `=` in one clocked block and read in another (a race: L2 takes
+  the value from before the edge). L2b likewise checks
   an assertion ahead of the assignment with the value assigned later. L2 can PASS while
   simulation differs, so run L3 too. In SystemVerilog the first four SKIP.
 - **`SYNTHESIS`**: Yosys defines it, simulators do not. If the sources ask for it, L2
