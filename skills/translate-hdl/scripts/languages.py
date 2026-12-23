@@ -51,6 +51,7 @@ import sv_ast
 import sv_feedback
 import sv_two_state
 import verilog_arrays
+import vhdl_starts
 from _common import ToolMissing, have, require, run, run_capture, run_output, tool
 
 
@@ -89,6 +90,20 @@ def _check_string_param(key: str, val: str) -> None:
         raise ValueError(f"parameter {key}={val!r}: string values must be printable ASCII")
 
 
+def _vhdl_tree(root: Path, sources: list[str], std: str) -> ET.Element | None:
+    """GHDL's analysed tree of `sources` (`ghdl --file-to-xml`), None without one.
+    It names the files by their absolute path."""
+    try:
+        with tempfile.TemporaryDirectory(prefix=".thdl_xml_") as tmp:
+            res = subprocess.run(
+                [tool("ghdl"), "--file-to-xml", f"--std={std}", "-fsynopsys",
+                 *(str((Path(root) / s).resolve()) for s in sources)],
+                cwd=tmp, capture_output=True, check=False)
+        return None if res.returncode else ET.fromstring(res.stdout)
+    except (OSError, ET.ParseError):
+        return None
+
+
 def vhdl_string_generics(root: Path, sources: list[str], top: str, std: str) -> set[str]:
     """Lower-case names of `top`'s generics whose type is exactly STD.STANDARD.STRING.
 
@@ -97,19 +112,8 @@ def vhdl_string_generics(root: Path, sources: list[str], top: str, std: str) -> 
     uncertain (GHDL error, no or several `top` entities, no unique STRING)
     gives the empty set, which only makes ghdl_generic_args stricter.
     """
-    try:
-        with tempfile.TemporaryDirectory(prefix=".thdl_xml_") as tmp:
-            res = subprocess.run(
-                [tool("ghdl"), "--file-to-xml", f"--std={std}", "-fsynopsys",
-                 *(str((Path(root) / s).resolve()) for s in sources)],
-                cwd=tmp, capture_output=True, check=False)
-    except OSError:
-        return set()
-    if res.returncode:
-        return set()
-    try:
-        tree = ET.fromstring(res.stdout)
-    except ET.ParseError:
+    tree = _vhdl_tree(root, sources, std)
+    if tree is None:
         return set()
     units = list(tree.iter("library_unit"))
     string_ids = {d.get("id")
@@ -1081,11 +1085,37 @@ class Vhdl(Language):
         require("ghdl")
         self._analyze(root, sources, std)
 
+    def _with_starts(self, root: Path, sources: list[str], std: str, workdir: Path) -> list[str]:
+        """`sources`, analysed, with the start values `ghdl --synth` leaves out written
+        into copies in `workdir` (see vhdl_starts)."""
+        self._analyze(root, sources, std)
+        tree = _vhdl_tree(root, sources, std)
+        if tree is None:
+            raise ToolMissing(["a GHDL that can list the declarations of these VHDL sources "
+                               "(`ghdl --file-to-xml`), for their start values"])
+        paths = [(Path(root) / s).resolve() for s in sources]
+        try:
+            copies, names = vhdl_starts.explicit(tree, {str(p): p for p in paths}, Path(workdir))
+        except vhdl_starts.Unsupported as exc:
+            raise ToolMissing([f"a way to give {exc} the start value it has in simulation, the "
+                               "leftmost of its type (write it on a copy)"]) from exc
+        if not copies:
+            return sources
+        listed = ", ".join(sorted(set(names)))
+        print(f"+ start value taken from the type: {listed}", flush=True)
+        changed = [str(copies.get(str(p), s)) for p, s in zip(paths, sources)]
+        try:
+            self._analyze(root, changed, std)
+        except subprocess.CalledProcessError as exc:
+            raise ToolMissing([f"a way to give {listed} the start value of simulation, the "
+                               "leftmost of the type (write it on a copy)"]) from exc
+        return changed
+
     def netlist(self, root: Path, top: str, sources: list[str], out: Path, *,
                 std: str = "08", params: dict[str, int] | None = None) -> None:
         """Emit a Verilog netlist for `top` via ghdl --synth (VHDL->Yosys bridge)."""
         require("ghdl")
-        self._analyze(root, sources, std)
+        self._with_starts(root, sources, std, out.parent)
         gen = ghdl_generic_args(params, _string_generics_needed(root, sources, top, std, params))
         with out.open("w", encoding="utf-8") as handle:
             print(f"+ ghdl --synth --out=verilog {top} > {out}", flush=True)
@@ -1117,7 +1147,10 @@ class Vhdl(Language):
         # instead of trusting that everything written was read.
         # Availability of that plugin is the caller's check (see properties.py).
         require("ghdl", "yosys")
-        files = " ".join(yosys_path(s) for s in [*sources, *(props or [])])
+        read = self._with_starts(root, sources, std, workdir or root)
+        for cf in root.glob("work-obj*.cf"):
+            cf.unlink()
+        files = " ".join(yosys_path(s) for s in [*read, *(props or [])])
         # Generic overrides are plain options and must precede the source files:
         # everything after `-e` is read as a unit name. This mirrors the option
         # order of the `ghdl --synth` call in netlist() above, which is the one

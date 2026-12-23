@@ -18,12 +18,13 @@ import subprocess
 from pathlib import Path
 
 import formal_equiv
+import languages
 import lint
 import properties
 import pytest
 import rtlil
 import sv_feedback
-from _common import BOUNDED, FAIL, PASS, SKIP, have, tool
+from _common import BOUNDED, FAIL, PASS, SKIP, ToolMissing, have, tool
 from test_parity import SOUND_SLANG, _run, _sv_manifest, needs_slang
 
 needs_yosys = pytest.mark.skipif(not have("yosys"), reason="needs yosys")
@@ -1137,3 +1138,163 @@ def test_vhdl_enum_with_an_unused_code(tmp_path, right, want):
     man = _sv_manifest(tmp_path, ("g.vhd", VHDL_STATES), _source(STATES % right, "v"))
     report = formal_equiv.prove(man)
     assert report.status == want, report.items
+
+
+# --- VHDL signals without an initial value start at the leftmost of their type
+STARTS_VHDL = """library ieee; use ieee.std_logic_1164.all;
+package p is
+constant TOP : integer := 9;
+subtype five_t is integer range 5 to TOP;
+type e_t is (A0, B0, C0, D0);
+type r_t is record
+	n : five_t; f : integer range TOP - 1 downto 0; v : std_logic_vector(1 downto 0);
+end record r_t;
+type a_t is array (natural range <>) of positive;
+type m_t is array (0 to 1, 0 to 2) of integer range 3 to 4;
+type n_t is array (0 to 1) of r_t;
+end;
+library ieee; use ieee.std_logic_1164.all; use work.p.all;
+entity sub is generic (LO : integer := 3); port (clk, en : in std_logic;
+	q : out integer range LO to 9); end;
+architecture r of sub is begin
+process (clk) begin if rising_edge(clk) then if en = '1' then q <= 7; end if; end if; end process; end;
+library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all; use work.p.all;
+entity m is generic (LO : integer := 4);
+port (clk, rst, en : in std_logic; a, b : in std_logic_vector(3 downto 0);
+	y : out std_logic_vector(7 downto 0)); end;
+architecture r of m is %s begin
+%s
+y <= std_logic_vector(to_signed(%s, 8)); end;
+"""
+STARTS_BENCH = """library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;
+entity tb is end; architecture t of tb is signal c : std_logic := '0';
+signal n : std_logic_vector(3 downto 0) := x"0"; signal y : std_logic_vector(7 downto 0);
+begin u: entity work.m port map (c, c, c, n, n, y);
+process begin wait for 1 ns; report "start=" & integer'image(to_integer(unsigned(y))); wait; end process;
+end;
+"""
+WHEN_EN = "process (clk) begin if rising_edge(clk) then if en = '1' then %s; end if; end if; end process;"
+# The declaration, the logic, the output; the output once `en` was seen.
+STARTS = {
+    "range": ("signal n : integer range 3 to 12;", WHEN_EN % "n <= 7", "n", 7),
+    "two-names": ("signal k, n : integer range 3 to 12;", WHEN_EN % "n <= 7; k <= 6", "n + k", 13),
+    "generic": ("signal n : integer range LO + 1 to 12;", WHEN_EN % "n <= 7", "n", 7),
+    "literal-in-the-range": ("signal n : integer range character'pos('(') -- 40; to\n to 50;",
+                             WHEN_EN % "n <= 41", "n", 41),
+    "downto": ("signal n : integer range 9 downto 0;", WHEN_EN % "n <= 2", "n", 2),
+    "negative": ("signal n : integer range -3 to 4;", WHEN_EN % "n <= 2", "n", 2),
+    "integer": ("signal n : integer;", WHEN_EN % "n <= 0", "n / 2**24", 0),
+    "positive": ("signal n : positive range 2 to 9;", WHEN_EN % "n <= 7", "n", 7),
+    "subtype-in-package": ("signal n : work.p.five_t;", WHEN_EN % "n <= 7", "n", 7),
+    "enum": ("subtype s_t is e_t range C0 to D0; signal n : s_t;", WHEN_EN % "n <= D0",
+             "e_t'pos(n)", 3),
+    "record": ("signal n : r_t;", WHEN_EN % "n.n <= 7; n.f <= 1", "n.n * 10 + n.f", 71),
+    "array": ("signal n : a_t(1 to 2);", WHEN_EN % "n(1) <= 7", "n(1) + n(2)", 8),
+    "array-of-two-dimensions": ("signal n : m_t;", WHEN_EN % "n(1, 2) <= 4",
+                                "n(0, 1) * 10 + n(1, 2)", 34),
+    "array-of-records": ("signal n : n_t;", WHEN_EN % "n(1).n <= 7", "n(0).n * 10 + n(1).n", 57),
+    "output-of-an-instance": ("signal n : integer range LO to 9;",
+                              "u: entity work.sub generic map (LO) port map (clk, en, n);", "n", 7),
+    "undriven": ("signal n : integer range 3 to 12; signal k : integer range 0 to 9;",
+                 WHEN_EN % "k <= 1", "n + k", 4),
+    "generate": ("signal k : integer range 0 to 15;",
+                 "g: for i in 1 to 1 generate signal n : positive; begin " + WHEN_EN % "n <= 7"
+                 + " k <= n; end generate;", "k", 7),
+    "variable": ("signal k : integer range 0 to 15;",
+                 "process (clk) variable n : r_t; begin if rising_edge(clk) then if en = '1' then "
+                 "n.n := 7; end if; end if; k <= n.n; end process;", "k", 7),
+}
+
+
+def _starts(name: str) -> str:
+    return STARTS_VHDL % STARTS[name][:3]
+
+
+def _simulated_start(work: Path, source: str) -> int:
+    """What the output shows in GHDL's simulation before anything happened."""
+    work.mkdir()
+    (work / "s.vhd").write_text(source + STARTS_BENCH, encoding="utf-8")
+    subprocess.run([tool("ghdl"), "-a", "--std=08", "s.vhd"], cwd=work, check=True)
+    subprocess.run([tool("ghdl"), "-e", "--std=08", "tb"], cwd=work, check=True)
+    out = subprocess.run([tool("ghdl"), "-r", "--std=08", "tb"], cwd=work, check=True,
+                         capture_output=True, text=True)
+    return int(re.search(r"start=(\d+)", out.stdout + out.stderr)[1])
+
+
+@needs_yosys
+@needs_ghdl
+@pytest.mark.parametrize("name", STARTS)
+def test_vhdl_start_value_is_the_one_of_simulation(tmp_path, name):
+    source, end = _starts(name), STARTS[name][3]
+    start = _simulated_start(tmp_path / "sim", source)
+    assert start not in (0, end)
+    body = f"reg [7:0] s = %d; assign y = s; always @(posedge clk) if (en) s <= {end};"
+    for init, want in ((start, PASS), (0, FAIL)):
+        report = _verdict(tmp_path, ("g.vhd", source), _source(body % init, "v"), f"golden{init}")
+        assert report.status == want, (init, report.items)
+        # The same with the VHDL as the translation.
+        report = _verdict(tmp_path, _source(body % init, "v"), ("c.vhd", source), f"candidate{init}")
+        assert report.status == want, (init, report.items)
+
+
+@needs_yosys
+@needs_ghdl
+@pytest.mark.parametrize("given", ["", " := 1"])
+@pytest.mark.parametrize("start,wrap,want", [("reg [3:0] n = 1;", 5, PASS), ("reg [3:0] n;", 5, BOUNDED),
+                                             ("reg [3:0] n = 1;", 6, FAIL)])
+def test_vhdl_start_value_that_is_never_seen(tmp_path, given, start, wrap, want):
+    # The counter shows only after a reset. Whether the VHDL writes its start value or
+    # leaves it to the type is the same.
+    golden = (STARTS_VHDL % (
+        f"signal n : integer range 1 to 12{given}; signal ok : std_logic := '0';",
+        "process (clk) begin if rising_edge(clk) then if rst = '1' then n <= 1; ok <= '1'; "
+        "elsif en = '1' then if n = 5 then n <= 1; else n <= n + 1; end if; end if; end if; "
+        "end process;", "n")).replace("(n, 8));", "(n, 8)) when ok = '1' else x\"00\";")
+    candidate = _source(
+        f"{start} reg ok = 0; assign y = ok ? {{4'd0, n}} : 8'd0; always @(posedge clk)\n"
+        f"if (rst) begin n <= 1; ok <= 1; end else if (en) n <= n == {wrap} ? 1 : n + 1;", "v")
+    report = _verdict(tmp_path, ("g.vhd", golden), candidate, "one")
+    assert report.status == want, report.items
+
+
+@needs_yosys
+@needs_ghdl
+@pytest.mark.parametrize("comb", ["n <= 4 when en = '1' else 5;",
+                                  "process (all) begin n <= 5; if en = '1' then n <= 4; end if; end process;"])
+def test_vhdl_start_value_of_plain_logic_changes_nothing(tmp_path, comb):
+    golden = STARTS_VHDL % ("signal n : integer range 3 to 9;", comb, "n")
+    for value, want in (("4", PASS), ("3", FAIL)):
+        report = _verdict(tmp_path, ("g.vhd", golden),
+                          _source(f"assign y = en ? {value} : 5;", "v"), "w" + value)
+        assert report.status == want, report.items
+
+
+@needs_yosys
+@needs_ghdl
+def test_vhdl_start_value_in_a_property_check(tmp_path):
+    if properties._ghdl_yosys_args(tmp_path) is None:
+        pytest.skip("needs the GHDL plugin of Yosys")
+    source = STARTS_VHDL % (STARTS["range"][0], STARTS["range"][1] + "\n%s", "n")
+    for low, want in ((3, PASS), (4, FAIL)):
+        work = tmp_path / str(low)
+        work.mkdir()
+        (work / "g.vhd").write_text(source % (
+            "default clock is rising_edge(clk); -- psl\n"
+            f"assert always (n >= {low});"), encoding="utf-8")
+        cmds = languages.get("vhdl").yosys_read_formal(work, "m", ["g.vhd"], workdir=work)
+        script = "\n".join([*properties._prep(cmds, "m", work / "stat.json"),
+                            properties._sat_cmd("prove", 5, properties._sat_log(work / "stat.json"))])
+        status, detail = properties._check_module(
+            work, script + "\n", "prove", 5, 60, work / "stat.json", 1, "m",
+            properties._ghdl_yosys_args(work))
+        assert status == want, detail
+
+
+@needs_ghdl
+def test_vhdl_start_value_that_cannot_be_written_skips(tmp_path):
+    source = STARTS_VHDL % (
+        "constant c : std_logic_vector(3 to 9) := (others => '0'); signal n : integer range c'range;",
+        WHEN_EN % "n <= 7", "n")
+    (tmp_path / "s.vhd").write_text(source, encoding="utf-8")
+    with pytest.raises(ToolMissing, match="'n'"):
+        languages.get("vhdl").netlist(tmp_path, "m", ["s.vhd"], tmp_path / "out.v")
