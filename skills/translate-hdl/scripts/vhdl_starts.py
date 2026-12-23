@@ -39,6 +39,68 @@ class Unsupported(Exception):
     """A start value that cannot be written into the source."""
 
 
+# The Verilog that GHDL writes for a register with an asynchronous reset has no
+# start value; the same netlist written as VHDL (`--out=raw-vhdl`) has.
+_ASYNC = re.compile(r"(?m)^ *(?:\(\*.*?\*\) *)?always @\((?:pos|neg)edge \S+ or [^\n]*\)\n"
+                    r" *if \([^\n]*\)\n *(\S+) <= ")
+_INITIAL = re.compile(r"(?m)^ *(?:\(\*.*?\*\) *)?initial\n *(\S+) = ")
+_START = re.compile(r"(?m)^  signal (\S+) : [^:;\n]+?(?: := ([^\n]*))?;$")
+_LITERAL = re.compile(r"(x?)([\"'])([0-9a-fA-FUuXxZzWwLlHh-]*)\2")
+_SLICE = re.compile(r"(\w+) ?\((\d+)(?: downto (\d+))?\)")
+
+
+def _modules(verilog: str) -> list[tuple[str, int, int]]:
+    """(name, start, end) of every module."""
+    return [(m[1], m.start(), m.end()) for m in re.finditer(
+        r"(?ms)^module (\S+).*?^endmodule", verilog)]
+
+
+def async_registers(verilog: str) -> bool:
+    """Whether a register of GHDL's netlist may have lost its start value."""
+    return any(set(_ASYNC.findall(verilog, a, b)) - set(_INITIAL.findall(verilog, a, b))
+               for _, a, b in _modules(verilog))
+
+
+def with_async_starts(verilog: str, vhdl: str) -> str:
+    """`verilog` with the start values that only `vhdl`, the same netlist, has."""
+    bodies: dict[str, str] = {}
+    for m in re.finditer(r"(?ms)^architecture \w+ of (\S+) is\n(.*?)^begin$", vhdl):
+        if m[1].lower() in bodies:
+            raise Unsupported(f"two netlists of {m[1]}")
+        bodies[m[1].lower()] = m[2]
+    out, last = [], 0
+    for name, start, end in _modules(verilog):
+        missing = dict.fromkeys(r for r in _ASYNC.findall(verilog, start, end)
+                                if r not in _INITIAL.findall(verilog, start, end))
+        if not missing:
+            continue
+        said = dict(_START.findall(bodies.get(name.lower(), "")))
+        added = []
+        for reg in missing:
+            if reg not in said:
+                raise Unsupported(f"{reg} of {name}")
+            if said[reg]:
+                added.append(f"  initial\n    {reg} = {_as_verilog(said[reg])};\n")
+        at = end - len("endmodule")
+        out += [verilog[last:at], *added]
+        last = at
+    return "".join([*out, verilog[last:]])
+
+
+def _as_verilog(value: str) -> str:
+    lit = _LITERAL.fullmatch(value.strip())
+    if lit and lit[3]:
+        bits = re.sub(r"[^01]", "x", lit[3].replace("H", "1").replace("L", "0")) \
+            if not lit[1] else lit[3]
+        return f"{len(bits) * (4 if lit[1] else 1)}'{'h' if lit[1] else 'b'}{bits}"
+    part = _SLICE.fullmatch(value.strip())
+    if part:
+        return f"{part[1]}[{part[2]}{':' + part[3] if part[3] else ''}]"
+    if re.fullmatch(r"n\d+", value.strip()):
+        return value.strip()
+    raise Unsupported(value)
+
+
 class _Source:
     def __init__(self, path: Path):
         # latin-1 keeps every byte; GHDL counts columns in bytes too.
@@ -49,13 +111,17 @@ class _Source:
         self.added: dict[int, list[str]] = {}
 
     def at(self, el: ET.Element) -> int:
-        """Offset of a declared name. GHDL's columns count a tab up to the next 8."""
+        """Offset of a declared name."""
         pos, col = self.lines[int(el.get("line")) - 1], 1
         while col < int(el.get("col")):
-            col += 8 - (col - 1) % 8 if self.text[pos] == "\t" else 1
+            # GHDL counts from 1 but adds up to a multiple of 8, so a tab in
+            # column 8 takes it to 17.
+            col += 9 - col % 8 if self.text[pos] == "\t" else 1
             pos += 1
         name = el.get("identifier") or ""
-        if not name or self.text[pos:pos + len(name)].lower() != name.lower():
+        end = pos + len(name)
+        if not name or col != int(el.get("col")) or self.text[pos:end].lower() != name.lower() \
+                or re.match(r"\w", self.text[end:end + 1]) or re.match(r"\w", self.text[pos - 1:pos]):
             raise Unsupported(f"'{name}'")
         return pos
 
@@ -85,6 +151,25 @@ class _Source:
             out += [self.text[last:pos], *self.added[pos]]
             last = pos
         return "".join([*out, self.text[last:]]).encode("latin-1")
+
+
+_UNIT = re.compile(r"\b(entity|package\s+body|package|configuration|context|architecture\s+\w+\s+of)"
+                   r"\s+(\w+)(?:\s+of\s+\w+)?\s+is\b", re.IGNORECASE)
+
+
+def not_replaced(paths: list[Path]) -> list[Path]:
+    """`paths` without those whose design units are all declared again later."""
+    kept, later = [], set()
+    for path in reversed(paths):
+        try:
+            units = {" ".join(m.groups()).lower() for m in _UNIT.finditer(_Source(path).code)}
+        except OSError:
+            units = set()               # GHDL will say so
+        units = {" ".join(u.split()) for u in units}
+        if not units or not units <= later:
+            kept.append(path)
+        later |= units
+    return kept[::-1]
 
 
 class _Design:
@@ -230,7 +315,14 @@ class _Design:
                 elif depth == 0:
                     left = text[ranged.end():m.start()].strip()
                     return f"({left}\n)" if "--" in left else f"({left})"
-            raise Unsupported("a range")   # `range a'range`
+            # `range a'range`: from the left bound of `a`, or from its right one.
+            of = re.search(r"'\s*(reverse_)?range\s*(\(.*\))?\s*$", code[ranged.end():],
+                           re.IGNORECASE | re.DOTALL)
+            if not of:
+                raise Unsupported("a range")
+            at = ranged.end() + of.start()
+            which = text[ranged.end() + of.start(2):ranged.end() + of.end(2)] if of.group(2) else ""
+            return f"({text[ranged.end():at].strip()}'{'right' if of.group(1) else 'left'}{which})"
         # A resolution function may come first.
         names = [text[m.start():m.end()] for m in _NAME.finditer(
             re.sub(r"\b(?:bus|register)\s*$", "", code, flags=re.IGNORECASE))]

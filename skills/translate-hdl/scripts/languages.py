@@ -90,16 +90,23 @@ def _check_string_param(key: str, val: str) -> None:
         raise ValueError(f"parameter {key}={val!r}: string values must be printable ASCII")
 
 
+# GHDL writes a file name into its XML as it is.
+_BARE_AMPERSAND = re.compile(rb"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)")
+
+
 def _vhdl_tree(root: Path, sources: list[str], std: str) -> ET.Element | None:
     """GHDL's analysed tree of `sources` (`ghdl --file-to-xml`), None without one.
     It names the files by their absolute path."""
+    # A unit given twice (by a wrapper that is a source too) is an error here
+    # only: elsewhere the last one counts.
+    paths = vhdl_starts.not_replaced([(Path(root) / s).resolve() for s in sources])
     try:
         with tempfile.TemporaryDirectory(prefix=".thdl_xml_") as tmp:
             res = subprocess.run(
-                [tool("ghdl"), "--file-to-xml", f"--std={std}", "-fsynopsys",
-                 *(str((Path(root) / s).resolve()) for s in sources)],
+                [tool("ghdl"), "--file-to-xml", f"--std={std}", "-fsynopsys", *map(str, paths)],
                 cwd=tmp, capture_output=True, check=False)
-        return None if res.returncode else ET.fromstring(res.stdout)
+        return None if res.returncode else ET.fromstring(
+            _BARE_AMPERSAND.sub(b"&amp;", res.stdout))
     except (OSError, ET.ParseError):
         return None
 
@@ -292,6 +299,8 @@ _ARRAY_INDEX = {
              "for a word of the next row (use an index that cannot get there",
     "low": "keeps the bits from 0 up of a write to '{}' that reaches below bit 0 (its `[i -: n]` or "
            "`[i +: n]` may; use a signed index, or one that cannot",
+    "word": "writes the right bits of a word of '{}', which does not end at bit 0 (declare the "
+            "word as `[n:0]`, or write it whole",
     "unknown": "reads '{}' as an array (this one was not recognised",
 }
 
@@ -390,6 +399,23 @@ def vhdl_writes_x(root: Path, sources: list[str]) -> bool:
     code of an enum."""
     return any(_VHDL_X.fullmatch(word) for s in sources for word in _VHDL_WORD.findall(
         (Path(root) / s).read_text(encoding="utf-8", errors="replace")))
+
+
+_NETLIST_X = re.compile(r"'b[01]*x", re.IGNORECASE)
+
+
+def vhdl_leaves_unset(workdir: Path, top: str) -> bool:
+    """Whether GHDL's netlist has an x that is not for an unused code of a `case`.
+    In sources that write none, it is a signal or variable that nothing sets."""
+    text = _vhdl_netlist(workdir, top).read_text(encoding="utf-8", errors="replace")
+    # The start of a register that has none is x too, and taken for 0 later.
+    text = re.sub(r"(?m)^.*\binitial\n[^\n]*\n", "", re.sub(r'"[^"\n]*"', "", text))
+    return any(_NETLIST_X.search(line) for line in text.splitlines()
+               if not line.lstrip().startswith("default:"))
+
+
+def _vhdl_netlist(workdir: Path, top: str) -> Path:
+    return Path(workdir) / f"_vhdl_netlist_{top}.v"
 
 
 def _mentions(what: re.Pattern, root: Path, sources: list[str],
@@ -1117,12 +1143,21 @@ class Vhdl(Language):
         require("ghdl")
         self._with_starts(root, sources, std, out.parent)
         gen = ghdl_generic_args(params, _string_generics_needed(root, sources, top, std, params))
-        with out.open("w", encoding="utf-8") as handle:
-            print(f"+ ghdl --synth --out=verilog {top} > {out}", flush=True)
-            subprocess.run(
-                [tool("ghdl"), "--synth", f"--std={std}", "-fsynopsys", "--out=verilog", *gen, top],
-                cwd=str(root), stdout=handle, check=True, text=True,
-            )
+        def synth(kind: str) -> str:
+            return subprocess.run(
+                [tool("ghdl"), "--synth", f"--std={std}", "-fsynopsys", f"--out={kind}", *gen, top],
+                cwd=str(root), stdout=subprocess.PIPE, check=True,
+            ).stdout.decode("utf-8", "surrogateescape").replace("\r\n", "\n")
+
+        print(f"+ ghdl --synth --out=verilog {top} > {out}", flush=True)
+        text = synth("verilog")
+        if vhdl_starts.async_registers(text):
+            try:
+                text = vhdl_starts.with_async_starts(text, synth("raw-vhdl"))
+            except (vhdl_starts.Unsupported, subprocess.CalledProcessError) as exc:
+                raise ToolMissing(["a GHDL whose netlist tells the start value of a register with "
+                                   f"an asynchronous reset ({exc})"]) from exc
+        out.write_text(text, encoding="utf-8", errors="surrogateescape", newline="\n")
         for cf in root.glob("work-obj*.cf"):
             cf.unlink()
 
@@ -1130,7 +1165,7 @@ class Vhdl(Language):
                    include_dirs=None, synthesis=True) -> list[str]:
         require("ghdl", "yosys")
         workdir = workdir or root
-        net = workdir / f"_vhdl_netlist_{top}.v"
+        net = _vhdl_netlist(workdir, top)
         self.netlist(root, top, sources, net, std=std, params=params)
         cmds = [f"read_verilog {net.as_posix()}", f"hierarchy -check -top {top}"]
         _check_latches(root, cmds, top)
@@ -1147,10 +1182,10 @@ class Vhdl(Language):
         # instead of trusting that everything written was read.
         # Availability of that plugin is the caller's check (see properties.py).
         require("ghdl", "yosys")
-        read = self._with_starts(root, sources, std, workdir or root)
+        read = self._with_starts(root, [*sources, *(props or [])], std, workdir or root)
         for cf in root.glob("work-obj*.cf"):
             cf.unlink()
-        files = " ".join(yosys_path(s) for s in [*read, *(props or [])])
+        files = " ".join(yosys_path(s) for s in read)
         # Generic overrides are plain options and must precede the source files:
         # everything after `-e` is read as a unit name. This mirrors the option
         # order of the `ghdl --synth` call in netlist() above, which is the one

@@ -91,6 +91,9 @@ divergence into a silent one. Identify and match across sides:
 - A Verilog write to `q[i -: n]` or `q[i +: n]` that may start below bit 0 with an
   unsigned `i` (`q[b -: 3]`, `q[b - 2 +: 3]`) SKIPs: Yosys loses the bits from 0 up as well,
   simulation writes them. Use a signed index, or one that cannot get there.
+- A Verilog write to a part of a memory word that does not end at bit 0 (`reg [0:7] m [0:3]`,
+  `reg [8:1] m [0:3]`) SKIPs: Yosys writes other bits. Declare the word as `[n:0]` on a
+  copy, or write it whole.
 - `x` in a Verilog `case` item SKIPs on Yosys 0.63, which takes it as a wildcard.
 - **Verilog that simulates differently from its synthesis** is compared as
   synthesised: an incomplete sensitivity list, a signal read before the same
@@ -108,10 +111,12 @@ divergence into a silent one. Identify and match across sides:
   anything. If the candidate has an x of its own, PASS also needs a proof that it is x
   only where the golden is; else the result is BOUNDED, or FAIL if an output shows it.
   An x in the condition of an `if` or `case` is no don't-care: simulation takes the
-  `else` or `default`, and so must the candidate. That holds for Verilog and
-  SystemVerilog; a `casex` that may see an x SKIPs. A VHDL golden needs this proof only
+  `else` or `default`, and so must the candidate. A write at an index that is x writes
+  nothing, a read at one gives x, and a latch whose enable is x keeps its value. That
+  holds for Verilog and SystemVerilog; a `casex` that may see an x SKIPs. A VHDL golden needs this proof only
   if it writes a value such as `'X'` or `'-'` itself: the x GHDL gives an unused code of an
-  enum is never seen in simulation.
+  enum is never seen in simulation. A VHDL signal or variable that nothing sets is 'U',
+  which a condition takes for neither '0' nor '1': if it may reach an output, L2 SKIPs.
   Where both sides can be x, the netlists may pass it on differently from simulation:
   a candidate that differs only in being x, or only after an x decided a condition, is
   then a SKIP. Run L3 for those.

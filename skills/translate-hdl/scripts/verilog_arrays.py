@@ -153,6 +153,24 @@ class _Design:
             for node in self.declared.get(_short(name), ())}
         return found.pop() if len(found) == 1 else None
 
+    def misses_bits(self, node: _Node) -> bool:
+        """Whether Yosys may write other bits of a word of a memory than simulation
+        does: it counts them from 0 up, whatever the range of the word is."""
+        parts = _parts(node)[self.dimensions(node.name):]
+        for decl in self.declared.get(_short(node.name), ()) if parts else ():
+            ranges = [c for c in decl.children if "RANGE" in c.kind]
+            if len(ranges) < 2:             # a word of one bit, or no array
+                continue
+            ends = [self.value(c) for c in ranges[0].children]
+            if ranges[0].kind == "AST_MULTIRANGE" or len(ends) != 2 or None in ends \
+                    or ends[0] < ends[1]:
+                return True
+            if ends[1] != 0 and not self.constant(parts[0]) and not (
+                    min(self.bounds(c)[0] for c in parts[0].children) >= ends[1]
+                    and max(self.bounds(c)[1] for c in parts[0].children) <= ends[0]):
+                return True
+        return False
+
     def _ends(self, rng: _Node) -> tuple[int, int] | None:
         ends = [self.value(c) for c in rng.children]
         if None in ends or not ends:
@@ -435,6 +453,7 @@ def misplaced(netlist: str, written: str, parsed: str) -> tuple[str, str]:
     -1 is the highest number of its width, a real word unless there are fewer.
     Inner: Yosys counts the words of an array with several dimensions through,
     so an inner index past its end is a word of the next row.
+    Word: see _Design.misses_bits; only a memory that stays one has this.
     """
     now = rtlil.names(netlist)
     after = {now.get(m.name, m.name): {now.get(w, w).lstrip("\\") for w in m.memories}
@@ -445,8 +464,10 @@ def misplaced(netlist: str, written: str, parsed: str) -> tuple[str, str]:
     types = _type_names(trees)
     for tree in trees:
         design = _Design(tree, types)
-        for node, _, at in design.walk():
+        for node, target, at in design.walk():
             name, count = _short(node.name), design.dimensions(node.name)
+            if target and name in kept and design.misses_bits(node):
+                return name, "word"
             lines |= {_as_named(line): line for line in at}
             indexes = [part.children[0] for part in _parts(node)[:count] if part.children]
             sizes = design.words(node.name) or [None] * count

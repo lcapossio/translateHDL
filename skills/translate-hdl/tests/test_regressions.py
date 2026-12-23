@@ -24,6 +24,7 @@ import properties
 import pytest
 import rtlil
 import sv_feedback
+import yaml
 from _common import BOUNDED, FAIL, PASS, SKIP, ToolMissing, have, tool
 from test_parity import SOUND_SLANG, _run, _sv_manifest, needs_slang
 
@@ -79,6 +80,10 @@ FLAGS = ("reg [3:0] f [0:3]; reg [2:0] w = 0, r = 0; integer k;\n"
 # --- SystemVerilog: golden, right, its verdict, wrong, its verdict -----------
 # None: no translation of that kind is worth a run.
 SV = {
+    "decoder-at-an-x-index": (
+        "logic [1:0] t; assign t = b == 0 ? 2'bx : b[1:0];\n"
+        "always_comb begin y = a; y[t] = en; end", None, None,
+        "always @* begin y = a; y[b[1:0]] = en; end", FAIL),
     "latch-reads-later-set": (
         "logic [3:0] q, t; always_latch begin if (en) q = t; t = a; end assign y = {4'd0, q};",
         None, None, "reg [3:0] q; always @* if (en) q = a; always @* y = {4'd0, q};", SKIP),
@@ -577,7 +582,72 @@ LATE_X = ("reg [4:0] n = 0; always @(posedge clk) n <= n + 3'd1;\n"
 LATE_Q = ("reg [4:0] n = 0; reg [7:0] q = 0; assign y = q;\n"
           "always @(posedge clk) begin n <= n + 1; q <= %s; end")
 VIEWS = "`ifdef SYNTHESIS\nalways @* y = a;\n`else\nalways @* y = b;\n`endif"
+# Signals that are x where the golden cannot say: a bit, an index, an operand.
+SOME_X = ("wire t = b == 0 ? 1'bx : b[0]; wire [1:0] u = b[3:2] == 0 ? 2'bx : b[1:0];\n"
+          "wire [3:0] w = {a[3:2], u};\n")
+WORDS = ("reg %s m [0:3]; initial begin m[0] = 0; m[1] = 0; m[2] = 0; m[3] = 0; end\n"
+         "assign y = m[a[1:0]]; always @(posedge clk) if (en) %s;")
+FIVES = ("reg [3:0] m [0:3]; initial begin m[0] = 5; m[1] = 5; m[2] = 5; m[3] = 5; end\n"
+         "wire [1:0] u = %s; assign y = m[u];")
+X_WRITE = "reg [3:0] q = 0; %s always @(posedge clk) if (en) q[%s] <= a[0]; assign y = q;"
+X_WORD = ("reg [3:0] m [0:3]; initial begin m[0] = 0; m[1] = 0; m[2] = 0; m[3] = 0; end\n"
+          "%s assign y = m[a[1:0]]; always @(posedge clk) if (en) m[%s] <= a;")
+LATCH = "reg [3:0] q = 0; wire t = %s; always @* if (t) q = a; assign y = q;"
+SAME_NAME = "wire [3:0] %s = {3'd0, %s}; always @* if (%s < 4'd1) y = 1; else y = 2;"
+NO_INDEX = "wire [1:0] t = b == 0 ? 2'bx : b[1:0];"
+SMALL_BIT = "!b[2] & a[b[1:0]]"
 OTHER = {
+    "if-not-of-an-x": (
+        SOME_X + "always @* if (!t) y = 1; else y = 2;",
+        "always @* if (b != 0 && !b[0]) y = 1; else y = 2;", (PASS, BOUNDED),
+        "always @* if (b[0]) y = 2; else y = 1;", FAIL),
+    "swapped-branches-of-an-x": (
+        SOME_X + "always @* if (t) y = 1; else y = 2;",
+        "always @* if (b[0]) y = 1; else y = 2;", PASS,
+        SOME_X + "always @* if (!t) y = 2; else y = 1;", (FAIL, SKIP)),
+    "part-of-an-ascending-word": (
+        WORDS % ("[0:7]", "m[b[1:0]][0:3] <= a"), WORDS % ("[7:0]", "m[b[1:0]][7:4] <= a"), SKIP,
+        WORDS % ("[7:0]", "m[b[1:0]][3:0] <= a"), SKIP),
+    "part-below-the-low-end-of-a-word": (
+        WORDS % ("[8:1]", "m[b[1:0]][b[3:1] +: 2] <= a[1:0]"),
+        WORDS % ("[8:1]", "m[b[1:0]][b[3:1] +: 2] <= a[1:0]"), SKIP,
+        WORDS % ("[8:1]", "if (b[3:1] != 0) m[b[1:0]][b[3:1] +: 2] <= a[1:0]"), SKIP),
+    "whole-ascending-word": (
+        WORDS % ("[0:7]", "m[b[1:0]] <= {a, b}"), WORDS % ("[7:0]", "m[b[1:0]] <= {a, b}"), PASS,
+        WORDS % ("[7:0]", "m[b[1:0]] <= {b, a}"), FAIL),
+    "bit-written-at-an-x-index": (
+        X_WRITE % (NO_INDEX, "t"),
+        X_WRITE.replace("(en)", "(en && b != 0)") % ("", "b[1:0]"), (PASS, BOUNDED),
+        X_WRITE % ("", "b[1:0]"), (FAIL, SKIP)),
+    "word-written-at-an-x-index": (
+        X_WORD % (NO_INDEX, "t"),
+        X_WORD.replace("(en)", "(en && b != 0)") % ("", "b[1:0]"), (PASS, BOUNDED),
+        X_WORD % ("", "b[1:0]"), (FAIL, SKIP)),
+    "decoder-at-an-x-index": (
+        NO_INDEX + " always @* begin y = a; y[t] = en; end",
+        "always @* begin y = a; if (b != 0) y[b[1:0]] = en; end", (PASS, BOUNDED),
+        "always @* begin y = a; y[b[1:0]] = en; end", FAIL),
+    "word-read-at-an-x-address": (
+        FIVES % "b[1:0]", "assign y = 5;", PASS, FIVES % "b[3:2] == 0 ? 2'bx : b[1:0]", (FAIL, SKIP)),
+    "latch-with-an-x-enable": (
+        LATCH % "b[3:2] == 0 ? 1'bx : b[0]", LATCH % "b[3:2] != 0 && b[0]", (PASS, BOUNDED),
+        LATCH % "b[0]", FAIL),
+    "wire-of-the-same-name-hides-an-x": (
+        SAME_NAME % ("w", "a[b[2:0]]", "w"),
+        SAME_NAME % ("w", "a[b[2:0]]", "w"), (PASS, BOUNDED),
+        SAME_NAME % ("w", SMALL_BIT, "w"), FAIL),
+    "wire-of-another-name-hides-an-x": (
+        SAME_NAME % ("w", "a[b[2:0]]", "w"),
+        SAME_NAME % ("v", "a[b[2:0]]", "v"), (PASS, BOUNDED),
+        SAME_NAME % ("v", SMALL_BIT, "v"), FAIL),
+    # The front end adds registers of its own here, which nothing reads.
+    "bit-written-at-a-counter": (
+        "reg [7:0] r = 0; reg [2:0] i = 7; always @(posedge clk) if (rst) i <= 7; else if (en)\n"
+        "begin r[i] <= a[0]; i <= i - 1; end assign y = r;",
+        "reg [7:0] r = 0; reg [2:0] i = 7; always @(posedge clk) if (rst) i <= 7; else if (en)\n"
+        "begin r[i] <= a[0]; i <= i + 7; end assign y = r;", PASS,
+        "reg [7:0] r = 0; reg [2:0] i = 7; always @(posedge clk) if (rst) i <= 7; else if (en)\n"
+        "begin r[i] <= a[0]; i <= i + 1; end assign y = r;", FAIL),
     # q, n and t are one signal in the golden, so each reads another one's pair.
     "aliases-hide-a-register": (
         "reg [3:0] q = 0; wire [3:0] n, t; always @(posedge clk) q <= b;\n"
@@ -762,11 +832,10 @@ OTHER = {
 @pytest.mark.parametrize("name", OTHER)
 def test_verilog_verdicts(tmp_path, name):
     golden, right, right_is, wrong, wrong_is = OTHER[name]
-    for body, want in ((right, right_is), (wrong, wrong_is)):
+    for kind, body, want in (("right", right, right_is), ("wrong", wrong, wrong_is)):
         if body is not None:
-            res = _verdict(tmp_path, _source(golden, "v"), _source(body, "v"),
-                           "right" if body is right else "wrong")
-            assert res.status == want, res.items
+            res = _verdict(tmp_path, _source(golden, "v"), _source(body, "v"), kind)
+            assert res.status in (want if isinstance(want, tuple) else (want,)), res.items
 
 
 @needs_yosys
@@ -1119,6 +1188,92 @@ def test_random_design_verdict_agrees_with_simulation(tmp_path, seed):
             differs or "counterexample at" in str(res.items)), about
 
 
+# --- the netlist that the proofs with x use, against the source in Icarus ------
+REGS = "reg [3:0] m [0:3]; integer k; initial for (k = 0; k < 4; k = k + 1) m[k] = k;\n"
+IN_SIMULATION = {
+    "if": "always @* if (t) y = 1; else y = 2;",
+    "if-not": "always @* if (!t) y = 1; else y = 2;",
+    "if-vector": "always @* if (w) y = 1; else y = 2;",
+    "if-no-vector": "always @* if (!w) y = 1; else y = 2;",
+    "if-equal": "always @* if (u == 2'd0) y = 1; else y = 2;",
+    "if-unequal": "always @* if (u != a[1:0]) y = 1; else y = 2;",
+    "if-less": "always @* if (w < 4'd9) y = 1; else y = 2;",
+    "if-not-less": "always @* if (!(w >= 4'd9)) y = 1; else y = 2;",
+    "if-identical": "always @* if (t === 1'b0) y = 1; else if (u !== a[1:0]) y = 2; else y = 3;",
+    "if-of-a-choice": "always @* if (en ? t : u[0]) y = 1; else y = 2;",
+    "if-out-of-range": "always @* if (a[b[2:0]] == 0) y = 1; else y = 2;",
+    "if-division": "always @* if (a / b > 1) y = 1; else y = 2;",
+    "choice": "assign y = t ? a : b;",
+    "case": "always @* case (u) 0: y = 1; 1: y = 2; 2: y = 3; default: y = 4; endcase",
+    "case-of-signals": "always @* case (u) a[1:0]: y = 1; a[3:2]: y = 2; default: y = 4; endcase",
+    "case-true": "always @* case (1'b1) t: y = 1; u[1]: y = 2; a[0]: y = 3; default: y = 4; endcase",
+    "case-false": "always @* case (1'b0) t: y = 1; u[1]: y = 2; a[0]: y = 3; default: y = 4; endcase",
+    "casez": "always @* casez (w) 4'b1??1: y = 1; 4'b0?1?: y = 2; 4'b??00: y = 3; default: y = 4; endcase",
+    "compare": "assign y = {w == a, w != a, w < a, w >= a, w === a, &w, |w, ^w};",
+    "logic": "assign y = {t && a[0], t || a[0], !t, w && a, w || a, t & a[0], t | a[0], t ^ a[0]};",
+    "add": "assign y = {w + a, w - b};",
+    "shift": "assign y = {w >> a[1:0], w >> u};",
+    "read-bit": "assign y = {a[u], w[a[1:0]], a[u +: 2]};",
+    "read-word": REGS + "assign y = m[u];",
+    "write-word": REGS + "always @(posedge clk) if (en) m[u] <= a; assign y = m[b[1:0]];",
+    "write-word-if": REGS + "always @(posedge clk) if (t) m[a[1:0]] <= a; assign y = m[b[1:0]];",
+    "write-bit": "reg [7:0] q = 0; always @(posedge clk) if (en) q[u] <= a[0]; assign y = q;",
+    "write-slice": "reg [7:0] q = 0; always @(posedge clk) if (en) q[{u, 1'b0} +: 2] <= a[1:0];\n"
+                   "assign y = q;",
+    "decoder": "always @* begin y = 0; y[u] = 1; end",
+    "loop": "integer i; always @* begin y = 0; for (i = 0; i < 4; i = i + 1) if (w[i]) y = y + 1; end",
+    "function": "function [3:0] f(input c, input [3:0] x); if (c == 0) f = x; else f = ~x;\n"
+                "endfunction assign y = f(t, a);",
+    "reset": "reg [3:0] q = 0; always @(posedge clk) if (!t) q <= 0; else if (en) q <= a; assign y = q;",
+    "count": "reg [3:0] q = 0; always @(posedge clk) if (!t) q <= q + 1; assign y = q;",
+    "nested": "reg [3:0] q = 0; always @(posedge clk) if (en) begin if (t && a[0]) q <= 1;\n"
+              "else if (u == 2) q <= 2; else if (!u[0]) q <= 3; end assign y = q;",
+    "latch": "reg [3:0] q = 0; always @* if (t) q = a; assign y = q;",
+}
+# Only x and known bits that are equal pass. The first inputs come after time 0,
+# when an `always @*` may not have run yet. `b` changes alone: a latch must not
+# see `a` change at the moment it closes.
+SAME_BENCH = """module bench; reg clk = 0, rst = 0, en = 0; reg [3:0] a = 0, b = 0; wire [7:0] g, c;
+integer i, bad = 0, xs = 0; golden u(clk, rst, en, a, b, g); netlist v(.clk(clk), .rst(rst), .en(en),
+.a(a), .b(b), .y(c));
+initial begin #1 {rst, en, a, b} = ~10'd0;
+for (i = 0; i < 1000; i = i + 1) begin #1 {en, a} = $random; #1 b = $random; #1 clk = 1; #1 clk = 0;
+#1 if (^g === 1'bx) xs = xs + 1; if (g !== c) begin
+if (bad == 0) $display("a=%b b=%b en=%b source=%b netlist=%b", a, b, en, g, c); bad = bad + 1; end end
+$display("different=%0d x=%0d", bad, xs); $finish; end endmodule
+"""
+
+
+@pytest.mark.skipif(not (have("yosys") and have("iverilog") and have("vvp")),
+                    reason="needs yosys and iverilog")
+@pytest.mark.parametrize("lang", ["v", pytest.param("sv", marks=needs_slang)])
+@pytest.mark.parametrize("name", IN_SIMULATION)
+def test_netlist_with_x_does_what_simulation_does(tmp_path, name, lang):
+    source = _source(SOME_X + IN_SIMULATION[name], "v")[1]
+    if lang == "sv":
+        if name == "latch":
+            pytest.skip("slang wants an `always_latch`")
+        source = re.sub(r"always @\*", "always_comb", source)
+    (tmp_path / f"m.{lang}").write_text(source, encoding="utf-8")
+    read = languages.get({"v": "verilog", "sv": "systemverilog"}[lang]).yosys_read_formal(
+        tmp_path, "m", [f"m.{lang}"], workdir=tmp_path)
+    cells = formal_equiv._write_cells(tmp_path)
+    script = "\n".join([
+        *read, "hierarchy -top m", *formal_equiv._choices_as_simulated(cells), "flatten",
+        "memory_map", formal_equiv._KEEP_X, "techmap t:$bwmux",       # which Icarus does not know
+        "rename m netlist", "write_verilog -noattr netlist.v"])
+    subprocess.run([tool("yosys"), "-q", "-"], input=script + "\n", cwd=tmp_path, check=True,
+                   text=True)
+    # Not the `always_comb`: Icarus 12 never gets past time 0 with some.
+    golden = _source(SOME_X + IN_SIMULATION[name], "v")[1].replace("module m ", "module golden ")
+    (tmp_path / "bench.v").write_text(golden + SAME_BENCH, encoding="utf-8")
+    subprocess.run([tool("iverilog"), "-g2012", "-s", "bench", "-o", "bench.vvp", "bench.v",
+                    "netlist.v"], cwd=tmp_path, check=True)
+    out = subprocess.run([tool("vvp"), "bench.vvp"], cwd=tmp_path, check=True, timeout=60,
+                         capture_output=True, text=True).stdout
+    assert "different=0 " in out, out
+
+
 VHDL_STATES = """library ieee; use ieee.std_logic_1164.all;
 entity m is port (clk, rst, en : in std_logic; a, b : in std_logic_vector(3 downto 0);
                   y : out std_logic_vector(7 downto 0)); end;
@@ -1293,8 +1448,135 @@ def test_vhdl_start_value_in_a_property_check(tmp_path):
 @needs_ghdl
 def test_vhdl_start_value_that_cannot_be_written_skips(tmp_path):
     source = STARTS_VHDL % (
-        "constant c : std_logic_vector(3 to 9) := (others => '0'); signal n : integer range c'range;",
-        WHEN_EN % "n <= 7", "n")
+        "signal k : integer range 3 to 9; signal n : k'subtype;", WHEN_EN % "n <= 7", "n")
     (tmp_path / "s.vhd").write_text(source, encoding="utf-8")
-    with pytest.raises(ToolMissing, match="'n'"):
+    with pytest.raises(ToolMissing, match="n, q the start value of simulation"):
         languages.get("vhdl").netlist(tmp_path, "m", ["s.vhd"], tmp_path / "out.v")
+
+
+VHDL_M = """library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;
+entity m is port (clk, rst, en : in std_logic; a, b : in std_logic_vector(3 downto 0);
+                  y : out std_logic_vector(7 downto 0)); end;
+architecture r of m is
+%s
+begin
+%s
+end;
+"""
+ASYNC = ("process (clk, rst) begin if rst = '1' then n <= 1; elsif rising_edge(clk) then "
+         "if n = 9 then n <= 1; else n <= n + 1; end if; end if; end process;\n"
+         "y <= std_logic_vector(to_unsigned(n, 8));")
+ASYNC_BIT = ("process (clk, rst) begin if rst = '1' then q <= '0'; elsif rising_edge(clk) then "
+             "q <= not q; end if; end process;\ny <= \"0000000\" & q;")
+# VHDL, the body of a Verilog translation, and the start that is right and wrong.
+VHDL_MORE = {
+    "async-reset-from-the-type": (
+        VHDL_M % ("signal n : positive range 2 to 9;", ASYNC.replace("n <= 1", "n <= 2")),
+        "reg [7:0] s = %d; assign y = s; always @(posedge clk or posedge rst)\n"
+        "if (rst) s <= 2; else s <= s == 9 ? 2 : s + 1;", 2, 0),
+    "async-reset-given": (
+        VHDL_M % ("signal n : integer range 0 to 9 := 6;", ASYNC),
+        "reg [7:0] s = %d; assign y = s; always @(posedge clk or posedge rst)\n"
+        "if (rst) s <= 1; else s <= s == 9 ? 1 : s + 1;", 6, 1),
+    "async-reset-bit": (
+        VHDL_M % ("signal q : std_logic := '1';", ASYNC_BIT),
+        "reg s = %d; assign y = s; always @(posedge clk or posedge rst)\n"
+        "if (rst) s <= 0; else s <= !s;", 1, 0),
+    "tab-at-column-eight": (
+        VHDL_M % (" signal\tn : integer range 3 to 12;\n signal k : std_logic;",
+                  WHEN_EN % "n <= 7" + "\ny <= std_logic_vector(to_unsigned(n, 8));"),
+        "reg [7:0] s = %d; assign y = s; always @(posedge clk) if (en) s <= 7;", 3, 0),
+    "range-of-an-array": (
+        VHDL_M % ("constant c : std_logic_vector(3 to 9) := (others => '0'); "
+                  "signal n : integer range c'range;",
+                  WHEN_EN % "n <= 7" + "\ny <= std_logic_vector(to_unsigned(n, 8));"),
+        "reg [7:0] s = %d; assign y = s; always @(posedge clk) if (en) s <= 7;", 3, 0),
+}
+
+
+@needs_yosys
+@needs_ghdl
+@pytest.mark.parametrize("name", VHDL_MORE)
+def test_vhdl_start_value_of_more_forms(tmp_path, name):
+    source, body, right, wrong = VHDL_MORE[name]
+    for start, want in ((right, (PASS, BOUNDED)), (wrong, (FAIL,))):
+        report = _verdict(tmp_path, ("g.vhd", source), _source(body % start, "v"), f"s{start}")
+        assert report.status in want, (start, report.items)
+
+
+NEVER_SET = {
+    "variable": ("", "process (all) variable v : std_logic; begin if v = '%s' then y <= x\"0%s\"; "
+                     "else y <= x\"0%s\"; end if; end process;"),
+    "record": ("type r_t is record a : std_logic; n : integer range 3 to 9; end record; signal v : r_t;",
+               "v.n <= 4; process (all) begin if v.a = '%s' then y <= x\"0%s\"; "
+               "else y <= x\"0%s\"; end if; end process;"),
+}
+
+
+@needs_yosys
+@needs_ghdl
+@pytest.mark.parametrize("name", NEVER_SET)
+def test_vhdl_if_on_a_signal_nothing_sets_is_never_proven(tmp_path, name):
+    """It is 'U', which is neither '0' nor '1': both take the `else`."""
+    declared, logic = NEVER_SET[name]
+    golden = VHDL_M % (declared, logic % (1, 1, 2))
+    wrong = VHDL_M % (declared, logic % (0, 2, 1))
+    report = _verdict(tmp_path, ("g.vhd", golden), ("c.vhd", wrong), "wrong")
+    assert report.status in (FAIL, SKIP), report.items
+
+
+COUNTER = "reg [7:0] s = %d; assign y = s; always @(posedge clk) if (en) s <= 7;"
+
+
+@needs_yosys
+@needs_ghdl
+def test_vhdl_design_unit_in_two_files(tmp_path):
+    """The last one counts, also where the design is in a folder with an `&`."""
+    old, new = (VHDL_M % (f"signal n : integer range {low} to 12;",
+                          WHEN_EN % "n <= 7" + "\ny <= std_logic_vector(to_unsigned(n, 8));")
+                for low in (2, 3))
+    for start, want in ((3, PASS), (2, FAIL)):
+        work = tmp_path / f"r&d{start}"
+        work.mkdir()
+        path = Path(_sv_manifest(work, ("g.vhd", old), _source(COUNTER % start, "v")))
+        (work / "new.vhd").write_text(new, encoding="utf-8")
+        man = yaml.safe_load(path.read_text(encoding="utf-8"))
+        man["golden"]["sources"] = ["g.vhd", "new.vhd"]
+        path.write_text(yaml.safe_dump(man), encoding="utf-8")
+        report = formal_equiv.prove(str(path))
+        assert report.status == want, (start, report.items)
+
+
+HARNESS = """library ieee; use ieee.std_logic_1164.all;
+entity h is port (clk, en : in std_logic); end;
+architecture r of h is signal y : std_logic_vector(7 downto 0);
+signal n : integer range 3 to 9; begin
+u: entity work.m port map (clk, '0', en, "0000", "0000", y);
+%s
+-- psl default clock is rising_edge(clk);
+-- psl assert always (n /= %d);
+end;
+"""
+
+
+@needs_yosys
+@needs_ghdl
+def test_vhdl_start_value_in_a_property_file(tmp_path):
+    if properties._ghdl_yosys_args(tmp_path) is None:
+        pytest.skip("needs the GHDL plugin of Yosys")
+    design = VHDL_M % ("signal n : integer range 3 to 9;",
+                       WHEN_EN % "n <= 7" + "\ny <= std_logic_vector(to_unsigned(n, 8));")
+    for never, want in ((0, PASS), (3, FAIL)):
+        work = tmp_path / str(never)
+        work.mkdir()
+        (work / "g.vhd").write_text(design, encoding="utf-8")
+        (work / "p.vhd").write_text(HARNESS % (WHEN_EN % "n <= 7", never), encoding="utf-8")
+        side = {"language": "vhdl", "top": "m", "sources": ["g.vhd"]}
+        (work / "m.yml").write_text(yaml.safe_dump({
+            "golden": side, "candidate": side, "properties": {
+                "enabled": True, "engine": "yosys", "mode": "prove", "depth": 8,
+                "single_clock": True, "sides": ["golden"], "modules": [{
+                    "name": "m", "golden_top": "h", "expect_asserts": 1,
+                    "golden_props": ["p.vhd"]}]}}), encoding="utf-8")
+        report = properties.check(str(work / "m.yml"))
+        assert report.status == want, report.items
