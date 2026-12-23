@@ -311,5 +311,14 @@ def problem(mod: rtlil.Module, known: dict[str, str]) -> str:
     return ""
 
 
+def undriven(mod: rtlil.Module) -> list[str]:
+    """Wires that no input, cell or connection drives, not even in part."""
+    net = _Netlist(mod)
+    driven = {b[0] for i in range(len(net.kinds)) for port in _OUTPUTS + ("DATA",)
+              for b in mod.bits(mod.cells[i][1].get(port, "")) if not isinstance(b, str)}
+    driven |= {b[0] for left, _ in mod.connects for b in mod.bits(left) if not isinstance(b, str)}
+    return [w for w in mod.widths if w not in driven and w not in mod.ports]
+
+
 def makes_x(mod: rtlil.Module) -> bool:
     return _Netlist(mod).makes_x()

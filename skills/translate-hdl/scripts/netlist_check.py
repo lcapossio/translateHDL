@@ -153,6 +153,17 @@ def problems(tmp: Path, tag: str, top: str) -> tuple[str, str]:
     return "", f"no driver for {_some(nets)}" if nets else ""
 
 
+def undriven(tmp: Path, tag: str, top: str) -> list[str]:
+    """The names in this design that nothing drives, not even in part."""
+    text = _files(tmp, tag)["rtlil"].read_text(encoding="utf-8", errors="replace")
+    known = rtlil.names(text)
+    for mod in rtlil.modules(text):
+        if known.get(mod.name, mod.name).lstrip("\\") == top:
+            return sorted(known.get(w, w).lstrip("\\") for w in sim_check.undriven(mod)
+                          if known.get(w, w).startswith("\\"))
+    return []
+
+
 def makes_x(tmp: Path, tag: str, top: str) -> bool:
     """Whether some value in this design can be x other than by its inputs.
 

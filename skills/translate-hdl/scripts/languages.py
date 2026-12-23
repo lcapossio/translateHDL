@@ -46,6 +46,7 @@ from pathlib import Path
 import latch_check
 import netlist_check
 import rtlil
+import sv_arrays
 import sv_ast
 import sv_feedback
 import sv_two_state
@@ -283,6 +284,10 @@ _ARRAY_INDEX = {
            "just the bits it needs",
     "signed": "ignores a write to '{}' at a negative index (its index is signed; use an unsigned "
               "one",
+    "inner": "ignores an index of '{}' past the end of its second or later dimension, which it takes "
+             "for a word of the next row (use an index that cannot get there",
+    "low": "keeps the bits from 0 up of a write to '{}' that reaches below bit 0 (its `[i -: n]` or "
+           "`[i +: n]` may; use a signed index, or one that cannot",
     "unknown": "reads '{}' as an array (this one was not recognised",
 }
 
@@ -294,34 +299,41 @@ def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | No
     don't-cares. Simulation knows neither: it holds the old value and takes
     the first match. Overlaps are put right here; an uncovered value is already
     x when the netlist appears, so that design is refused. Also checks the
-    latches (see _check_latches).
+    latches (see _check_latches) and where arrays and slices are written.
     """
     names = [Path(workdir or root) / f"_v_{kind}_{top}.il" for kind in ("netlist", "reachable")]
     for f in names:
         f.unlink(missing_ok=True)       # never a previous configuration's
     rel, reach = (yosys_path(os.path.relpath(f, root)) for f in names)
-    refused = None
+    refused, parsed = None, ""
+    # The parsed text: what the netlist no longer says about an index.
+    cmds_seen = [cmds[0].replace("read_verilog", "read_verilog -dump_ast1", 1), *cmds[1:]]
     try:
         # proc_rmdead drops a default that no value can reach.
-        _check_latches(root, [*cmds, f"write_rtlil {rel}", "proc_rmdead", f"write_rtlil {reach}"],
-                       top)
+        parsed = _check_latches(root, [*cmds_seen, f"write_rtlil {rel}", "proc_rmdead",
+                                       f"write_rtlil {reach}"], top)
     except ToolMissing as exc:
         refused = exc                   # it may stand only with the attributes
+        _, parsed = run_output([tool("yosys"), "-"], root,
+                               input_text="\n".join(cmds_seen) + "\n")
     if all(f.exists() for f in names):
         text, live = (f.read_text(encoding="utf-8", errors="surrogateescape") for f in names)
-        if "$mem2reg_" in text or re.search(r"(?m)^  memory ", text):
+        array, wrong = verilog_arrays.low_write(parsed), "low"
+        if " AST_MODULE " not in parsed:
+            array, wrong = "a signal", "unknown"
+        if not array and ("$mem2reg_" in text or re.search(r"(?m)^  memory ", text)):
             names[1].unlink()
-            _, parsed = run_output([tool("yosys"), "-"], root, input_text="\n".join(
-                [cmds[0].replace("read_verilog", "read_verilog -nomem2reg -dump_ast1", 1),
+            run_output([tool("yosys"), "-"], root, input_text="\n".join(
+                [cmds[0].replace("read_verilog", "read_verilog -nomem2reg", 1),
                  *cmds[1:], f"write_rtlil {reach}"]) + "\n")
             array, wrong = verilog_arrays.misplaced(
-                text, names[1].read_text(encoding="utf-8", errors="surrogateescape"), parsed) \
-                if names[1].exists() else ("an array", "unknown")
-            if wrong:
-                for f in names:
-                    f.unlink(missing_ok=True)
-                raise ToolMissing([f"a Yosys that {_ARRAY_INDEX[wrong].format(array)}; see "
-                                   "rules/proof_discipline.md)"])
+                text, names[1].read_text(encoding="utf-8", errors="surrogateescape")
+                if names[1].exists() else "", parsed)
+        if array:
+            for f in names:
+                f.unlink(missing_ok=True)
+            raise ToolMissing([f"a Yosys that {_ARRAY_INDEX[wrong].format(array)}; see "
+                               "rules/proof_discipline.md)"])
         if _X_ITEM.search(live) and not _x_items_are_sound(tool("yosys")):
             raise ToolMissing(["a Yosys that never matches an x in a `case` item "
                                "(0.63 does; see rules/proof_discipline.md)"])
@@ -329,9 +341,10 @@ def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | No
             if _has_invented_default(live):
                 raise ToolMissing(["a Yosys that holds the old value where a `full_case` case has "
                                    "no match, as simulation does (see rules/proof_discipline.md)"])
+        settled = rtlil.settle_unwritten(_CASE_ATTRIBUTES.sub("", text))
+        if settled != text:
             # newline: the RTLIL reader refuses CRLF.
-            names[0].write_text(_CASE_ATTRIBUTES.sub("", text), encoding="utf-8",
-                                errors="surrogateescape", newline="\n")
+            names[0].write_text(settled, encoding="utf-8", errors="surrogateescape", newline="\n")
             cmds = [f"read_rtlil {rel}", f"hierarchy -check -top {top}"]
             _check_latches(root, cmds, top)
             return cmds
@@ -345,14 +358,39 @@ def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | No
 _COMMENT = re.compile(r'"(?:[^"\\\n]|\\.)*"|//[^\n]*|/\*.*?\*/', re.DOTALL)
 _INCLUDE = re.compile(r'(?m)^\s*`include\s+(?:"([^"]+)"|<([^>]+)>|(\S+))')
 _SYNTHESIS = re.compile(r"`(?:ifdef|ifndef|elsif|undef|define)\s+SYNTHESIS\b|`SYNTHESIS\b")
+_CASEX = re.compile(r"\bcasex\b")
 
 
 def asks_for_synthesis(root: Path, sources: list[str], include_dirs: list[str] | None) -> bool:
-    """Whether these Verilog sources may differ between synthesis and simulation.
+    """Whether these Verilog sources may differ between synthesis and simulation:
+    Yosys defines SYNTHESIS, simulators do not."""
+    return _mentions(_SYNTHESIS, root, sources, include_dirs)
 
-    Yosys defines SYNTHESIS, simulators do not. A file that cannot be found
-    counts as one that asks.
-    """
+
+def uses_casex(root: Path, sources: list[str], include_dirs: list[str] | None) -> bool:
+    """Whether these Verilog sources may hold a `casex`. In simulation an x in its
+    selector matches anything; the netlist cannot tell it from a `case`."""
+    return _mentions(_CASEX, root, sources, include_dirs)
+
+
+# A comment, or a character or string literal; `'(` starts a qualified expression.
+_VHDL_WORD = re.compile(r"""--[^\n]*|/\*.*?\*/|'[^(\n]'|"[^"\n]*"|"""
+                        r"(?i:\b(?:std_u?logic|u?x01z?)\s*'\s*(?:val|left|low|high|right|succ|pred)\w*)",
+                        re.DOTALL)
+_VHDL_X = re.compile(r"['\"][0-9A-FHLUWXZ_-]*[UWXZ-][0-9A-FHLUWXZ_-]*['\"]|\w.*", re.IGNORECASE)
+
+
+def vhdl_writes_x(root: Path, sources: list[str]) -> bool:
+    """Whether VHDL sources name a value that is neither 0 nor 1. If none does, an
+    x in GHDL's netlist stands for what simulation never sees, such as an unused
+    code of an enum."""
+    return any(_VHDL_X.fullmatch(word) for s in sources for word in _VHDL_WORD.findall(
+        (Path(root) / s).read_text(encoding="utf-8", errors="replace")))
+
+
+def _mentions(what: re.Pattern, root: Path, sources: list[str],
+              include_dirs: list[str] | None) -> bool:
+    """Whether the code has `what`; a file that cannot be found counts as one."""
     todo, seen = [Path(root) / s for s in sources], set()
     while todo:
         path = todo.pop()
@@ -364,7 +402,7 @@ def asks_for_synthesis(root: Path, sources: list[str], include_dirs: list[str] |
         except OSError:
             return True
         text = _COMMENT.sub(lambda m: m.group(0) if m.group(0)[0] == '"' else " ", text)
-        if _SYNTHESIS.search(text):
+        if what.search(text):
             return True
         for quoted, angled, macro in _INCLUDE.findall(text):
             places = [Path(root), path.parent, *(Path(root) / d for d in include_dirs or [])]
@@ -979,6 +1017,7 @@ def _run_slang(root: Path, cmds: list[str], what: str, *, supported_only: bool =
         try:
             sv_ast.check(ast)
             sv_two_state.check(ast)
+            sv_arrays.check(ast)
         except sv_ast.Unsupported as exc:
             raise ToolMissing([f"a front end known to handle {exc} "
                                "(see rules/systemverilog.md, section 4)"]) from exc

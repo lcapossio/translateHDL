@@ -27,6 +27,7 @@ from _common import BOUNDED, FAIL, PASS, SKIP, have, tool
 from test_parity import SOUND_SLANG, _run, _sv_manifest, needs_slang
 
 needs_yosys = pytest.mark.skipif(not have("yosys"), reason="needs yosys")
+needs_ghdl = pytest.mark.skipif(not have("ghdl"), reason="needs ghdl")
 
 PORTS = ("(input {t}clk, input {t}rst, input {t}en, input {t}[3:0] a, input {t}[3:0] b,\n"
          "output {o}[7:0] y);\n")
@@ -47,6 +48,31 @@ def _verdict(tmp_path, golden, candidate, name):
     work.mkdir()
     return formal_equiv.prove(_sv_manifest(
         work, ("g_" + golden[0], golden[1]), ("c_" + candidate[0], candidate[1])))
+
+
+# --- translations that several designs share ---------------------------------
+SIGNED_INDEX = ("reg [3:0] f [0:7]; integer k; initial for (k = 0; k < 8; k = k + 1) f[k] = 0;\n"
+                "assign y = {4'd0, f[a[2:0]]}; %s\nalways @(posedge clk) if (en) %s f[%s] <= a;")
+UNSIGNED_INDEX = SIGNED_INDEX % ("", "", "b[2:0]")
+SLICE_BITS = ("reg [7:0] q = 0; integer k; assign y = q; always @(posedge clk) if (en)\n"
+              "for (k = 0; k < 3; k = k + 1) if (b - k < 8 %s) q[b - k] <= a[2 - k];")
+BYTE_RAM = ("reg [7:0] m [0:3]; integer k; initial for (k = 0; k < 4; k = k + 1) m[k] = 0;\n"
+            "assign y = m[b[1:0]]; always @(posedge clk) begin if (b[2]) m[b[1:0]][%s] <= a;\n"
+            "if (b[3]) m[b[1:0]][%s] <= a; end")
+STATES = ("reg [1:0] s = 0; always @(posedge clk) if (rst) s <= 0; else case (s)\n"
+          "0: if (en) s <= 1; 1: if (a == %s) s <= 2; default: s <= 0; endcase\n"
+          "assign y = {6'd0, s};")
+ARBITER = ("reg [3:0] mask = 15; wire [3:0] p = a & mask; wire any = |p; wire [3:0] m = any ? p : a;\n"
+           "wire [3:0] g = m & (~m + 4'd1); assign y = {any, 3'd0, g};\n"
+           "always @(posedge clk) if (rst) mask <= 15; else if (%s) mask <= ~((g - 4'd1) | g);")
+CASEX = ("reg [1:0] t; always @* begin t = %s;\n"
+         "casex (t) 2'b01: y = 1; 2'b10: y = 2; default: y = 3; endcase end")
+FLAGS = ("reg [3:0] f [0:3]; reg [2:0] w = 0, r = 0; integer k;\n"
+         "initial for (k = 0; k < 4; k = k + 1) f[k] = 0;\n"
+         "wire full = w[1:0] == r[1:0] && %s; wire empty = w == r;\n"
+         "always @(posedge clk) if (rst) begin w <= 0; r <= 0; end else begin\n"
+         "if (en && !full) begin f[w[1:0]] <= a; w <= w + 1; end if (b[0] && !empty) r <= r + 1; end\n"
+         "assign y = {2'd0, full, empty, f[r[1:0]]};")
 
 
 # --- SystemVerilog: golden, right, its verdict, wrong, its verdict -----------
@@ -371,6 +397,120 @@ SV = {
         "always @(a) y = {4'd0, R[a[1:0]]};",
         "always @* case (a[1:0]) 0: y = 3; 1: y = 9; 2: y = 1; default: y = 12; endcase", PASS,
         "always @* case (a[1:0]) 0: y = 3; 1: y = 9; 2: y = 1; default: y = 13; endcase", FAIL),
+    "x-in-a-condition": (
+        "logic t; always_comb begin t = a == 0 ? 1'bx : a[0]; if (t) y = 9; else y = {4'd0, a}; end",
+        "always @* if (a[0]) y = 9; else y = {4'd0, a};", PASS,
+        "always @* if (a[0] || a == 0) y = 9; else y = {4'd0, a};", FAIL),
+    "x-in-a-full-case": (
+        "logic [1:0] t; always_comb begin t = a == 0 ? 2'bx : a[1:0];\n"
+        "case (t) 0: y = 1; 1: y = 1; 2: y = 1; 3: y = 1; default: y = 2; endcase end",
+        "always @* y = a == 0 ? 2 : 1;", BOUNDED, "always @* y = 1;", FAIL),
+    "x-in-a-condition-of-a-register": (
+        "logic [3:0] q = 0; logic t; assign t = b == 0 ? 1'bx : b[0]; assign y = {4'd0, q};\n"
+        "always_ff @(posedge clk) if (t) q <= a;",
+        "reg [3:0] q = 0; always @(posedge clk) if (b[0]) q <= a; always @* y = {4'd0, q};", PASS,
+        "reg [3:0] q = 0; always @(posedge clk) if (b[0] || b == 0) q <= a; always @* y = {4'd0, q};",
+        FAIL),
+    "waits-for-preset-signal": (
+        "logic [3:0] n = 0; always_ff @(posedge clk) if (en) n <= n + 1;\n"
+        "always @* y = {4'd0, n} + 1;", None, None,
+        "reg [3:0] n = 0; always @(posedge clk) if (en) n <= n + 1; always @* y = {4'd0, n} + 1;", SKIP),
+    "list-of-two-state-signals": (
+        "int n; always_ff @(posedge clk) if (en) n <= int'(a); always @(n) y = n[7:0] + 8'd1;",
+        None, None, "reg [3:0] n = 0; always @(posedge clk) if (en) n <= a; always @* y = {4'd0, n} + 1;",
+        SKIP),
+    "waits-for-an-input-too": (
+        "logic [3:0] n = 0; always_ff @(posedge clk) if (en) n <= n + 1;\n"
+        "always @* y = {4'd0, n} + {4'd0, a};",
+        "reg [3:0] n = 0; always @(posedge clk) if (en) n <= n + 1; always @* y = a + {4'd0, n};", PASS,
+        "reg [3:0] n = 0; always @(posedge clk) if (en) n <= n + 1; always @* y = b + {4'd0, n};", FAIL),
+    "x-through-output-port": (
+        "int t; s u(.i(a), .o(t)); assign y = t[7:0]; endmodule\n"
+        "module s(input logic [3:0] i, output logic [31:0] o); assign o = i == 0 ? 'x : 32'(i);",
+        None, None, "always @* y = a == 0 ? 8'd9 : {4'd0, a};", SKIP),
+    "x-through-output-argument": (
+        "bit [7:0] t; function automatic void f(input logic [3:0] i, output logic [7:0] o);\n"
+        "o = i == 0 ? 'x : 8'(i); endfunction always_comb f(a, t); assign y = t;",
+        None, None, "always @* y = a == 0 ? 8'd9 : {4'd0, a};", SKIP),
+    "known-through-output-port": (
+        "int t; s u(.i(a), .o(t)); assign y = t[7:0]; endmodule\n"
+        "module s(input logic [3:0] i, output logic [31:0] o); assign o = 32'(i);",
+        "always @* y = {4'd0, a};", PASS, "always @* y = {4'd0, b};", FAIL),
+    "local-not-always-set-to-two-state": (
+        "always_comb begin automatic logic [7:0] t; if (a != 0) t = 8'(a); y = 8'(int'(t)); end",
+        None, None, "always @* y = a == 0 ? 8'd9 : {4'd0, a};", SKIP),
+    "result-not-always-set-to-two-state": (
+        "function automatic logic [7:0] f(input logic [3:0] i); if (i != 0) f = 8'(i); endfunction\n"
+        "int t; always_comb t = int'(f(a)); assign y = t[7:0];",
+        None, None, "always @* y = a == 0 ? 8'd9 : {4'd0, a};", SKIP),
+    "function-locals-set-after-their-declaration": (
+        "function automatic logic [3:0] f(input logic [3:0] i); logic [3:0] v; int n; v = i; n = 0;\n"
+        "for (n = 0; n < 4 && !v[3]; n++) v = v << 1; return 4'(n); endfunction assign y = {4'd0, f(a)};",
+        "always @* y = a[3] ? 0 : a[2] ? 1 : a[1] ? 2 : a[0] ? 3 : 4;", PASS,
+        "always @* y = a[3] ? 0 : a[2] ? 1 : a[1] ? 2 : 3;", FAIL),
+    "function-local-read-before-it-is-set": (
+        "function automatic logic [7:0] f(input logic [3:0] i); logic [7:0] v; int n;\n"
+        "if (i != 0) v = 8'(i); n = int'(v); return 8'(n); endfunction assign y = f(a);",
+        None, None, "always @* y = a == 0 ? 8'd9 : {4'd0, a};", SKIP),
+    "local-in-loop-to-two-state": (
+        "int n; always_comb begin n = 0; for (int i = 0; i < 4; i++) begin automatic logic t;\n"
+        "t = a[i]; n += int'(t); end end assign y = n[7:0];",
+        "always @* y = {7'd0, a[0]} + a[1] + a[2] + a[3];", PASS,
+        "always @* y = {7'd0, a[0]} + a[1] + a[2] + b[3];", FAIL),
+    "signed-index-of-clocked-write": (
+        "logic [3:0] m [8] = '{default: 0}; logic signed [2:0] i; assign i = b[2:0];\n"
+        "always_ff @(posedge clk) if (en) m[i] <= a; assign y = {4'd0, m[a[2:0]]};",
+        None, None, UNSIGNED_INDEX, SKIP),
+    "unsigned-index-of-clocked-write": (
+        "logic [3:0] f [8] = '{default: 0}; logic [2:0] i; assign i = b[2:0];\n"
+        "always_ff @(posedge clk) if (en) f[i] <= a; assign y = {4'd0, f[a[2:0]]};",
+        UNSIGNED_INDEX, PASS, SIGNED_INDEX % ("", "", "b[3:1]"), FAIL),
+    "shift-through-array": (
+        "logic [3:0] m [3] = '{default: 0}; always_ff @(posedge clk) begin m[0] <= a;\n"
+        "for (int i = 1; i < 3; i++) m[i] <= m[i-1]; end assign y = {4'd0, m[2]};",
+        "reg [3:0] m [0:2]; initial begin m[0] = 0; m[1] = 0; m[2] = 0; end always @* y = {4'd0, m[2]};\n"
+        "always @(posedge clk) begin m[0] <= a; m[1] <= m[0]; m[2] <= m[1]; end", PASS,
+        "reg [3:0] p = 0, q = 0; always @(posedge clk) {q, p} <= {p, a}; always @* y = {4'd0, q};", FAIL),
+    "slice-below-bit-0": (
+        "logic [7:0] q = 0; always_ff @(posedge clk) if (en) q[b - 2 +: 3] <= a[2:0]; assign y = q;",
+        None, None, SLICE_BITS % "&& b >= 2", SKIP),
+    "part-select-is-not-a-slice": (
+        "logic [3:0] t; assign t = a; function automatic logic f(); return ^t[2:1]; endfunction\n"
+        "always @* y = {6'd0, t[2 +: 1], f()};",
+        None, None, "always @* y = {6'd0, a[2], a[2] ^ a[1]};", SKIP),
+    "byte-enables": (
+        "logic [7:0] m [4] = '{default: 0}; assign y = m[b[1:0]];\n"
+        "always_ff @(posedge clk) for (int i = 0; i < 2; i++) if (b[2+i]) m[b[1:0]][i*4 +: 4] <= a;",
+        BYTE_RAM % ("3:0", "7:4"), PASS, BYTE_RAM % ("7:4", "3:0"), FAIL),
+    "state-machine": (
+        "typedef enum logic [1:0] {IDLE, RUN, DONE} st_t; st_t s = IDLE, n;\n"
+        "always_ff @(posedge clk) if (rst) s <= IDLE; else s <= n;\n"
+        "always_comb begin n = s; unique case (s) IDLE: if (en) n = RUN; RUN: if (a == 3) n = DONE;\n"
+        "DONE: n = IDLE; default: n = IDLE; endcase end assign y = {6'd0, s};",
+        STATES % "3", PASS, STATES % "4", FAIL),
+    "round-robin-arbiter-with-break": (
+        "logic [3:0] mask = '1, m, g; logic any; assign y = {any, 3'd0, g};\n"
+        "always_comb begin m = a & mask; any = |m; if (!any) m = a; g = '0;\n"
+        "for (int i = 0; i < 4; i++) if (m[i]) begin g[i] = 1'b1; break; end end\n"
+        "always_ff @(posedge clk) if (rst) mask <= '1; else if (|g) mask <= ~((g - 4'd1) | g);",
+        ARBITER % "|g", PASS, ARBITER % "en", FAIL),
+    "x-choice-compared-with-x": (
+        "logic t; logic [1:0] v; assign t = a == 0 ? 1'bx : a[0]; assign y = {7'd0, v === 2'd2};\n"
+        "always_comb if (t) v = 1; else v = 2;",
+        None, None, "always @* y = a == 0 ? 0 : !a[0];", FAIL),
+    "state-machine-with-x-default": (
+        "typedef enum logic [1:0] {IDLE, RUN, DONE} st_t; st_t s = IDLE, n;\n"
+        "always_ff @(posedge clk) if (rst) s <= IDLE; else s <= n;\n"
+        "always_comb case (s) IDLE: n = en ? RUN : IDLE; RUN: n = a == 3 ? DONE : RUN;\n"
+        "DONE: n = IDLE; default: n = st_t'('x); endcase assign y = {6'd0, s};",
+        STATES.replace("default: s <= 0;", "2: s <= 0; default: s <= 2'bx;") % "3", BOUNDED, STATES % "4", FAIL),
+    "fifo-with-flags": (
+        "logic [3:0] f [4] = '{default: 0}; logic [2:0] w = 0, r = 0; logic full, empty;\n"
+        "assign full = w == {!r[2], r[1:0]}; assign empty = w == r;\n"
+        "always_ff @(posedge clk) if (rst) begin w <= 0; r <= 0; end else begin\n"
+        "if (en && !full) begin f[w[1:0]] <= a; w <= w + 1; end if (b[0] && !empty) r <= r + 1; end\n"
+        "assign y = {2'd0, full, empty, f[r[1:0]]};", FLAGS % "w[2] != r[2]", PASS,
+        FLAGS % "w[2] == r[2]", FAIL),
 }
 
 
@@ -405,9 +545,23 @@ DEFAULT_X = ("initial y = 0; always @(posedge clk) if (rst) y <= 0; else\n"
 RESET_MEM = ("reg [3:0] f [0:3]; integer k; assign y = {4'd0, f[b[1:0]]};\n"
              "always @(posedge clk or posedge rst) if (rst) for (k = 0; k < 4; k = k + 1) f[k] <= 0;\n"
              "else if (en) f[%s] <= %s;")
-SIGNED_INDEX = ("reg [3:0] f [0:7]; integer k; initial for (k = 0; k < 8; k = k + 1) f[k] = 0;\n"
-                "assign y = {4'd0, f[a[2:0]]}; %s\nalways @(posedge clk) if (en) %s f[%s] <= a;")
-UNSIGNED_INDEX = SIGNED_INDEX % ("", "", "b[2:0]")
+SCOPED_ARRAY = ("generate if (1) begin : g reg [3:0] f [0:7]; end endgenerate integer k;\n"
+                "initial for (k = 0; k < 8; k = k + 1) g.f[k] = 0;\n"
+                "wire signed [2:0] i = b[2:0]; assign y = {4'd0, g.f[a[2:0]]};\n"
+                "always @(posedge clk) if (en) g.f[%s] <= a;")
+SLICE = "reg [7:0] q = 0; assign y = q; always @(posedge clk) if (en) q[%s 3] <= a[2:0];"
+BYTES = ("reg [15:0] q = 0; assign y = rst ? q[15:8] : q[7:0];\n"
+         "always @(posedge clk) if (en) q[%s] <= {a, b};")
+GRID = ("reg [3:0] f [0:3][0:2]; integer i, j;\n"
+        "initial for (i = 0; i < 4; i = i + 1) for (j = 0; j < 3; j = j + 1) f[i][j] = 0;\n"
+        "assign y = {4'd0, f[b[1:0]][%s]}; always @(posedge clk) if (en) f[a[1:0]][%s] <= b;")
+BYTE_WRITE = ("reg [7:0] f [0:7]; integer k; initial for (k = 0; k < 8; k = k + 1) f[k] = 0;\n"
+              "assign y = f[a[2:0]]; always @(posedge clk) if (en) f[b[2:0]][%s] <= a;")
+WIRES = ("wire [3:0] w [0:3]; genvar i; generate for (i = 0; i < 4; i = i + 1)\n"
+         "begin : g assign w[i] = a + i * b; end endgenerate assign y = {4'd0, w[%s]};")
+ONE_LINE = ("reg [7:0] r [0:7]; integer k; assign y = r[a[2:0]];\n"
+            "always @(posedge clk) if (rst) for (k = 0; k < 8; k = k + 1) r[k] <= 0;"
+            " else if (en) r[b[2:0]] <= %s;")
 FIFO = ("reg [3:0] m [0:5]; reg [2:0] w = 0, r = 0;\n"
         "always @(posedge clk) begin if (en) begin m[w] <= a; w <= w == 5 ? 0 : w + 1; end\n"
         "if (b[0]) r <= r == 5 ? 0 : r + 1; end\nalways @* y = {4'd0, m[r]%s};")
@@ -465,6 +619,64 @@ OTHER = {
     "signed-array-index-wide-enough": (
         SIGNED_INDEX % ("wire signed [3:0] i = b;", "", "i"),
         SIGNED_INDEX % ("", "if (!b[3])", "b[2:0]"), PASS, UNSIGNED_INDEX, FAIL),
+    "signed-array-index-of-scoped-array": (
+        SCOPED_ARRAY % "i", None, None, SCOPED_ARRAY % "b[2:0]", SKIP),
+    "unsigned-array-index-of-scoped-array": (
+        SCOPED_ARRAY % "b[2:0]", SCOPED_ARRAY % "{b[2], b[1:0]}", PASS, SCOPED_ARRAY % "b[3:1]", FAIL),
+    "signed-array-index-from-scope": (
+        SIGNED_INDEX % ("generate if (1) begin : g wire signed [2:0] i = b[2:0]; end endgenerate", "",
+                        "g.i"), None, None, UNSIGNED_INDEX, SKIP),
+    "slice-below-bit-0": (SLICE % "b -:", None, None, SLICE_BITS % "&& b >= 2", SKIP),
+    "slice-below-bit-0-by-subtraction": (SLICE % "b - 2 +:", None, None, SLICE_BITS % "&& b >= 2", SKIP),
+    "slice-below-bit-0-of-a-word": (
+        BYTE_WRITE.replace("<= a", "<= a[2:0]") % "b -: 3", None, None,
+        BYTE_WRITE.replace("(en)", "(en && b > 1)").replace("<= a", "<= a[2:0]") % "b -: 3", SKIP),
+    "slice-with-signed-base": (
+        SLICE % "$signed({1'b0, b}) -:", SLICE_BITS % "&& b >= k", PASS, SLICE_BITS % "&& b >= 2", FAIL),
+    "slice-down-in-range": (
+        BYTES % "a[0] * 8 + 7 -: 8", BYTES % "{a[0], 3'd0} +: 8", PASS,
+        BYTES % "{b[0], 3'd0} +: 8", FAIL),
+    "slice-reversed-in-range": (
+        BYTES % "15 - a[0] * 8 -: 8", BYTES % "{!a[0], 3'd0} +: 8", PASS,
+        BYTES % "{a[0], 3'd0} +: 8", FAIL),
+    "slice-in-loop": (
+        "reg [7:0] q = 0; integer k; assign y = q; always @(posedge clk) if (en)\n"
+        "for (k = 0; k < 2; k = k + 1) if (a[k]) q[7 - k * 4 -: 4] <= b;",
+        "reg [7:0] q = 0; assign y = q; always @(posedge clk) if (en) begin\n"
+        "if (a[0]) q[7:4] <= b; if (a[1]) q[3:0] <= b; end", PASS,
+        "reg [7:0] q = 0; assign y = q; always @(posedge clk) if (en) begin\n"
+        "if (a[1]) q[7:4] <= b; if (a[0]) q[3:0] <= b; end", FAIL),
+    "inner-index-past-its-end": (GRID % ("0", "a[3:2]"), None, None, GRID % ("0", "a[3:2]"), SKIP),
+    "inner-index-read-past-its-end": (GRID % ("a[1:0]", "1"), None, None, GRID % ("a[1:0]", "1"), SKIP),
+    "inner-index-in-range": (GRID % ("a[0]", "b[0]"), GRID % ("a[0]", "{1'b0, b[0]}"), PASS,
+                             GRID % ("a[0]", "b[1]"), FAIL),
+    "write-of-part-of-a-word": (
+        BYTE_WRITE % "3:0", BYTE_WRITE % "0 +: 4", PASS, BYTE_WRITE % "7:4", FAIL),
+    "array-of-wires": (WIRES % "{rst, en}", WIRES % "rst * 2 + en", PASS, WIRES % "{en, rst}", FAIL),
+    "array-of-wires-read-past-its-end": (WIRES % "b", None, None, WIRES % "b[1:0]", SKIP),
+    "loop-on-the-line-of-another-access": (
+        ONE_LINE % "{a, b}", ONE_LINE % "a * 16 + b", PASS, ONE_LINE % "{b, a}", FAIL),
+    "x-in-a-condition": (
+        "reg t; always @* begin t = a == 0 ? 1'bx : a[0]; if (t) y = 9; else y = {4'd0, a}; end",
+        "always @* if (a[0]) y = 9; else y = {4'd0, a};", PASS,
+        "always @* if (a[0] || a == 0) y = 9; else y = {4'd0, a};", FAIL),
+    "x-in-a-casex": (CASEX % "a == 0 ? 2'bx : a[1:0]", CASEX % "a == 0 ? 2'd1 : a[1:0]", SKIP,
+                     CASEX % "a == 0 ? 2'd3 : a[1:0]", SKIP),
+    "casex-with-x-default": (CASEX.replace("y = 3", "y = 8'bx") % "a[1:0]",
+                             CASEX.replace("y = 3", "y = 8'bx") % "{a[1], a[0]}", PASS,
+                             CASEX.replace("y = 3", "y = 8'bx") % "b[1:0]", FAIL),
+    "x-in-a-full-case": (
+        "reg [1:0] t; always @* begin t = a == 0 ? 2'bx : a[1:0];\n"
+        "case (t) 0: y = 1; 1: y = 1; 2: y = 1; 3: y = 1; default: y = 2; endcase end",
+        None, None, "always @* y = 1;", FAIL),
+    "fifo-with-flags": (FLAGS % "w[2] != r[2]", FLAGS % "(w[2] ^ r[2])", PASS,
+                        FLAGS % "w[2] == r[2]", FAIL),
+    "name-without-driver-in-the-golden": (
+        "reg [3:0] q = 0; always @(posedge clk) q <= a + b; wire [3:0] n; assign y = {4'd0, q};",
+        "reg [3:0] q = 0; always @(posedge clk) q <= a + b; wire [3:0] n; assign n = q;\n"
+        "assign y = {4'd0, n};", PASS,
+        "reg [3:0] q = 0; always @(posedge clk) q <= a + b; wire [3:0] n; assign n = q & a;\n"
+        "assign y = {4'd0, n};", FAIL),
     "constant-logic-driver": (
         "assign y = {7'd0, en};", None, None,
         "reg t; always @(en) t = en; always @(rst) t = rst & 1'b0; assign y = {7'd0, t};", SKIP),
@@ -557,6 +769,18 @@ def test_verilog_verdicts(tmp_path, name):
 
 
 @needs_yosys
+@pytest.mark.parametrize("name", ["my design.v", "a$b.v"])
+def test_array_in_a_file_with_an_odd_name(tmp_path, name):
+    """The netlist writes such a name in another way than the parsed text."""
+    for index, want in (("b[2:0]", PASS), ("$signed(b[2:0])", SKIP)):
+        body = _source(SIGNED_INDEX % ("", "", index), "v")[1]
+        work = tmp_path / want
+        work.mkdir()
+        res = formal_equiv.prove(_sv_manifest(work, ("g " + name, body), ("c " + name, body)))
+        assert res.status == want, res.items
+
+
+@needs_yosys
 def test_x_in_a_case_item_is_never_misread(tmp_path):
     """Older Yosys matches `x` in an item as a wildcard, simulation does not."""
     golden = _source("always @* case (a[1:0]) 2'b0x: y = b; 2'b1x: y = b; default: y = 3; endcase",
@@ -582,6 +806,22 @@ ASSERTS = {
                   "always @* assert (t == a[0]);", SKIP),
     "constant-driver": ("wire [3:0] t; assign t = b; assign t = 4'd0; assign y = t;\n"
                         "always @* assert (t == 0);", SKIP),
+    "signed-type-as-index": (
+        "typedef logic signed [2:0] s_t; s_t i; assign i = b[2:0]; reg [3:0] f [0:7]; integer k;\n"
+        "initial for (k = 0; k < 8; k = k + 1) f[k] = 0; assign y = f[a[2:0]]; reg s = 1;\n"
+        "always @(posedge clk) begin if (en) f[i] <= a; s <= !(en && b[2:0] == 7 && a == 5); end\n"
+        "always @* assert (s || f[7] == 5);", SKIP),
+    "signed-field-as-index": (
+        "typedef struct packed {logic signed [2:0] i; logic u;} p_t; p_t i; assign i = b;\n"
+        "reg [3:0] f [0:7]; integer k; initial for (k = 0; k < 8; k = k + 1) f[k] = 0;\n"
+        "assign y = f[a[2:0]]; reg s = 1;\n"
+        "always @(posedge clk) begin if (en) f[i.i] <= a; s <= !(en && b[3:1] == 7 && a == 5); end\n"
+        "always @* assert (s || f[7] == 5);", SKIP),
+    "unsigned-type-as-index": (
+        "typedef logic [2:0] u_t; u_t i; assign i = b[2:0]; reg [3:0] f [0:7]; integer k;\n"
+        "initial for (k = 0; k < 8; k = k + 1) f[k] = 0; assign y = f[a[2:0]]; reg s = 1;\n"
+        "always @(posedge clk) begin if (en) f[i] <= a; s <= !(en && b[2:0] == 7 && a == 5); end\n"
+        "always @* assert (s || f[7] == 5);", PASS),
     "x-is-not-true": ("wire t; assign t = en ? 1'b1 : 1'bx; assign y = t;\n"
                       "always @* assert (t);", FAIL),
     "register-without-start": ("reg q; always @(posedge clk) q <= q; assign y = q;\n"
@@ -876,3 +1116,24 @@ def test_random_design_verdict_agrees_with_simulation(tmp_path, seed):
         # The solver looks further than a simulation, but shows what it found.
         assert (not differs) if res.status in (PASS, BOUNDED) else (
             differs or "counterexample at" in str(res.items)), about
+
+
+VHDL_STATES = """library ieee; use ieee.std_logic_1164.all;
+entity m is port (clk, rst, en : in std_logic; a, b : in std_logic_vector(3 downto 0);
+                  y : out std_logic_vector(7 downto 0)); end;
+architecture r of m is type t is (IDLE, RUN, DONE); signal s : t := IDLE; begin
+process (clk) begin if rising_edge(clk) then if rst = '1' then s <= IDLE; else case s is
+when IDLE => if en = '1' then s <= RUN; end if; when RUN => if a = "0011" then s <= DONE; end if;
+when DONE => s <= IDLE; end case; end if; end if; end process;
+y <= x"00" when s = IDLE else x"01" when s = RUN else x"02"; end;
+"""
+
+
+@needs_yosys
+@needs_ghdl
+@pytest.mark.parametrize("right,want", [("3", PASS), ("4", FAIL)])
+def test_vhdl_enum_with_an_unused_code(tmp_path, right, want):
+    # GHDL gives the fourth code an x, which simulation never sees.
+    man = _sv_manifest(tmp_path, ("g.vhd", VHDL_STATES), _source(STATES % right, "v"))
+    report = formal_equiv.prove(man)
+    assert report.status == want, report.items

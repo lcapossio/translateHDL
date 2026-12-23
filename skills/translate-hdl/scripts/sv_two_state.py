@@ -6,17 +6,26 @@
 In simulation an `int` or `bit` never holds x: what is assigned to it, or read
 from an array of them out of range, becomes 0. The netlist has no 2-state
 types and keeps the x, which agrees with everything. An x comes from a literal,
-a division or an index out of range, and travels through signals.
+a division, an index out of range or a local variable that is not set yet, and
+travels through signals.
 """
 
 from __future__ import annotations
 
 import re
 
-from sv_ast import Unsupported, _addr, _literal, _nodes, _split_target
+from sv_ast import (
+    Unsupported,
+    _addr,
+    _literal,
+    _nodes,
+    _split_target,
+    is_two_state,
+    type_names,
+    type_text,
+    unset_locals,
+)
 
-_TWO = re.compile(r"\b(?:bit|byte|shortint|int|longint)\b")
-_FOUR = re.compile(r"\b(?:logic|reg|integer|time|wire)\b")
 _BITS = {"byte": 8, "shortint": 16, "int": 32, "integer": 32, "longint": 64, "time": 64}
 _DIVIDE = {"Divide", "Mod", "Power"}
 _ANY = 1 << 64
@@ -25,12 +34,12 @@ _ANY = 1 << 64
 class _Flow:
     def __init__(self, root: dict):
         nodes = [n for n in _nodes(root) if "kind" in n]
-        self.types = {n["addr"]: n.get("target", n.get("baseType")) for n in nodes
-                      if n["kind"] in ("TypeAlias", "EnumType") and "addr" in n}
+        self.types = type_names(nodes)
         self.subs = {n["addr"]: n for n in nodes if n["kind"] == "Subroutine" and "addr" in n}
         self.top = self._loop_limits(nodes)
-        self.may_be_x: set[int | None] = set()
-        flows = list(self._flows(root, nodes))
+        self.may_be_x: set[int | None] = set(unset_locals(root))
+        self.kinds = {n["addr"]: n.get("type") for n in nodes if "addr" in n and "type" in n}
+        flows = self.flows = list(self._flows(root, nodes))
         grown = True
         while grown:
             grown = False
@@ -65,7 +74,7 @@ class _Flow:
                                          n.get("arguments", ()), strict=False):
                     yield {formal.get("addr")}, given
                     if formal.get("direction") != "In":
-                        yield ({_addr(m.get("symbol")) for m in _nodes(given)} - {None},
+                        yield (self._given(given),
                                {"kind": "NamedValue", "symbol": str(formal.get("addr"))})
         for n in _nodes(root):
             if isinstance(n.get("port"), dict) and "expr" in n:
@@ -73,24 +82,53 @@ class _Flow:
                 if n["port"].get("direction") == "In":
                     yield {inner}, n["expr"]
                 else:
-                    yield ({_addr(m.get("symbol")) for m in _nodes(n["expr"])} - {None},
+                    yield (self._given(n["expr"]),
                            {"kind": "NamedValue", "symbol": str(inner)})
+
+    @staticmethod
+    def _target(expr) -> object:
+        """What an output is connected to; the dump may show an assignment to it."""
+        return expr.get("left") if isinstance(expr, dict) and expr.get("kind") == "Assignment" \
+            else expr
+
+    def _given(self, expr) -> set[int | None]:
+        return {a for a, _ in _split_target(self._target(expr))[0]}
+
+    def outputs(self, root):
+        """(what an output port or argument sets, the signal it comes from)"""
+        for n in _nodes(root):
+            sub = self.subs.get(_addr(n.get("subroutine"))) if n.get("kind") == "Call" else None
+            for formal, given in zip((sub or {}).get("arguments", ()), n.get("arguments") or (),
+                                     strict=False) if sub else ():
+                if formal.get("direction") != "In":
+                    yield self._target(given), formal.get("addr")
+            if isinstance(n.get("port"), dict) and "expr" in n and n["port"].get("direction") != "In":
+                yield self._target(n["expr"]), _addr(n["port"].get("internalSymbol"))
 
     # --- types and ranges -----------------------------------------------------
     def text(self, typ: object) -> str:
-        for _ in range(20):
-            target = self.types.get(_addr(typ)) if not isinstance(typ, dict) else typ.get("target")
-            if target is None:
-                break
-            typ = target
-        return str(typ)
+        return type_text(typ, self.types)
 
     def two_state(self, typ: object) -> bool:
-        text = self.text(typ)
-        return bool(_TWO.search(text)) and not _FOUR.search(text)
+        return is_two_state(self.text(typ))
+
+    def holds_two_state(self, target) -> bool:
+        """Whether what is set here, or a part of a concatenation, is 2-state."""
+        while isinstance(target, dict) and target.get("kind") == "Conversion":
+            target = target.get("operand")
+        if isinstance(target, dict) and target.get("kind") == "Concatenation":
+            return any(self.holds_two_state(op) for op in target.get("operands", ()))
+        return isinstance(target, dict) and self.two_state(target.get("type"))
+
+    def loop_variable(self, expr: dict) -> bool:
+        return _addr(expr.get("symbol")) in self.loops
 
     def _loop_limits(self, nodes) -> dict[int, int]:
         """Loop variable -> the largest value the loop body sees."""
+        self.loops = {_addr((n.get("stopExpr") or {}).get("left", {}).get("symbol"))
+                      for n in nodes if n["kind"] == "ForLoop"} | {
+            a.get("addr") for n in nodes if n["kind"] == "ForeachLoop"
+            for a in _nodes(n.get("loopDims"))} - {None}
         out: dict[int, int] = {}
         start = {n["addr"]: _literal((n.get("initializer") or {}).get("constant")) for n in nodes
                  if n["kind"] in ("Variable", "Iterator") and "addr" in n}
@@ -119,7 +157,7 @@ class _Flow:
                         if a.get("kind") in ("Iterator", "Variable") and "addr" in a}
         return out
 
-    def _largest(self, expr) -> int:
+    def largest(self, expr) -> int:
         """An upper bound of an index; _ANY if it could be negative or anything."""
         if not isinstance(expr, dict):
             return _ANY
@@ -130,9 +168,9 @@ class _Flow:
         if kind == "NamedValue" and _addr(expr.get("symbol")) in self.top:
             return self.top[_addr(expr["symbol"])]
         if kind == "Conversion":
-            return self._largest(expr.get("operand"))
+            return self.largest(expr.get("operand"))
         if kind == "BinaryOp" and expr.get("op") in ("Add", "Multiply"):
-            a, b = self._largest(expr.get("left")), self._largest(expr.get("right"))
+            a, b = self.largest(expr.get("left")), self.largest(expr.get("right"))
             return min(_ANY, a + b if expr["op"] == "Add" else a * b)
         text = self.text(expr.get("type"))
         dims = re.fullmatch(r"(?:logic|reg|bit)((?:\[\d+:\d+\])*)", text)
@@ -156,11 +194,11 @@ class _Flow:
         if not dims:
             return True
         low, high = sorted(map(int, dims.groups()))
-        largest = self._largest(index)
+        largest = self.largest(index)
         if expr["kind"] == "RangeSelect":
             if expr.get("selectionKind") != "IndexedUp":
                 return True
-            largest += self._largest(expr.get("right")) - 1
+            largest += self.largest(expr.get("right")) - 1
         return low > 0 or low < 0 or largest > high
 
     def divides(self, expr: dict) -> bool:
@@ -193,6 +231,16 @@ class _Flow:
 def check(root: dict) -> None:
     """Raise Unsupported if an x may reach a 2-state type."""
     flow = _Flow(root)
+    why = "an x (from a literal, a division by zero, an index out of range or a variable that " \
+          "is not always set) that becomes 0 in"
+    for targets, source in flow.flows:
+        if flow.x(source):
+            for addr in targets:
+                if flow.two_state(flow.kinds.get(addr)):
+                    raise Unsupported(f"{why} the 2-state type `{flow.text(flow.kinds[addr])}`")
+    if any(source in flow.may_be_x and flow.holds_two_state(target)
+           for target, source in flow.outputs(root)):
+        raise Unsupported(f"{why} the 2-state variable that an output is connected to")
     for n in _nodes(root):
         kind = n.get("kind")
         if n.get("constant") is not None or kind is None:
@@ -200,5 +248,4 @@ def check(root: dict) -> None:
         if (kind == "Conversion" and flow.two_state(n.get("type")) and flow.x(n.get("operand"))) \
                 or (flow.two_state(n.get("type")) and (flow.divides(n) or (
                     kind in ("ElementSelect", "RangeSelect") and flow.outside(n)))):
-            raise Unsupported(f"an x (from a literal, a division by zero or an index out of range) "
-                              f"that becomes 0 in the 2-state type `{flow.text(n.get('type'))}`")
+            raise Unsupported(f"{why} the 2-state type `{flow.text(n.get('type'))}`")

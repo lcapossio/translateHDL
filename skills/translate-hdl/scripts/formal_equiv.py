@@ -101,6 +101,7 @@ from __future__ import annotations
 import re
 import subprocess
 import tempfile
+from functools import cache
 from pathlib import Path
 
 import languages
@@ -144,8 +145,90 @@ def _read_cmds(root: Path, side: dict, top: str, params: dict, tmp: Path,
 CLOCK_MODELS = ("clk2fflogic", "global")
 
 
-def _normalize(cmds: list[str], top: str, clock_model: str,
-               record: tuple[str, ...] = ()) -> list[str]:
+# What an x does to an `if` or `case` is lost in a netlist: a multiplexer with an
+# x as its select gives x, which agrees with everything, while simulation takes
+# the `else` or `default` branch. The proofs that know x therefore replace the
+# multiplexers made from those statements. The other ones (`?:`) are right.
+_CHOICES = "c:*$procmux$* t:$mux t:$pmux %u %i"
+_X_CELLS = r"""
+module \__choose (A, B, S, Y);
+  parameter WIDTH = 1; parameter S_WIDTH = 1;
+  input [WIDTH-1:0] A; input [WIDTH*S_WIDTH-1:0] B; input [S_WIDTH-1:0] S;
+  output [WIDTH-1:0] Y;
+  wire [S_WIDTH-1:0] T; genvar i;
+  generate
+    for (i = 0; i < S_WIDTH; i = i + 1) begin : g assign T[i] = S[i] === 1'b1; end
+    if (S_WIDTH == 1) \$mux #(.WIDTH(WIDTH)) m (.A(A), .B(B), .S(T), .Y(Y));
+    else \$pmux #(.WIDTH(WIDTH), .S_WIDTH(S_WIDTH)) m (.A(A), .B(B), .S(T), .Y(Y));
+  endgenerate
+endmodule
+module \__same_or_x (A, B, Y);
+  parameter A_WIDTH = 1; parameter B_WIDTH = 1; parameter Y_WIDTH = 1;
+  parameter A_SIGNED = 0; parameter B_SIGNED = 0;
+  parameter _TECHMAP_CONSTMSK_B_ = 0; parameter _TECHMAP_CONSTVAL_B_ = 0;
+  // `miter` compares the golden with a constant x to find what to ignore.
+  localparam FINDS_X = &_TECHMAP_CONSTMSK_B_ && _TECHMAP_CONSTVAL_B_ === {B_WIDTH{1'bx}};
+  input [A_WIDTH-1:0] A; input [B_WIDTH-1:0] B; output [Y_WIDTH-1:0] Y;
+  wire [A_WIDTH-1:0] T; genvar i;
+  generate for (i = 0; i < A_WIDTH; i = i + 1) begin : g
+    assign T[i] = FINDS_X ? A[i] === 1'bx : (A[i] === B[i]) | (B[i] === 1'bx);
+  end endgenerate
+  assign Y = &T;
+endmodule
+module \__known (I);
+  parameter WIDTH = 1;
+  input [WIDTH-1:0] I; genvar i;
+  generate for (i = 0; i < WIDTH; i = i + 1) begin : g
+    \$assert a (.A((I[i] === 1'b0) | (I[i] === 1'b1)), .EN(1'b1));
+  end endgenerate
+endmodule
+module \__known_choose (A, B, S, Y);
+  parameter WIDTH = 1; parameter S_WIDTH = 1;
+  input [WIDTH-1:0] A; input [WIDTH*S_WIDTH-1:0] B; input [S_WIDTH-1:0] S;
+  output [WIDTH-1:0] Y;
+  \__known #(.WIDTH(S_WIDTH)) k (.I(S));
+  generate
+    if (S_WIDTH == 1) \$mux #(.WIDTH(WIDTH)) m (.A(A), .B(B), .S(S), .Y(Y));
+    else \$pmux #(.WIDTH(WIDTH), .S_WIDTH(S_WIDTH)) m (.A(A), .B(B), .S(S), .Y(Y));
+  endgenerate
+endmodule
+module \__x_choose (A, B, S, Y);
+  parameter WIDTH = 1; parameter S_WIDTH = 1;
+  input [WIDTH-1:0] A; input [WIDTH*S_WIDTH-1:0] B; input [S_WIDTH-1:0] S;
+  output [WIDTH-1:0] Y;
+  wire [WIDTH-1:0] M;
+  generate
+    if (S_WIDTH == 1) \$mux #(.WIDTH(WIDTH)) m (.A(A), .B(B), .S(S), .Y(M));
+    else \$pmux #(.WIDTH(WIDTH), .S_WIDTH(S_WIDTH)) m (.A(A), .B(B), .S(S), .Y(M));
+  endgenerate
+  \$mux #(.WIDTH(WIDTH)) k (.A({WIDTH{1'bx}}), .B(M), .S((^S) === 1'b0 | (^S) === 1'b1), .Y(Y));
+endmodule
+module \__known_ff (D, Q);
+  parameter WIDTH = 1;
+  input [WIDTH-1:0] D; output [WIDTH-1:0] Q;
+  \__known #(.WIDTH(WIDTH)) k (.I(Q));
+  \$ff #(.WIDTH(WIDTH)) f (.D(D), .Q(Q));
+endmodule
+module \__known_out (I, O);
+  parameter WIDTH = 1;
+  input [WIDTH-1:0] I; output [WIDTH-1:0] O;
+  \__known #(.WIDTH(WIDTH)) k (.I(I));
+  assign O = I;
+endmodule
+"""
+
+
+def _choices_as_simulated(cells: Path) -> list[str]:
+    """`proc`, with an x in a condition matching nothing. proc_rmdead is left
+    out: the default of a full `case` is where an x goes."""
+    return ["proc_clean", "proc_prune", "proc_init", "proc_arst", "proc_mux", "proc_dlatch",
+            "proc_dff", "proc_memwr", "proc_clean", "opt_expr -keepdc",
+            "chtype -set $eqx c:*$procmux$* t:$eq %i",
+            f"chtype -set __choose {_CHOICES}", f"techmap -map {cells.as_posix()} t:__choose"]
+
+
+def _normalize(cmds: list[str], top: str, clock_model: str, record: tuple[str, ...] = (),
+               proc: tuple[str, ...] = ("proc",)) -> list[str]:
     # Everything _side_prep does before renaming. Shared with the name pre-pass
     # so the names it lists are exactly the ones `rename -unescape` will see.
     # zinit -all, before any opt: a flop with no initial value starts at 0
@@ -155,7 +238,7 @@ def _normalize(cmds: list[str], top: str, clock_model: str,
     # `record`: commands that look at the netlist before anything alters it.
     clocks = "clk2fflogic" if clock_model == "clk2fflogic" else "async2sync"
     return ["design -reset", *cmds, f"hierarchy -top {top}",
-            *netlist_check.FLATTEN_ALL, "proc", "flatten", *record, "memory_map", clocks, "zinit -all"]
+            *netlist_check.FLATTEN_ALL, *proc, "flatten", *record, "memory_map", clocks, "zinit -all"]
 
 
 def _unescaped(name: str) -> str:
@@ -357,7 +440,8 @@ def _port_mismatch(gold: tuple[list[str], dict[str, str]],
 
 
 def _side_prep(cmds: list[str], top: str, name: str, clock_model: str,
-               renames: list[tuple[str, str]] | None = None, opt: str = "opt -full") -> list[str]:
+               renames: list[tuple[str, str]] | None = None, opt: str = "opt -full",
+               proc: tuple[str, ...] = ("proc",)) -> list[str]:
     # Read one side and normalize it for SAT-based equivalence:
     #   memory_map       -> turn ROM/RAM ($mem) into logic the solver can reason about
     #   clk2fflogic      -> clocks/async resets become plain inputs on one global
@@ -374,7 +458,7 @@ def _side_prep(cmds: list[str], top: str, name: str, clock_model: str,
     demote = ([f"cd {top}", *(f"rename {old} {new}" for old, new in renames), "cd .."]
               if renames else [])
     return [
-        *_normalize(cmds, top, clock_model), *demote, "rename -unescape", opt,
+        *_normalize(cmds, top, clock_model, proc=proc), *demote, "rename -unescape", opt,
         f"rename {top} {name}", f"design -stash {name}",
     ]
 
@@ -467,6 +551,26 @@ def _no_new_x_script(preps: list[str], steps: int, miter: Path, log: Path) -> st
     ]) + "\n"
 
 
+def _never_x_script(cmds: list[str], top: str, clock_model: str, outputs: bool, steps: int,
+                    cells: Path, log: Path) -> str:
+    """Prove that no register is ever x, and either no output (`outputs`) or no
+    condition. The netlist of this side then does what it does in simulation.
+
+    With `outputs`, whatever a condition that is x decides counts as x: what is
+    still known does not depend on it, such as a condition in a branch that is
+    not taken. `===` would make that x a 0, so it is taken as `==` here.
+    """
+    choose = "__x_choose" if outputs else "__known_choose"
+    return "\n".join([
+        *_normalize(cmds, top, clock_model, proc=("proc", f"chtype -set {choose} {_CHOICES}")),
+        "chtype -set $eq t:$eqx", "chtype -set $ne t:$nex",
+        *(["iopadmap -outpad __known_out I:O -widthparam WIDTH"] if outputs else []),
+        "chtype -set __known_ff t:$ff", f"techmap -map {cells.as_posix()}", _KEEP_X,
+        _tee(log, f"sat -tempinduct -maxsteps {steps} -prove-asserts "
+                  f"-enable_undef -set-def-inputs -set-init-zero {top}"),
+    ]) + "\n"
+
+
 def _base_script(base_miter: Path, depth: int, log: Path) -> str:
     # Every $equiv point agrees for `depth` steps from the initial state.
     return "\n".join([
@@ -502,17 +606,22 @@ def _induct_steps(text: str | None, induct_depth: int) -> int:
     return induct_depth
 
 
-def _bounded_miter_script(preps: list[str], depth: int, log: Path, with_x: bool = False) -> str:
+def _bounded_miter_script(preps: list[str], depth: int, log: Path, with_x: bool = False,
+                          values_only: Path | None = None) -> str:
     # Bounded equivalence: prove no input sequence makes the designs differ within
     # `depth` cycles of reset. Not a full proof, but it tells "proof limitation"
     # (induction can't close, but no divergence exists) apart from a real bug
     # (a concrete counterexample trace). -show-inputs/-show-public expose the
     # per-cycle stimulus + the `trigger` wire so a counterexample is parseable.
     # `with_x`: an x in the candidate alone is a difference, one in the golden none.
+    # `values_only` (the cells for it): neither is one, only 0 against 1.
+    before = ["chtype -set __eqx t:$eqx"] if values_only else []
+    after = ["chtype -set __same_or_x t:$eqx", "chtype -set $eqx t:__eqx",
+             f"techmap -map {values_only.as_posix()} t:__same_or_x"] if values_only else []
     return "\n".join([
-        *preps, *_combine(),
+        *preps, *_combine(), *before,
         f"miter -equiv{' -ignore_gold_x' if with_x else ''} -make_assert -flatten gold gate miter",
-        "hierarchy -top miter",
+        *after, "hierarchy -top miter",
         _KEEP_X if with_x else "opt -full",
         _tee(log, f"sat -seq {depth} -prove-asserts -show-inputs -show-public"
                   + (" -enable_undef -set-def-inputs" if with_x else "")),
@@ -651,12 +760,23 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
     for side, (why, _) in checked.items():
         if why:
             return SKIP, f"L2 cannot model the {side}: {why} (see rules/proof_discipline.md)"
+    # A name the golden never drives says nothing, and a candidate that drives
+    # it is not wrong. If anything reads it, no verdict stands (see problems).
     gold_ren = _prepass_renames(gold_names, gate_names)
+    new = dict(gold_ren)
+    gold_ren += [(new.get(name, name), f"$translatehdl$undriven${i}") for i, name in enumerate(
+        netlist_check.undriven(tmp, "gold", gold_top))
+        if name in gold_names[0] and name not in gold_names[1]
+        and not new.get(name, "").startswith("$") and not _UNSAFE_NAME.search(new.get(name, name))]
     gate_ren = _prepass_renames(gate_names, gold_names)
     status, detail = _equivalence(root, gold, gate, gold_top, gate_top, tmp, induct_depth,
                                   bounded_depth, clock_model, gold_ren, gate_ren,
                                   netlist_check.makes_x(tmp, "gold", gold_top),
-                                  netlist_check.makes_x(tmp, "gate", gate_top))
+                                  netlist_check.makes_x(tmp, "gate", gate_top),
+                                  _any_source(root, man, wrapper, languages.uses_casex),
+                                  man["golden"].get("language", "vhdl").lower() != "vhdl"
+                                  or languages.vhdl_writes_x(
+                                      root, resolve_sources(root, man["golden"].get("sources", []))))
     if status in (PASS, BOUNDED):
         for side, (_, why) in checked.items():
             if why:
@@ -668,11 +788,45 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
 
 def _equivalence(root: Path, gold: list[str], gate: list[str], gold_top: str, gate_top: str,
                  tmp: Path, induct_depth: int, bounded_depth: int, clock_model: str,
-                 gold_ren: list, gate_ren: list, gold_x: bool, gate_x: bool) -> tuple[str, str]:
-    """`gold_x`, `gate_x`: that side has values that could be x."""
-    def preps(opt: str = "opt -full") -> list[str]:
-        return [*_side_prep(gold, gold_top, "gold", clock_model, gold_ren, opt),
-                *_side_prep(gate, gate_top, "gate", clock_model, gate_ren, opt)]
+                 gold_ren: list, gate_ren: list, gold_x: bool, gate_x: bool,
+                 casex: bool = False, gold_x_simulates: bool = True) -> tuple[str, str]:
+    """`gold_x`, `gate_x`: that side has values that could be x. `casex`: a side
+    uses it. `gold_x_simulates`: simulation can see an x of the golden."""
+    cells = tmp / "l2_xcells.v"
+    cells.write_text(_X_CELLS, encoding="utf-8", newline="\n")
+
+    def preps(with_x: bool, as_simulated: bool = True) -> list[str]:
+        opt = _KEEP_X if with_x else "opt -full"
+        proc = tuple(_choices_as_simulated(cells)) if with_x and as_simulated else ("proc",)
+        return [*_side_prep(gold, gold_top, "gold", clock_model, gold_ren, opt, proc),
+                *_side_prep(gate, gate_top, "gate", clock_model, gate_ren, opt, proc)]
+
+    def never(cmds: list[str], top: str, outputs: bool) -> bool:
+        said, _ = sat("known", lambda log: _never_x_script(
+            cmds, top, clock_model, outputs, 2, cells, log), _X_TIMEOUT)
+        return bool(_INDUCT_OK_RE.search(said))
+
+    @cache
+    def gold_settled() -> bool:
+        return not (gold_x and gold_x_simulates) or never(gold, gold_top, True) \
+            or never(gold, gold_top, False)
+
+    def x_is_modelled() -> bool:
+        """Whether the proofs that know x treat every condition as simulation
+        does: an x in a `casex` matches anything there, not nothing."""
+        return not casex or (gold_settled() and (
+            not gate_x or never(gate, gate_top, True) or never(gate, gate_top, False)))
+
+    def x_is_harmless() -> bool:
+        """Whether every x is proven to be one in simulation too, and the
+        candidate to have none of its own."""
+        if gold_settled() and (not gate_x or never(gate, gate_top, True)):
+            return True
+        if not x_is_modelled():
+            return False
+        said, _ = sat("x", lambda log: _no_new_x_script(
+            preps(True), max(depth, induct_depth), tmp / "l2_xmiter.il", log), _X_TIMEOUT)
+        return bool(_INDUCT_OK_RE.search(said))
 
     def sat(name: str, script_for, timeout: float | None = None) -> tuple[str, str]:
         """(what the solver said, the whole log)"""
@@ -680,20 +834,24 @@ def _equivalence(root: Path, gold: list[str], gate: list[str], gold_top: str, ga
         full, said = _run_logged(root, script_for(file[name]), file, timeout)
         return said[name] or "", full
 
-    def search(depth: int, with_x: bool) -> tuple[str, str]:
+    def search(depth: int, with_x: bool, as_simulated: bool = True) -> tuple[str, str]:
         return sat("bounded", lambda log: _bounded_miter_script(
-            preps(_KEEP_X if with_x else "opt -full"), depth, log, with_x),
+            preps(with_x, as_simulated), depth, log, with_x, None if as_simulated else cells),
             _X_TIMEOUT if with_x else None)
 
     def bounded(what: str, with_x: bool, passed: str | None = None) -> tuple[str, str]:
         """Look for a difference at the outputs. Without one: `passed`, or
         BOUNDED if the manifest asks for a depth."""
+        if with_x and (gold_x or gate_x) and not x_is_modelled():
+            return SKIP, (f"{what}; a `casex` may see an x, which matches anything in simulation "
+                          "but not in the netlist (use `case` or `casez`)")
         depth = bounded_depth if bounded_depth > 0 else _CE_PROBE_DEPTH
         out, full = search(depth, False)
         differ, note = bool(_SAT_FAIL_RE.search(out)), ""
         # Without x a golden x gets a value of its own on each side, so that
-        # search finds too much; and it cannot see an x of the candidate.
-        if with_x and (differ or (gate_x and _SAT_OK_RE.search(out))):
+        # search finds too much; and it sees neither an x of the candidate nor
+        # what an x of the golden decides.
+        if with_x and (differ or ((gate_x or gold_x) and _SAT_OK_RE.search(out))):
             for steps in sorted({depth, min(depth, _X_DEPTH)}, reverse=True):
                 out, full = search(steps, True)
                 if _SAT_FAIL_RE.search(out) or _SAT_OK_RE.search(out):
@@ -705,9 +863,18 @@ def _equivalence(root: Path, gold: list[str], gate: list[str], gold_top: str, ga
                 note = f"; the candidate is x only where the golden is for {steps} of them"
         if _SAT_FAIL_RE.search(out):
             ce = _extract_ce(out)
-            if ce and ce["only_x"] and gold_x:
+            unsettled = ce and ce["only_x"] and gold_x
+            if with_x and gold_x and gate_x and not unsettled:
                 # Where both can be x, the two front ends may build logic that
-                # passes an x on differently, while simulation agrees.
+                # passes an x on differently, while simulation agrees. An x that
+                # takes the `else` then makes that a different value.
+                out, _ = search(steps, True, as_simulated=False)
+                unsettled = not _SAT_FAIL_RE.search(out)
+                ce = ce if unsettled else _extract_ce(out)
+            if unsettled and not (ce and ce["only_x"]):
+                return SKIP, (f"{what}; the sides may differ after an x, which only simulation can "
+                              f"settle{': ' + _format_ce(ce) if ce else ''}")
+            if unsettled:
                 return SKIP, (f"{what}; the candidate may be x where the golden is not, which only "
                               f"simulation can settle: {_format_ce(ce)}")
             if ce and ce["only_x"]:
@@ -762,13 +929,11 @@ def _equivalence(root: Path, gold: list[str], gate: list[str], gold_top: str, ga
             return SKIP, f"L2 base check could not run — {_error_tail(full)}"
         proven = ("equiv_induct + equiv_status: equivalence successfully proven; "
                   f"base case holds for {depth} steps from the initial state")
-        if not gate_x:
+        if not (gate_x or gold_x):
             return PASS, proven
-        said, _ = sat("x", lambda log: _no_new_x_script(
-            preps(_KEEP_X), max(depth, induct_depth), tmp / "l2_xmiter.il", log), _X_TIMEOUT)
-        if _INDUCT_OK_RE.search(said):
+        if x_is_harmless():
             return PASS, f"{proven}; the candidate is x only where the golden is"
-        what = "equal as long as the candidate is not x, which is not proven"
+        what = "equal as long as neither side is x, which is not proven"
         return bounded(what, True, None if bounded_depth > 0 else
                        f"{what}. Set formal.bounded_depth to claim BOUNDED.")
     if n == 0:
@@ -784,16 +949,20 @@ def _equivalence(root: Path, gold: list[str], gate: list[str], gold_top: str, ga
     return bounded(f"{n} unproven $equiv cell(s)", gold_x or gate_x)
 
 
+def _any_source(root: Path, man: dict, wrapper: str | None, has) -> bool:
+    """Whether `has` holds for the Verilog or SystemVerilog sources of a side."""
+    return any(has(root, [*resolve_sources(root, man[side]["sources"]),
+                          *(resolve_sources(root, [wrapper]) if wrapper else [])],
+                   resolve_include_dirs(root, man[side]))
+               for side in ("golden", "candidate") if man[side].get("language", "vhdl").lower() != "vhdl")
+
+
 def _prove_views(root: Path, man: dict, gold_top: str, gate_top: str, gparams: dict,
                  cparams: dict, tmp: Path, wrapper: str | None, *depths) -> tuple[str, str]:
     """Prove the design as synthesis reads it and, if its sources ask for
     SYNTHESIS, also as simulation does. The worse verdict counts."""
     views = [True]
-    if any(languages.asks_for_synthesis(
-            root, [*resolve_sources(root, man[side]["sources"]),
-                   *(resolve_sources(root, [wrapper]) if wrapper else [])],
-            resolve_include_dirs(root, man[side]))
-           for side in ("golden", "candidate") if man[side]["language"].lower() != "vhdl"):
+    if _any_source(root, man, wrapper, languages.asks_for_synthesis):
         views.append(False)
     found = []
     for synthesis in views:

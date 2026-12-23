@@ -44,7 +44,9 @@ class Module:
             else:
                 const = _CONST.match(tok)
                 if const:
-                    out += const.group(2).rjust(int(const.group(1)), "0") \
+                    # `8'x` is short for eight of them.
+                    fill = const.group(2)[:1] if const.group(2)[:1] in ("x", "z") else "0"
+                    out += const.group(2).rjust(int(const.group(1)), fill) \
                         if const.group(2) else ["x"] * int(const.group(1))
                 else:
                     out += f"{int(tok) & 0xffffffff:032b}"
@@ -134,3 +136,52 @@ def assignment(line: str) -> tuple[str, str] | None:
     """(target, value) of an `assign` or `update` line in a process."""
     word, _, rest = line.strip().partition(" ")
     return _two_signals(rest) if word in ("assign", "update") and " " in rest else None
+
+
+_WRITE_PART = re.compile(r"\$memwr\$(.*)_(ADDR|DATA|EN)\b")
+_ALL_X = re.compile(r"(\d+)'x+$")
+
+
+def settle_unwritten(text: str) -> str:
+    """Give the address and data of a memory write that does not happen a value.
+
+    read_verilog makes both x where it sets no enable. Nothing is written then,
+    whatever they are, but the x would count as one the design can make.
+    """
+    known, lines = names(text), text.split("\n")
+    blocks: list[dict[str, dict[str, tuple[int, str]]]] = []     # write -> part -> line, value
+    open_: list[int] = []
+    inside = False
+    for at, line in enumerate(lines):
+        words = line.split()
+        if line.startswith("  process "):
+            inside, open_ = True, [len(blocks)]
+            blocks.append({})
+        elif line == "  end":
+            inside = False
+        elif not inside:
+            continue
+        elif words[:1] == ["case"]:
+            open_.append(len(blocks))
+            blocks.append({})
+        elif words[:1] == ["switch"]:
+            open_.append(-1)            # the arms of it replace one another
+        elif words[:1] == ["end"]:
+            while open_.pop() != -1:
+                pass
+        elif words[:1] == ["assign"]:
+            target, value = assignment(uncomment(line)) or ("", "")
+            part = _WRITE_PART.search(known.get(target.split(" ")[0], target))
+            if part:
+                blocks[open_[-1]].setdefault(part.group(1), {})[part.group(2)] = at, value
+    # Only where the three are always set together does one enable tell.
+    apart = {write for block in blocks for write, parts in block.items() if len(parts) < 3}
+    for block in blocks:
+        for write, parts in block.items():
+            if write not in apart and re.fullmatch(r"\d+'0+", parts["EN"][1]):
+                for at, value in (parts["ADDR"], parts["DATA"]):
+                    size = _ALL_X.fullmatch(value)
+                    if size:
+                        zero = f"{size.group(1)}'{'0' * int(size.group(1))}"
+                        lines[at] = lines[at].replace(f" {value}", f" {zero}", 1)
+    return "\n".join(lines)

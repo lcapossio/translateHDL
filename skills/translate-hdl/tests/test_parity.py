@@ -822,7 +822,9 @@ def _fake_yosys(monkeypatch, tmp_path, runs, may_be_x=False, bounded_depth=0):
     monkeypatch.setattr(formal_equiv, "_run_logged", run_logged)
     monkeypatch.setattr(formal_equiv.netlist_check, "problems", lambda *a: ("", ""))
     monkeypatch.setattr(formal_equiv.netlist_check, "makes_x", lambda *a: may_be_x)
-    st, detail = formal_equiv._prove_yosys(Path("."), {"golden": {}, "candidate": {}}, "t", "t",
+    monkeypatch.setattr(formal_equiv.netlist_check, "undriven", lambda *a: [])
+    side = {"language": "verilog", "sources": []}
+    st, detail = formal_equiv._prove_yosys(Path("."), {"golden": side, "candidate": side}, "t", "t",
                                            {}, {}, tmp_path, None, 8, bounded_depth, "clk2fflogic")
     _fake_yosys.scripts = scripts
     return st, detail
@@ -869,20 +871,40 @@ def test_base_case_verdicts(monkeypatch, tmp_path):
     st, detail = fy(monkeypatch, tmp_path, [_main_run(_PROVEN, _SAT_FAIL), _bounded(None)])
     assert st == SKIP
     # The candidate may be x: PASS only with a proof that knows x.
-    x_run = [_main_run(_PROVEN, _SAT_OK), ("", {"x": "Induction step proven: SUCCESS!\n"}, False)]
-    assert fy(monkeypatch, tmp_path, x_run, True)[0] == PASS
+    main, proven = _main_run(_PROVEN, _SAT_OK), "Induction step proven: SUCCESS!\n"
+
+    def never_x(said):
+        return "", {"known": said}, False
+
+    def only_with_golden(said):
+        return "", {"x": said}, False
+
+    # Either no side ever is, or the candidate only where the golden is. The
+    # golden may also have an x as long as no condition has.
+    for runs in ([never_x(proven), never_x(proven)], [never_x(None), never_x(proven), never_x(proven)],
+                 [never_x(None), never_x(None), only_with_golden(proven)],
+                 [never_x(proven), never_x(None), only_with_golden(proven)]):
+        assert fy(monkeypatch, tmp_path, [main, *runs], True)[0] == PASS
+    # One side alone proves nothing.
+    st, _ = fy(monkeypatch, tmp_path, [main, never_x(proven), never_x(_SAT_OK), only_with_golden(None),
+                                       _bounded(_SAT_OK), _bounded(_SAT_OK)], True)
+    assert st == SKIP
     for said in (None, _SAT_OK, "Reached maximum number of time steps -> proof failed.\n"):
-        for shown, want in ((_SAT_FAIL, FAIL), (_SAT_OK, SKIP)):
-            st, _ = fy(monkeypatch, tmp_path, [_main_run(_PROVEN, _SAT_OK), (
-                "", {"x": said}, False), _bounded(_SAT_OK), _bounded(shown)], True)
+        # A difference counts if it is there without conditions as simulated too:
+        # that rule can turn an x one front end passes on into a wrong value.
+        for shown, confirmed, want in ((_SAT_FAIL, _SAT_FAIL, FAIL), (_SAT_FAIL, _SAT_OK, SKIP),
+                                       (_SAT_FAIL, None, SKIP), (_SAT_OK, None, SKIP)):
+            st, _ = fy(monkeypatch, tmp_path, [
+                main, never_x(said), never_x(said), only_with_golden(said), _bounded(_SAT_OK),
+                _bounded(shown), _bounded(confirmed)], True)
             assert st == want
     # A search that knows x and takes too long is tried once more, less deep.
     # What that one shows is all the verdict may claim.
     for plain, short, want in ((_SAT_OK, _SAT_OK, BOUNDED), (_SAT_OK, _SAT_FAIL, FAIL),
                                (_SAT_OK, None, SKIP), (_SAT_FAIL, _SAT_OK, SKIP),
                                (_SAT_FAIL, _SAT_FAIL, FAIL), (_SAT_FAIL, None, SKIP)):
-        st, detail = fy(monkeypatch, tmp_path, [_main_run(_UNPROVEN), _bounded(plain),
-                                                _bounded(None), _bounded(short)], True, 80)
+        st, detail = fy(monkeypatch, tmp_path, [_main_run(_UNPROVEN), _bounded(plain), _bounded(None),
+                                                _bounded(short), _bounded(short)], True, 80)
         assert st == want, detail
         assert "-seq 20 " in fy.scripts[-1]
         assert st != BOUNDED or "for 20 of them" in detail
@@ -2006,3 +2028,12 @@ def test_sv_unreadable_ast_is_never_a_proof(tmp_path, monkeypatch):
     monkeypatch.setattr(languages, "tool", lambda name: name)
     with pytest.raises(RuntimeError, match="cannot be checked"):
         languages._run_slang(tmp_path, ["read_slang x.sv"], "x", supported_only=True)
+
+
+@pytest.mark.parametrize("text,want", [
+    ("s <= 'X';", True), ('v <= "01-1";', True), ('v <= x"ZZ";', True), ("s <= std_logic'('U');", True),
+    ("s <= std_logic'left;", True), ("s <= '1'; -- 'X'", False), ("/* 'X'\n */ s <= '0';", False),
+    ("s <= v(v'left); t <= '0';", False), ('v <= x"0F"; w <= "0_1";', False), ('report "bad-X value";', False)])
+def test_vhdl_writes_x(tmp_path, text, want):
+    (tmp_path / "a.vhd").write_text(text, encoding="utf-8")
+    assert languages.vhdl_writes_x(tmp_path, ["a.vhd"]) is want

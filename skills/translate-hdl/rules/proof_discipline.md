@@ -83,12 +83,19 @@ divergence into a silent one. Identify and match across sides:
 - A Verilog memory with a signed index SKIPs if a negative one, read as unsigned, is
   the number of a real word: simulation ignores that write, the netlist does not. Use
   an unsigned index, or a signed one with a bit to spare (an `integer` is fine).
+- A Verilog array with several dimensions SKIPs if an index after the first can pass the
+  end of its dimension: Yosys then takes a word of the next row. Make that size a power
+  of two and use just the bits it needs.
+- A Verilog write to `q[i -: n]` or `q[i +: n]` that may start below bit 0 with an
+  unsigned `i` (`q[b -: 3]`, `q[b - 2 +: 3]`) SKIPs: Yosys loses the bits from 0 up as well,
+  simulation writes them. Use a signed index, or one that cannot get there.
 - `x` in a Verilog `case` item SKIPs on Yosys 0.63, which takes it as a wildcard.
 - **Verilog that simulates differently from its synthesis** is compared as
   synthesised: an incomplete sensitivity list, a signal read before the same
   combinational block assigns it, a function called in an `assign` that reads a
   signal it is not given, an `always @*` that reads nothing that changes (`always @* y = 1;`
-  never runs, so `y` stays x: use `assign`), code under `translate_off`. L2b likewise checks
+  never runs, so `y` stays x: use `assign`) or only signals with a start value (it then
+  does not run before one of them changes), code under `translate_off`. L2b likewise checks
   an assertion ahead of the assignment with the value assigned later. L2 can PASS while
   simulation differs, so run L3 too. In SystemVerilog the first four SKIP.
 - **`SYNTHESIS`**: Yosys defines it, simulators do not. If the sources ask for it, L2
@@ -98,8 +105,14 @@ divergence into a silent one. Identify and match across sides:
   the golden is x (a division by zero, an index out of range), the candidate may be
   anything. If the candidate has an x of its own, PASS also needs a proof that it is x
   only where the golden is; else the result is BOUNDED, or FAIL if an output shows it.
+  An x in the condition of an `if` or `case` is no don't-care: simulation takes the
+  `else` or `default`, and so must the candidate. That holds for Verilog and
+  SystemVerilog; a `casex` that may see an x SKIPs. A VHDL golden needs this proof only
+  if it writes a value such as `'X'` or `'-'` itself: the x GHDL gives an unused code of an
+  enum is never seen in simulation.
   Where both sides can be x, the netlists may pass it on differently from simulation:
-  a candidate that differs only in being x is then a SKIP. Run L3 for those.
+  a candidate that differs only in being x, or only after an x decided a condition, is
+  then a SKIP. Run L3 for those.
   These searches are slow and stop after a minute; a BOUNDED then says for how many
   of its steps x was checked. Quote that too.
 

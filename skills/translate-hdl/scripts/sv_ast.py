@@ -205,6 +205,8 @@ def _path(expr) -> tuple[str, ...]:
     out: list[str] = []
     while isinstance(expr, dict) and expr.get("kind") not in ("NamedValue", "HierarchicalValue"):
         at = [expr.get(k) for k in ("selector", "left", "right", "member") if k in expr]
+        if expr.get("selectionKind", "Simple") != "Simple":
+            at.append(expr["selectionKind"])        # [2 +: 1] is not [2:1]
         out.insert(0, " ".join(str(v if (v := _literal(a.get("constant"))) is not None
                                    else json.dumps(a, sort_keys=True)) if isinstance(a, dict)
                                else str(a) for a in at))
@@ -331,6 +333,59 @@ def _set_after(node, addr: int, done: bool | None = False) -> bool | None:
                     and (addr, True) in _split_target(expr.get("left"))[0])
 
 
+def _may_be_unset(node, addr: int, at_end: bool) -> bool:
+    """Whether this code may read a variable before it is set whole or, if
+    `at_end`, be left without having set it."""
+    try:
+        return _set_after(node, addr) is False and at_end
+    except _ReadUnset:
+        return True
+
+
+def unset_locals(root) -> set[int]:
+    """Automatic variables, results and output arguments that may be used before
+    they have a value."""
+    out = set()
+    declared = {n["addr"]: n for n in _nodes(root) if n.get("kind") == "Variable" and "addr" in n}
+    for n in _nodes(root):
+        if n.get("kind") in ("Block", "List", "ProceduralBlock", "Subroutine"):
+            scope = n if n["kind"] in ("Block", "List") else n.get("body")
+            for stmt in _statements(scope):
+                addr = _addr(stmt.get("symbol")) if stmt.get("kind") == "VariableDeclaration" else None
+                var = declared.get(addr, {})
+                if var.get("lifetime") == "Automatic" and var.get("initializer") is None \
+                        and _may_be_unset(scope, addr, False):
+                    out.add(addr)
+        if n.get("kind") == "Subroutine":
+            results = [v["addr"] for v in _nodes(n.get("members")) if "addr" in v and (
+                v.get("kind") == "Variable" and v.get("name") == n.get("name"))]
+            results += [a["addr"] for a in n.get("arguments") or () if a.get("direction") == "Out"]
+            out |= {a for a in results if _may_be_unset(n.get("body"), a, True)}
+    return out
+
+
+def type_names(nodes) -> dict[int, object]:
+    """Address -> what a named type or enum stands for."""
+    return {n["addr"]: n.get("target", n.get("baseType")) for n in nodes
+            if n.get("kind") in ("TypeAlias", "EnumType") and "addr" in n}
+
+
+def type_text(typ: object, names: dict[int, object]) -> str:
+    """A type as slang writes it, without the names given to it."""
+    for _ in range(20):
+        target = names.get(_addr(typ)) if not isinstance(typ, dict) else \
+            typ.get("target", typ.get("baseType"))
+        if target is None:
+            break
+        typ = target
+    return str(typ)
+
+
+def is_two_state(text: str) -> bool:
+    return bool(re.search(r"\b(?:bit|byte|shortint|int|longint)\b", text)) \
+        and not re.search(r"\b(?:logic|reg|integer|time|wire)\b", text)
+
+
 @dataclass(frozen=True)
 class CombBlock:
     """What a combinational block sets, by name (see sv_feedback)."""
@@ -363,6 +418,9 @@ class _Checker:
                                             (n.get("explicitConnection") or {}).get("symbol")))
                      for n in _nodes(root) if n.get("kind") == "ModportPort" and "addr" in n}
         self.writers = self._count_writers(root)
+        self.types = type_names(_nodes(root))
+        self.preset = {a for n in _nodes(root) if n.get("procedureKind") == "Initial"
+                       for a in self.sets(n)}
         self.initial = False        # inside code that sets power-on values
         self.impure: dict[int, bool] = {}
         self.where = "the design"
@@ -396,6 +454,19 @@ class _Checker:
         """Of these, the signals that can change after start-up."""
         return {a for a in (self.same.get(b, b) for b in addrs) if a in self.signals
                 and (self.signals[a].get("kind") == "Net" or self.writers.get(a))}
+
+    def _starts_known(self, addr: int) -> bool:
+        """Whether this signal may have its first value before any block runs."""
+        var = self.signals[addr]
+        return var.get("initializer") is not None and var.get("kind") == "Variable" \
+            or addr in self.preset or is_two_state(type_text(var.get("type"), self.types))
+
+    def _wakes_at_start(self, addrs) -> None:
+        """Refuse a list on which nothing need happen at time 0: simulation then
+        leaves the outputs x, though the netlist computes them."""
+        if all(self._starts_known(a) for a in addrs):
+            self.refuse("a combinational `always` that waits only for signals with a start value, "
+                        "so it may not run before one of them changes (use `always_comb`)")
 
     # --- side effects -------------------------------------------------------
     def _targets(self, expr) -> list[int | None]:
@@ -660,10 +731,12 @@ class _Checker:
             missing = self._unseen(self.outside(live, _parts), _parts(live)) - own
             if not self._changing(_reads(live)) - own:
                 self.refuse("an `always @*` that reads no signal, so it never runs")
+            self._wakes_at_start(self._changing(_reads(live)) - own)
         else:
             listed = [ev["expr"] for ev in timing.get("events", [timing])]
             if not self._changing(_reads(listed)):
                 self.refuse("an `always` whose sensitivity list never changes, so it never runs")
+            self._wakes_at_start(self._changing(_reads(listed)))
             whole = {self.same.get(a, a) for a in (
                 _addr(ex.get("symbol")) for ex in listed
                 if ex.get("kind") in ("NamedValue", "HierarchicalValue"))}

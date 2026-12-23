@@ -101,6 +101,9 @@ version SKIPs every SystemVerilog design. 0.72 is fine.
 | a constant call of a function that keeps a static variable between calls | `function automatic` |
 | a function without `automatic` that may return before its result is set whole (also one that sets it bit by bit in a loop), or uses it earlier | `function automatic`, or set the result first |
 | `always @(...)` without an edge whose list lacks a signal the block reads, also inside a function it calls, or never changes; `always @*` that reads no signal | `always_comb` |
+| `always @*` or `always @(...)` that waits only for signals with a start value (an initialiser, an `initial` block, a 2-state type): it does not run at time 0 | `always_comb` |
+| a clocked write to an unpacked array at a signed index that may be negative and, read as unsigned, names a real word | an unsigned index, or one more bit |
+| a write to `q[i +: n]` with an unsigned `i` that a subtraction may take below 0 | a signed `i` |
 | a function that reads a signal of its module (or another bit or element of the one it is given), called in an `assign`, a net declaration, a port connection or a clock edge; such a task called in `always_comb` | pass the signal as an argument |
 | a signal read before the same combinational block assigns it, also through `<=`, a static variable of a function, or a held value that is set again later | assign it first, with `=`; move the read of a held value to its own block |
 | an assertion that reads a signal before the same combinational block sets it | set it first |
@@ -114,7 +117,7 @@ version SKIPs every SystemVerilog design. 0.72 is fine.
 | a function with side effects after `&&`, `||` or in `?:` | call it first, then use the result |
 | a side effect in a `case` item or in `inside` | assign first, then compare |
 | a side effect in the index of a compound assignment: `m[j++] += 3` | `m[j] += 3; j++;` |
-| an x that ends in a 2-state type (`int`, `bit`), where simulation makes it 0: an `'x`, a division or modulo by a variable, an index that can be out of range | `logic`, or guard the divisor or index |
+| an x that ends in a 2-state type (`int`, `bit`), where simulation makes it 0, also through an output port or argument: an `'x`, a division or modulo by a variable, an index that can be out of range, a local variable or function result that is not always set | `logic`, guard the divisor or index, or set it first |
 | an array of a 2-state type read with an index that can be out of range | an array whose size is a power of two, or a guard |
 | a start value other than 0 for a latch in `always_comb` | `always_latch` |
 | a port or modport port that is not one whole signal: `input .i({p, q})`, `.q(bus[3:0])` | a signal of its own |
