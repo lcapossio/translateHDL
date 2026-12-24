@@ -45,6 +45,7 @@ from pathlib import Path
 
 import latch_check
 import netlist_check
+import races
 import rtlil
 import sv_arrays
 import sv_ast
@@ -305,6 +306,29 @@ _ARRAY_INDEX = {
 }
 
 
+def _refuse_race(signal: str) -> None:
+    if signal:
+        raise ToolMissing([f"one meaning for '{signal}': a clocked block writes it with `=` and "
+                           "another reads it at the same clock edge, so that one may see the old "
+                           "value or the new one (write it with `<=`; see "
+                           "rules/proof_discipline.md)"])
+
+
+def _verilog_race(root: Path, cmds: list[str], top: str, parsed: str, scratch: Path) -> str:
+    writes = races.verilog_writes(parsed)
+    if not any(writes.values()):
+        return ""
+    scratch.unlink(missing_ok=True)
+    rel = yosys_path(os.path.relpath(scratch, root))
+    _, out = run_output([tool("yosys"), "-"], root, input_text="\n".join(
+        [*cmds, *netlist_check.FLATTEN_ALL, "flatten", f"write_rtlil {rel}"]) + "\n")
+    if not scratch.exists():
+        why = re.search(r"(?m)^ERROR: .*", out)
+        raise ToolMissing([f"a Yosys that can build '{top}': "
+                           f"{why.group(0) if why else out[-300:]}"])
+    return races.in_verilog(scratch.read_text(encoding="utf-8", errors="surrogateescape"), writes)
+
+
 def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | None) -> list[str]:
     """Commands that load a Verilog design without full_case and parallel_case.
 
@@ -347,6 +371,7 @@ def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | No
                 f.unlink(missing_ok=True)
             raise ToolMissing([f"a Yosys that {_ARRAY_INDEX[wrong].format(array)}; see "
                                "rules/proof_discipline.md)"])
+        _refuse_race(_verilog_race(root, cmds, top, parsed, names[1]))
         if _X_ITEM.search(live) and not _x_items_are_sound(tool("yosys")):
             raise ToolMissing(["a Yosys that never matches an x in a `case` item "
                                "(0.63 does; see rules/proof_discipline.md)"])
@@ -850,7 +875,11 @@ class SystemVerilog(Verilog):
             raise CombinationalLoop(f"combinational loop in '{top}': {loop.group(0)}")
         lost = sv_feedback.latches(flat.read_text(encoding="utf-8")) \
             & sv_ast.lost_initials(sv_ast.split_dump(ast)[0])
+        writes = sv_ast.clocked_writes(sv_ast.split_dump(ast)[0])
+        race = races.in_systemverilog(flat.read_text(encoding="utf-8"), writes) \
+            if writes.at_once else ""
         flat.unlink()
+        _refuse_race(race)
         if lost:
             raise ToolMissing([f"a SystemVerilog reader that keeps the start value of "
                                f"'{min(lost)}', a latch in an `always_comb` (`always_latch` "

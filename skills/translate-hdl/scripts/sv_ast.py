@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 # Symbols and expressions whose netlist matches simulation. Only the kind is
 # checked; every child is visited.
@@ -145,6 +145,11 @@ def _nodes(node):
 def _addr(ref: object) -> int | None:
     m = re.match(r"(\d+)(?: |$)", str(ref))
     return int(m.group(1)) if m else None
+
+
+def without_indexes(name: str) -> str:
+    """The tree does not say which index a generated block or a word has."""
+    return re.sub(r"\[[^\]]*\]", "", name)
 
 
 def _name(ref: object) -> str:
@@ -392,6 +397,16 @@ class CombBlock:
 
     names: frozenset[str]
     settled: frozenset[str]         # of these, never set after they are read
+
+
+@dataclass
+class ClockedWrites:
+    """What the clocked blocks set (see races). Signals are known by address."""
+
+    paths: dict[str, set[int]] = field(default_factory=dict)    # u.g.q, without indexes
+    names: dict[str, set[int]] = field(default_factory=dict)
+    blocks: dict[int, set[int]] = field(default_factory=dict)   # signal -> blocks that set it
+    at_once: set[int] = field(default_factory=set)              # set with `=`
 
 
 class _Checker:
@@ -890,6 +905,44 @@ class _Checker:
                 out.append(CombBlock(frozenset(names), frozenset(names - late)))
         return out
 
+    def clocked_writes(self, root) -> ClockedWrites:
+        out, automatic = ClockedWrites(), set()
+
+        def name(node, path: tuple[str, ...]) -> None:
+            if isinstance(node, list):
+                for val in node:
+                    name(val, path)
+            if not isinstance(node, dict):
+                return
+            if node.get("kind") in ("Instance", "InstanceArray", "GenerateBlock",
+                                    "GenerateBlockArray", "Subroutine") and node.get("name"):
+                path = (*path, node["name"])
+            elif node.get("kind") in ("Variable", "FormalArgument") and "addr" in node:
+                if node.get("lifetime") == "Automatic":
+                    automatic.add(node["addr"])
+                # The first name is that of the top module.
+                full = without_indexes(".".join((*path[1:], str(node.get("name")))))
+                out.paths.setdefault(full, set()).add(node["addr"])
+                out.names.setdefault(full.rpartition(".")[2], set()).add(node["addr"])
+            for val in node.values():
+                name(val, path)
+
+        name(root, ())
+        for at, node in enumerate(_nodes(root)):
+            body = node.get("body")
+            if node.get("kind") != "ProceduralBlock" or not isinstance(body, dict) \
+                    or not any(n.get("edge") in ("PosEdge", "NegEdge", "BothEdges")
+                               for n in _nodes(body.get("timing"))):
+                continue
+            for ref, what in self._in_order(body):
+                addr = self.same.get(ref, ref)
+                if what.startswith("set"):
+                    out.blocks.setdefault(addr, set()).add(at)
+                    if what == "set":
+                        out.at_once.add(addr)
+        out.at_once -= automatic
+        return out
+
     # --- walk ---------------------------------------------------------------
     def visit(self, node, clocked: bool = False) -> None:
         if isinstance(node, list):
@@ -943,9 +996,9 @@ class _Checker:
         extra = set(node) - _FIELDS[kind] - {"attributes"}
         if extra:
             self.refuse(f"`{kind}` with {', '.join(sorted(extra))}")
-        for (known, field), values in _VALUES.items():
-            if known == kind and node.get(field, "") not in values and field in node:
-                val = str(node[field])
+        for (known, key), values in _VALUES.items():
+            if known == kind and node.get(key, "") not in values and key in node:
+                val = str(node[key])
                 self.refuse(f"`{_BLOCK_NAMES.get(val, f'{kind} {val}')}`")
         special = getattr(self, f"on_{kind}", None)
         if special:
@@ -1105,6 +1158,11 @@ def lost_initials(root: dict) -> set[str]:
 def comb_blocks(root: dict) -> list[CombBlock]:
     """The combinational blocks of a design that `check` accepts."""
     return _Checker(root).comb_blocks(root)
+
+
+def clocked_writes(root: dict) -> ClockedWrites:
+    """What the clocked blocks of a design that `check` accepts set, and how."""
+    return _Checker(root).clocked_writes(root)
 
 
 # --- parameters ---------------------------------------------------------------

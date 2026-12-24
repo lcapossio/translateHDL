@@ -15,6 +15,7 @@ _CONST = re.compile(r"(\d+)'(?:s)?([01xzm-]*)$")
 @dataclass
 class Module:
     name: str
+    top: bool = False
     widths: dict[str, int] = field(default_factory=dict)
     ports: dict[str, str] = field(default_factory=dict)         # wire -> input/output/inout
     source: dict[str, str] = field(default_factory=dict)        # wire -> name in the source
@@ -23,6 +24,7 @@ class Module:
     params: list[dict[str, str]] = field(default_factory=list)              # of each cell
     memories: dict[str, int] = field(default_factory=dict)                  # words
     processes: list[list[str]] = field(default_factory=list)
+    places: list[str] = field(default_factory=list)     # of each process in the source
 
     def bits(self, sig: str) -> list[tuple[str, int] | str]:
         """Bits of a signal, most significant first: (wire, index) or a constant."""
@@ -89,7 +91,7 @@ def modules(text: str) -> list[Module]:
             attrs[words[1].lstrip("\\")] = line.split(None, 2)[2]
             continue
         if line.startswith("module "):
-            mod = Module(words[1])
+            mod = Module(words[1], top="top" in attrs)
             out.append(mod)
         elif line.startswith("  wire "):
             name = words[-1]
@@ -120,6 +122,7 @@ def modules(text: str) -> list[Module]:
         elif line.startswith("  process "):
             proc = []
             mod.processes.append(proc)
+            mod.places.append(_unquote(attrs.get("src", '""')))
         attrs = {}
     return out
 

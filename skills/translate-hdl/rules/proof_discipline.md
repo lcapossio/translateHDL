@@ -96,14 +96,19 @@ divergence into a silent one. Identify and match across sides:
   copy, or write it whole.
 - `x` in a Verilog `case` item SKIPs on Yosys 0.63, which takes it as a wildcard.
 - Some `for` loops in an `initial` SKIP on Yosys 0.63, which crashes reading them.
+- A register written with `=` in one clocked block and read in another that may run at the
+  same instant SKIPs, in Verilog and SystemVerilog, also if the value gets there through an
+  `assign`, a port or a memory. It is a race: the reader sees the old value or the new one,
+  whichever block a simulator runs first, and a netlist has only the old one. Write it with
+  `<=`. A temporary that only its own block reads, or a reader on the opposite edge of the
+  same clock, is no race. Different clocks count as able to change together.
 - **Verilog that simulates differently from its synthesis** is compared as
   synthesised: an incomplete sensitivity list, a signal read before the same
   combinational block assigns it, a function called in an `assign` that reads a
   signal it is not given, an `always @*` that reads nothing that changes (`always @* y = 1;`
   never runs, so `y` stays x: use `assign`) or only signals with a start value (it then
-  does not run before one of them changes), code under `translate_off`,
-  a register written with `=` in one clocked block and read in another (a race: L2 takes
-  the value from before the edge). L2b likewise checks
+  does not run before one of them changes), or code
+  under `translate_off`. L2b likewise checks
   an assertion ahead of the assignment with the value assigned later. L2 can PASS while
   simulation differs, so run L3 too. In SystemVerilog the first four SKIP.
 - **`SYNTHESIS`**: Yosys defines it, simulators do not. If the sources ask for it, L2

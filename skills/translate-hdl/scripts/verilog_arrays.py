@@ -18,7 +18,7 @@ import rtlil
 _WRITE = re.compile(r"\$memwr\$\\(.+)\$\d+_ADDR$")
 # The data wire of a read, as 0.63 and as 0.72 name it.
 _READ = re.compile(r"\$memrd\$(\\.+)\$\d+_DATA$|\$(.+)\$memrd\$\d+\$\\.+_DATA$")
-_NODE = re.compile(r"^( *)(AST_\w+) <(.*?:\d+)\.\d+-[\d.]+>(.*)$")
+_NODE = re.compile(r"^( *)(AST_\w+) <((.*?:\d+)\.\d+-[\d.]+)>(.*)$")
 _STR = re.compile(r" str='(.*?)'")
 # The sign of these comes from their operands, that of a shift from the first one.
 _ARITHMETIC = {"AST_ADD", "AST_SUB", "AST_MUL", "AST_DIV", "AST_MOD", "AST_BIT_AND",
@@ -39,6 +39,7 @@ class _Node:
     line: str                   # file:line
     rest: str
     children: list[_Node] = field(default_factory=list)
+    span: str = ""              # file:line.column-line.column
 
     @property
     def name(self) -> str:
@@ -46,7 +47,7 @@ class _Node:
         return found.group(1) if found else ""
 
 
-def _tree(dump: str) -> list[_Node]:
+def parse_tree(dump: str) -> list[_Node]:
     """The modules of a `read_verilog -dump_ast1` output."""
     out: list[_Node] = []
     above: list[tuple[int, _Node]] = []
@@ -54,7 +55,7 @@ def _tree(dump: str) -> list[_Node]:
         found = _NODE.match(text)
         if not found:
             continue
-        node = _Node(*found.group(2, 3, 4))
+        node = _Node(*found.group(2, 4, 5), span=found.group(3))
         depth = len(found.group(1))
         while above and above[-1][0] >= depth:
             above.pop()
@@ -428,7 +429,7 @@ def low_write(parsed: str) -> str:
     0 up are lost with the others; simulation still writes them."""
     if "AST_SELFSZ" not in parsed:      # Yosys marks the base of these with it
         return ""
-    trees = _tree(parsed)
+    trees = parse_tree(parsed)
     types = _type_names(trees)
     for tree in trees:
         design = _Design(tree, types)
@@ -460,7 +461,7 @@ def misplaced(netlist: str, written: str, parsed: str) -> tuple[str, str]:
              for m in rtlil.modules(netlist)}
     kept = {_short(m) for left in after.values() for m in left}
     signed, lines = set(), {}
-    trees = _tree(parsed)
+    trees = parse_tree(parsed)
     types = _type_names(trees)
     for tree in trees:
         design = _Design(tree, types)

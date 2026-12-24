@@ -955,6 +955,114 @@ def _check_assertions(tmp_path, body, want, count, lang):
     assert res.status == want, res.items
 
 
+# --- races between clocked blocks --------------------------------------------
+QR = "reg [3:0] q = 0, r = 0; assign y = {q, r};\n"
+CLK = "always @(posedge clk) "
+CHILD = ("endmodule\nmodule sub(input c, input [3:0] d, output reg [3:0] o);\n"
+         "initial o = 0; always @(posedge c) o = d;")
+# body, the register the message must name
+RACES = {
+    "direct": (QR + CLK + "q = a;\n" + CLK + "r <= q;", "q"),
+    "through-an-assign": (QR + "wire [3:0] w = q + 1;\n" + CLK + "q = a;\n" + CLK + "r <= w;", "q"),
+    "through-combinational-code": (
+        QR + "reg [3:0] w; always @* begin w = 0; if (en) w = q; end\n"
+        + CLK + "q = a;\n" + CLK + "r <= w;", "q"),
+    "only-as-a-condition": (QR + CLK + "q = a;\n" + CLK + "if (q[0]) r <= b;", "q"),
+    "through-a-port": (
+        "wire [3:0] q; reg [3:0] r = 0; assign y = {q, r}; sub u(clk, a, q);\n"
+        + CLK + "r <= q;\n" + CHILD, "u.o"),
+    "memory": (
+        "reg [3:0] m [0:3]; reg [3:0] r = 0; assign y = {4'd0, r};\n"
+        + CLK + "if (en) m[a[1:0]] = b;\n" + CLK + "r <= m[b[1:0]];", "m"),
+    "async-reset": (
+        QR + "always @(posedge clk or posedge rst) if (rst) q = 0; else q = a;\n"
+        "always @(posedge clk or posedge rst) if (rst) r <= 0; else r <= q;", "q"),
+    "gated-clock": (
+        QR + "wire g = clk & en;\n" + CLK + "q = a;\nalways @(posedge g) r <= q;", "q"),
+    "clock-inverted-twice": (
+        QR + "wire n = ~clk, p = ~n;\n" + CLK + "q = a;\nalways @(posedge p) r <= q;", "q"),
+    "between-generated-blocks": (
+        "genvar g; generate for (g = 0; g < 2; g = g + 1) begin : s reg [3:0] p = 0;\n"
+        "if (g == 0) begin : f " + CLK + "p = a; end else begin : n " + CLK + "p = s[g-1].p; end\n"
+        "end endgenerate assign y = {s[1].p, s[0].p};", "s[0].p"),
+    "in-a-task": (
+        QR + "task automatic put; input [3:0] d; q = d; endtask\n"
+        + CLK + "put(a);\n" + CLK + "r <= q;", "q"),
+    "in-a-concatenation": (
+        QR + "reg c = 0;\n" + CLK + "{c, q} = a + b;\n" + CLK + "r <= {4{c}};", "c"),
+    "escaped-name": (
+        "reg [3:0] \\q[1].x = 0; reg [3:0] r = 0; assign y = {4'd0, r};\n"
+        + CLK + "\\q[1].x = a;\n" + CLK + "r <= \\q[1].x ;", "q[1].x"),
+    "kept-value-of-a-shared-variable": (
+        QR + "reg [3:0] t = 0;\n" + CLK + "begin if (en) t = a; q <= t; end\n"
+        + CLK + "begin if (rst) t = b; r <= t; end", "t"),
+}
+# No other block reads the value at that edge.
+NO_RACES = {
+    "temporary": ("reg [3:0] t, r = 0; assign y = {4'd0, r};\n"
+                  + CLK + "begin t = a; if (en) t = t + b; r <= t; end"),
+    "read-by-its-own-block": QR + CLK + "begin r <= q; q = q + 1; end",
+    "only-an-output": QR + CLK + "q = a;\n" + CLK + "r <= b;",
+    "opposite-edge": QR + CLK + "q = a;\nalways @(negedge clk) r <= q;",
+    "edge-of-the-inverted-clock": (
+        QR + "wire n = ~clk;\n" + CLK + "q = a;\nalways @(posedge n) r <= q;"),
+    "non-blocking": QR + CLK + "q <= a;\n" + CLK + "r <= q;",
+    "neighbouring-bits": (
+        QR + "wire [7:0] w = {q, b};\n" + CLK + "q = a;\n" + CLK + "r <= w[3:0];"),
+    "same-name-in-a-child": (
+        "wire [3:0] s; reg [3:0] o = 0, r = 0; assign y = {r, s}; sub u(clk, a, s);\n"
+        + CLK + "o <= b;\n" + CLK + "r <= o;\n" + CHILD),
+}
+BOTH = [pytest.param("v", marks=needs_yosys), pytest.param("sv", marks=needs_slang)]
+
+
+@pytest.mark.parametrize("lang", BOTH)
+@pytest.mark.parametrize("name", RACES)
+def test_race_between_clocked_blocks_is_refused(tmp_path, name, lang):
+    body, register = RACES[name]
+    res = _verdict(tmp_path, _source(body, lang), _source(body, lang), name)
+    assert res.status == SKIP and f"'{register}'" in str(res.items), res.items
+
+
+@pytest.mark.parametrize("lang", BOTH)
+@pytest.mark.parametrize("name", NO_RACES)
+def test_blocking_assignment_without_a_race_is_proven(tmp_path, name, lang):
+    body = NO_RACES[name]
+    res = _verdict(tmp_path, _source(body, lang), _source(body, lang), name)
+    assert res.status in ((PASS, BOUNDED) if "edge" in name else (PASS,)), res.items
+
+
+@pytest.mark.parametrize("lang", BOTH)
+def test_shared_loop_counter_is_no_race(tmp_path, lang):
+    """Each block sets it first. Yosys may still see several drivers on it."""
+    loops = "".join(CLK + f"if ({c}) for (i = 0; i < 4; i = i + 1) {to}\n" for c, to in
+                    (("en", "q[i] <= a[i];"), ("rst", "r[i] <= q[3 - i];")))
+    src = _source(QR + "integer i;\n" + loops, lang)
+    assert "same clock edge" not in str(_verdict(tmp_path, src, src, "loops").items)
+
+
+@needs_yosys
+def test_design_that_yosys_cannot_build_is_no_failure(tmp_path):
+    src = _source("reg [3:0] q = 0; always @(posedge clk) q = a; sub u(clk, a, 4'd3);\n"
+                  "assign y = q;\n" + CHILD, "v")
+    assert _verdict(tmp_path, src, src, "constant").status == SKIP
+
+
+@needs_slang
+def test_static_variable_of_a_task_is_no_race(tmp_path):
+    golden = _source("logic [3:0] t = 0; task f(input e, input [3:0] x, output [3:0] o);\n"
+                     "if (e) o = x; endtask initial y = 0;\n"
+                     "always @(posedge clk) begin f(en, a, t); y <= {4'd0, t}; end", "sv")
+    wrong = _source("initial y = 0; always @(posedge clk) y <= en ? {4'd0, a} : 8'h03;", "v")
+    assert _verdict(tmp_path, golden, wrong, "wrong").status == FAIL
+
+
+@needs_yosys
+def test_race_only_in_the_candidate_is_refused(tmp_path):
+    golden, bad = (_source(QR + CLK + f"q {op} a;\n" + CLK + "r <= q;", "v") for op in ("<=", "="))
+    assert _verdict(tmp_path, golden, bad, "race").status == SKIP
+
+
 # --- messages and refusals of the front end ----------------------------------
 @needs_slang
 def test_loop_fails_lint_and_skips_the_proof(tmp_path):

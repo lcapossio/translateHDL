@@ -22,7 +22,8 @@ diverges. Declare identical widths; watch implicit width extension in expression
 ## Blocking vs nonblocking
 `=` (blocking) and `<=` (nonblocking) are not interchangeable. A clocked block
 must use nonblocking for state; a combinational mirror uses blocking. Swapping
-them changes evaluation order and creates races. Mirror the original's intent.
+them changes evaluation order and creates races, which L2 refuses with a SKIP that names
+the register. Mirror the original's intent.
 
 ## Sensitivity lists
 A combinational `always @*` / VHDL `process(all-inputs)` must be complete.

@@ -23,7 +23,7 @@ def _source(mod: rtlil.Module, wire: str) -> str:
     return mod.source[wire].split()[-1]
 
 
-def _parse(proc: list[str], at: int = 0) -> tuple[list, int]:
+def parse_process(proc: list[str], at: int = 0) -> tuple[list, int]:
     """(statements from line `at`, line where they stop) of a process.
 
     A statement is (target, value) or (switch signal, [(patterns, statements)]).
@@ -37,7 +37,7 @@ def _parse(proc: list[str], at: int = 0) -> tuple[list, int]:
             while proc[at].strip() != "end":
                 word, _, patterns = proc[at].strip().partition(" ")
                 if word == "case":
-                    arm, at = _parse(proc, at + 1)
+                    arm, at = parse_process(proc, at + 1)
                     arms.append((patterns, arm))
                 else:
                     at += 1         # an attribute
@@ -69,7 +69,7 @@ def _complete(mod: rtlil.Module, signal: str, arms: list) -> bool:
     return not left
 
 
-def _values(mod: rtlil.Module, body: list, wanted: set, out: list[str]) -> set:
+def values_of(mod: rtlil.Module, body: list, wanted: set, out: list[str]) -> set:
     """Collect what the `wanted` bits may end up as; return those not surely set."""
     for target, value in reversed(body):
         if not wanted:
@@ -81,7 +81,7 @@ def _values(mod: rtlil.Module, body: list, wanted: set, out: list[str]) -> set:
                     out.append(f"{val[0]} [{val[1]}]")
             wanted = wanted - set(bits)
             continue
-        rest = [_values(mod, arm, wanted, out) for _, arm in value]
+        rest = [values_of(mod, arm, wanted, out) for _, arm in value]
         if any(r != wanted for r in rest):
             out += [target, *(p.replace(" , ", " ") for p, _ in value)]
         wanted = set().union(*rest, () if _complete(mod, target, value) else wanted)
@@ -105,12 +105,12 @@ def _inputs(mod: rtlil.Module) -> dict[str, list[str]]:
             for port in _OUTPUTS & set(ports):
                 feeds(ports[port], values)
     for proc in mod.processes:
-        body, at = _parse(proc)
+        body, at = parse_process(proc)
         targets = {b[0] for line in proc[:at] if (pair := rtlil.assignment(line))
                    for b in mod.bits(pair[0]) if not isinstance(b, str)}
         for wire in targets - set(mod.source):
             values: list[str] = []
-            _values(mod, body, {(wire, i) for i in range(mod.widths.get(wire, 1))}, values)
+            values_of(mod, body, {(wire, i) for i in range(mod.widths.get(wire, 1))}, values)
             out.setdefault(wire, []).extend(values)
         clocked = True
         for line in proc[at:]:
