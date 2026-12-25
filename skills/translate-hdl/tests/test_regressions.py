@@ -1063,6 +1063,82 @@ def test_race_only_in_the_candidate_is_refused(tmp_path):
     assert _verdict(tmp_path, golden, bad, "race").status == SKIP
 
 
+# --- the same race in VHDL, and reads into an instance ------------------------
+SHARED = ("library ieee; use ieee.std_logic_1164.all;\n"
+          "entity m is port(clk: in std_logic; a: in std_logic_vector(3 downto 0);\n"
+          "  y: out std_logic_vector(3 downto 0)); end;\n"
+          "architecture r of m is\n"
+          "  shared variable q: std_logic_vector(3 downto 0) := \"0000\"; %s\nbegin\n%s\nend;\n")
+PUT = ("procedure put(x: in std_logic_vector(3 downto 0)) is begin q := x; end procedure;\n"
+       "attribute ram_style: string; attribute ram_style of q: variable is \"block\";")
+
+
+def _process(body, edge="rising"):
+    return f"process(clk) begin if {edge}_edge(clk) then {body} end if; end process;\n"
+
+
+SHARED_RACES = {
+    "direct": ("", _process("q := a;") + _process("y <= q;")),
+    "through-an-alias": ("alias w: std_logic_vector(3 downto 0) is q;",
+                         _process("w := a;") + _process("y <= q;")),
+    "in-a-procedure": (PUT, _process("put(a);") + _process("y <= q;")),
+    "read-by-a-concurrent-statement": ("", _process("q := a;") + "y <= q;"),
+    "both-edges-in-one-process": (
+        "", "process(clk) begin if rising_edge(clk) then q := a; elsif falling_edge(clk) then\n"
+        "q := not a; end if; end process;\n" + _process("y <= q;", "falling")),
+    "generated-processes": (
+        "", "g: for i in 0 to 3 generate " + _process("y(i) <= q(3 - i); q(i) := a(i);")
+        + "end generate;"),
+}
+SHARED_FINE = {
+    "one-process": (PUT, _process("y <= q; put(a);")),
+    "opposite-edges": ("", _process("q := a;") + _process("y <= q;", "falling")),
+    "never-set": ("", _process("y(1 downto 0) <= q(1 downto 0);")
+                  + _process("y(3 downto 2) <= q(3 downto 2);")),
+}
+
+
+def _read_vhdl(tmp_path, body):
+    (tmp_path / "m.vhd").write_text(SHARED % body, encoding="utf-8")
+    return languages.get("vhdl").yosys_read(tmp_path, "m", ["m.vhd"], std="93", workdir=tmp_path)
+
+
+@needs_ghdl
+@needs_yosys
+@pytest.mark.parametrize("name", SHARED_RACES)
+def test_race_on_a_shared_variable_is_refused(tmp_path, name):
+    with pytest.raises(ToolMissing, match="one meaning for 'q'"):
+        _read_vhdl(tmp_path, SHARED_RACES[name])
+
+
+@needs_ghdl
+@needs_yosys
+@pytest.mark.parametrize("name", SHARED_FINE)
+def test_shared_variable_without_a_race_is_read(tmp_path, name):
+    assert _read_vhdl(tmp_path, SHARED_FINE[name])
+
+
+@needs_yosys
+@pytest.mark.parametrize("use", ("y <= u.o;", "begin y <= q; if (en) u.o <= 0; end"))
+def test_verilog_name_into_an_instance_is_refused(tmp_path, use):
+    """Yosys makes an undriven wire of it, so a right translation got FAIL."""
+    child = CHILD.replace("o = d", "o <= d")
+    body = "wire [3:0] q; sub u(clk, a, q); initial y = 0;\n" + CLK
+    res = _verdict(tmp_path, _source(body + use + "\n" + child, "v"),
+                   _source(body + "y <= q;\n" + child, "v"), "inside")
+    assert res.status == SKIP and "'u.o' into the instance" in str(res.items), res.items
+
+
+@needs_yosys
+def test_verilog_name_into_a_generate_block_is_proven(tmp_path):
+    golden, right, wrong = (_source(
+        "generate if (1) begin : g wire [3:0] z = a + 1; end endgenerate\n"
+        f"initial y = 0; always @(posedge clk) y <= {of};", "v")
+        for of in ("g.z", "(a + 4'd1) & 4'd15", "a"))
+    assert _verdict(tmp_path, golden, right, "right").status == PASS
+    assert _verdict(tmp_path, golden, wrong, "wrong").status == FAIL
+
+
 # --- messages and refusals of the front end ----------------------------------
 @needs_slang
 def test_loop_fails_lint_and_skips_the_proof(tmp_path):

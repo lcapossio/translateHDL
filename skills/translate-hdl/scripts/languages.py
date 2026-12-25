@@ -52,6 +52,7 @@ import sv_ast
 import sv_feedback
 import sv_two_state
 import verilog_arrays
+import vhdl_shared
 import vhdl_starts
 from _common import ToolMissing, have, require, run, run_capture, run_output, tool
 
@@ -306,6 +307,11 @@ _ARRAY_INDEX = {
 }
 
 
+# A name with a dot that is no net of the module: Yosys does not look for it in
+# the instance, but declares a wire that nothing drives.
+_INTO_INSTANCE = re.compile(r"Warning: Identifier `\\([^\s']*\.[^\s']*)' is implicitly declared")
+
+
 def _refuse_race(signal: str) -> None:
     if signal:
         raise ToolMissing([f"one meaning for '{signal}': a clocked block writes it with `=` and "
@@ -353,6 +359,13 @@ def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | No
         refused = exc                   # it may stand only with the attributes
         _, parsed = run_output([tool("yosys"), "-"], root,
                                input_text="\n".join(cmds_seen) + "\n")
+    inside = _INTO_INSTANCE.search(parsed)
+    if inside:
+        for f in names:
+            f.unlink(missing_ok=True)
+        raise ToolMissing([f"a Yosys that follows '{inside.group(1)}' into the instance; it makes "
+                           "a wire of its own of that name (use a port; see "
+                           "rules/proof_discipline.md)"])
     if all(f.exists() for f in names):
         text, live = (f.read_text(encoding="utf-8", errors="surrogateescape") for f in names)
         array, wrong = verilog_arrays.low_write(parsed), "low"
@@ -1148,6 +1161,11 @@ class Vhdl(Language):
         if tree is None:
             raise ToolMissing(["a GHDL that can list the declarations of these VHDL sources "
                                "(`ghdl --file-to-xml`), for their start values"])
+        shared = vhdl_shared.race(tree)
+        if shared:
+            raise ToolMissing([f"one meaning for '{shared}': a process sets this shared variable "
+                               "and another uses it at the same instant, so it may see the old "
+                               "value or the new one (use a signal; see rules/proof_discipline.md)"])
         paths = [(Path(root) / s).resolve() for s in sources]
         try:
             copies, names = vhdl_starts.explicit(tree, {str(p): p for p in paths}, Path(workdir))

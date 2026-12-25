@@ -102,6 +102,12 @@ divergence into a silent one. Identify and match across sides:
   whichever block a simulator runs first, and a netlist has only the old one. Write it with
   `<=`. A temporary that only its own block reads, or a reader on the opposite edge of the
   same clock, is no race. Different clocks count as able to change together.
+- A VHDL `shared variable` that one process sets and another uses SKIPs for the same reason
+  (`--std=93`; later standards want a protected type). Use a signal. Only a single `if
+  rising_edge(clk)` against a single `if falling_edge(clk)` of the same clock is accepted.
+- A Verilog name that leads into an instance (`u.count`) SKIPs: Yosys does not look inside,
+  but makes a wire of that name that nothing drives. Use a port. Names into a generate
+  block are fine.
 - **Verilog that simulates differently from its synthesis** is compared as
   synthesised: an incomplete sensitivity list, a signal read before the same
   combinational block assigns it, a function called in an `assign` that reads a
