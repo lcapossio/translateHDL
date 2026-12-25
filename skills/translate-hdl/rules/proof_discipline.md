@@ -14,6 +14,16 @@ divergence into a silent one. Identify and match across sides:
   register on the wrong clock, edge or reset is caught. Under
   `clock_model: global` every flop steps on one implicit clock and clock
   assignment is NOT compared - state that in the report.
+- **Clocks made inside the design**: the clock model samples a register's data from
+  just before its clock edge. Simulation does not, if the data changes together with
+  that edge: a register clocked by another register (a divider, a strobe) that samples
+  signals of the original clock, or a clock also used as data. L2 and L2b SKIP such a
+  design. Ripple counters, clock gates (latch and AND) and separate input clocks are
+  compared. Use an enable instead, or prove the parts on each clock on their own.
+  In VHDL, `clk2 <= clk;` delays the clock by a delta cycle; that is **not** modelled.
+- **Asynchronous loads**: a register that loads a changing value in its reset branch, or
+  has both a set and a reset, SKIPs. The netlist follows the value while the reset is
+  active; simulation only loads at the edges in the sensitivity list.
 - **Reset & initial state**: kind, polarity, power-on values. Under
   `clk2fflogic` async resets are modelled as async; under `global`,
   `async2sync` makes them comparable to synchronous ones. `equiv_induct`
@@ -23,17 +33,119 @@ divergence into a silent one. Identify and match across sides:
   sides (FPGA power-up), so a dropped `= 0` initialiser is not reported.
   GHDL optimises its netlist before L2 sees it and may fold an uninitialised
   VHDL signal (`'U'` is a synthesis don't-care), which then has no zero start.
+  A VHDL signal or output of another type starts at the leftmost value of that type,
+  as in simulation: `integer range 3 to 12` at 3, `integer range 7 downto 0` at 7,
+  `integer` at -2**31, `positive` at 1. L2 and L2b write that value into a copy of
+  the source (the log lists the names) or SKIP. The translation needs the same start
+  value: without one it starts at 0, which FAILs, or is BOUNDED if no output shows it.
 - **Ports**: both sides must have the same port names (after unescaping, one
   to one) with the same directions, or L2 FAILs before proving anything.
   `inout` ports are not modelled (equiv_make leaves their external drive
   undriven): a design with one SKIPs L2; prove it through a wrapper that
   splits each pin into in/out/enable.
-- **Black boxes / sub-IP**: cut them, or treat both sides as identical.
+- **Hierarchy**: every submodule is flattened and compared, `keep_hierarchy` or not.
+- **Black boxes / sub-IP**: a module without contents, or marked `blackbox`, SKIPs
+  (one that has no outputs either, such as a monitor stub, is left out):
+  nothing that depends on it would be compared. Give both sides the same model of
+  it, or prove the modules around it.
+- **Undriven nets** that an output depends on are x, and x agrees with anything: a
+  difference still FAILs, but a proof becomes a SKIP.
+- **Loops**: a combinational loop is never proven, also through latches or an async
+  reset (a register that clears itself, a master/slave latch pair): the solver may
+  find no value for it, and then everything holds. L2 SKIPs, even if no output depends
+  on the loop. In SystemVerilog a loop in plain logic also FAILs L1.
+- **Tri-states**: the solver has no `z`, so a net with one, or with several drivers
+  (a constant counts as one), SKIPs. On a copy, split it into data and enable.
+  All of this holds for L2b too.
+- **Assertions (L2b)**: a condition that can be x counts as violated (also through a
+  division by zero, or a bit or word out of range), and a register
+  without a start value can start with any. An `assume` that can never hold
+  (`assume (0)`) proves everything and is **not** detected: show that each assumption
+  can be met.
 - **Memory init**: RAM/ROM contents must match. Uninitialised state is only
   assumed equal once it is paired by name; both sides are `rename -unescape`d
   so generate-scoped names (`gen.mem` vs GHDL's `gen_mem`) line up. State that
   still does not pair starts from independent values on each side.
-- **X / undefined**: faithful synthesizable RTL must not depend on `x` / `'U'`.
+- **Front ends**: the proof compares what the readers elaborated, so
+  `ghdl --synth` (VHDL) and slang (SystemVerilog) are trusted. Name the ones used.
+  A SystemVerilog `unique`/`priority` is compared as it simulates, never as a
+  don't-care. A construct slang is not known to represent SKIPs.
+- A Verilog latch read in the block that holds it
+  (`always @* begin if (en) t = d; y = t; end`) SKIPs: Yosys gives `y` the wrong
+  value there. On a copy, move the read to its own `always @*` or `assign`.
+- Verilog `full_case` on a combinational `case` that leaves values uncovered SKIPs:
+  Yosys makes them don't-cares, simulation holds the old value. Add a `default`.
+  `parallel_case` is ignored: the first match wins, as in simulation.
+- A comparison with a constant that holds `x` (`a == 4'b1x01`) SKIPs: it is x in
+  simulation, and the solver would take the x for a 0.
+- A memory written on several clocks SKIPs: Yosys cannot build it.
+- A design that GHDL analyses but cannot synthesise SKIPs, and so does VHDL in a folder
+  with whitespace in its path below the manifest's: the GHDL plugin splits it.
+- L3b compares up to the last time that both waveforms have. If only one side changes in
+  that very instant, the signal SKIPs: a simulator that stops on an edge may not have
+  applied it. Set `end_ps` in the manifest to end before it.
+- A Verilog memory that Yosys turns into registers (one with an async reset, for
+  example) SKIPs if an index has more bits than it needs: Yosys cuts the index, so a
+  write past the end would hit another word. Write `m[a[1:0]]` on a copy.
+- A Verilog memory with a signed index SKIPs if a negative one, read as unsigned, is
+  the number of a real word: simulation ignores that write, the netlist does not. Use
+  an unsigned index, or a signed one with a bit to spare (an `integer` is fine).
+- A Verilog array with several dimensions SKIPs if an index after the first can pass the
+  end of its dimension: Yosys then takes a word of the next row. Make that size a power
+  of two and use just the bits it needs.
+- A Verilog write to `q[i -: n]` or `q[i +: n]` that may start below bit 0 with an
+  unsigned `i` (`q[b -: 3]`, `q[b - 2 +: 3]`) SKIPs: Yosys loses the bits from 0 up as well,
+  simulation writes them. Use a signed index, or one that cannot get there.
+- A Verilog write to a part of a memory word that does not end at bit 0 (`reg [0:7] m [0:3]`,
+  `reg [8:1] m [0:3]`) SKIPs: Yosys writes other bits. Declare the word as `[n:0]` on a
+  copy, or write it whole.
+- `x` in a Verilog `case` item SKIPs on Yosys 0.63, which takes it as a wildcard.
+- Some `for` loops in an `initial` SKIP on Yosys 0.63, which crashes reading them.
+- A register written with `=` in one clocked block and read in another that may run at the
+  same instant SKIPs, in Verilog and SystemVerilog, also if the value gets there through an
+  `assign`, a port or a memory. It is a race: the reader sees the old value or the new one,
+  whichever block a simulator runs first, and a netlist has only the old one. Write it with
+  `<=`. A temporary that only its own block reads, or a reader on the opposite edge of the
+  same clock, is no race. Different clocks count as able to change together, and so do a
+  clock and an asynchronous reset: a reader on the opposite edge is only safe if it does
+  not read the register while the reset that writes it is active.
+- The same goes for a register written with `=` that gates the clock of another block
+  (`clk & en`), unless it changes while the clock is held: on the other edge, or through a latch.
+- A VHDL `shared variable` that one process sets and another uses SKIPs for the same reason
+  (`--std=93`; later standards want a protected type). Use a signal. Only a single `if
+  rising_edge(clk)` against a single `if falling_edge(clk)` of the same clock is accepted,
+  and that clock must be a plain signal, not a record field or a bit.
+- A Verilog name that leads into an instance (`u.count`) SKIPs: Yosys does not look inside,
+  but makes a wire of that name that nothing drives. Use a port. Names into a generate
+  block are fine.
+- **Verilog that simulates differently from its synthesis** is compared as
+  synthesised: an incomplete sensitivity list, a signal read before the same
+  combinational block assigns it, a function called in an `assign` that reads a
+  signal it is not given, an `always @*` that reads nothing that changes (`always @* y = 1;`
+  never runs, so `y` stays x: use `assign`) or only signals with a start value (it then
+  does not run before one of them changes), or code
+  under `translate_off`. L2b likewise checks
+  an assertion ahead of the assignment with the value assigned later. L2 can PASS while
+  simulation differs, so run L3 too. In SystemVerilog the first four SKIP.
+- **`SYNTHESIS`**: Yosys defines it, simulators do not. If the sources ask for it, L2
+  proves the design both with and without it, and reports the worse verdict and which
+  of the two it was. The other layers read the design with it defined.
+- **X / undefined**: faithful synthesizable RTL must not depend on `x` / `'U'`. Where
+  the golden is x (a division by zero, an index out of range), the candidate may be
+  anything. If the candidate has an x of its own, PASS also needs a proof that it is x
+  only where the golden is; else the result is BOUNDED, or FAIL if an output shows it.
+  An x in the condition of an `if` or `case` is no don't-care: simulation takes the
+  `else` or `default`, and so must the candidate. A write at an index that is x writes
+  nothing, a read at one gives x, and a latch whose enable is x keeps its value. That
+  holds for Verilog and SystemVerilog; a `casex` that may see an x SKIPs. A VHDL golden needs this proof only
+  if it writes a value such as `'X'` or `'-'` itself: the x GHDL gives an unused code of an
+  enum is never seen in simulation. A VHDL signal or variable that nothing sets is 'U',
+  which a condition takes for neither '0' nor '1': if it may reach an output, L2 SKIPs.
+  Where both sides can be x, the netlists may pass it on differently from simulation:
+  a candidate that differs only in being x, or only after an x decided a condition, is
+  then a SKIP. Run L3 for those.
+  These searches are slow and stop after a minute; a BOUNDED then says for how many
+  of its steps x was checked. Quote that too.
 
 If a module only proves under constrained inputs, the divergence lives in
 unreachable or don't-care space. **Record it, don't hide it.**

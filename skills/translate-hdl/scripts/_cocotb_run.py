@@ -52,7 +52,7 @@ def _has_failures(results_xml: Path) -> tuple[int, int]:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     ap.add_argument("--sim", required=True, choices=("ghdl", "icarus"))
-    ap.add_argument("--lang", required=True, choices=("vhdl", "verilog"))
+    ap.add_argument("--lang", required=True, choices=("vhdl", "verilog", "systemverilog"))
     ap.add_argument("--top", required=True)
     ap.add_argument("--bench", required=True, help="path to cocotb .py testbench")
     ap.add_argument("--std", default="", help="VHDL std (e.g. 08) or Verilog gen (e.g. 2001)")

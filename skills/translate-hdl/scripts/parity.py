@@ -20,6 +20,7 @@ present, so a missing tool can never silently weaken the guarantee).
 
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
@@ -61,27 +62,31 @@ def _run_layer(fn, manifest_path: str, name: str) -> LayerResult:
         return LayerResult(name, FAIL, f"layer crashed: {exc}")
 
 
+def _tags(text: str) -> set[str]:
+    tags = {tag.strip() for tag in text.split(",")}
+    known = [tag for tag, _, _ in LAYERS]
+    if not tags <= set(known):
+        raise argparse.ArgumentTypeError(
+            f"unknown layer {sorted(tags - set(known))} (known: {', '.join(known)})")
+    return tags
+
+
+def _arguments() -> argparse.Namespace:
+    # Nothing is guessed or ignored: `--strct` would silently drop --strict.
+    parser = argparse.ArgumentParser(prog="parity.py", allow_abbrev=False)
+    parser.add_argument("manifest", metavar="manifest.yml")
+    parser.add_argument("--only", type=_tags, metavar="L0,L2", help="run these layers only")
+    parser.add_argument("--strict", action="store_true",
+                        help="fail on anything less than a full proof")
+    parser.add_argument("--expect", type=str.lower,
+                        choices=("pass", "fail", "bounded", "incomplete"),
+                        help="fail unless this is the verdict")
+    return parser.parse_args()
+
+
 def main() -> int:
-    args = sys.argv[1:]
-    if not args:
-        print("usage: python scripts/parity.py <manifest.yml> [--only L0,L2] [--strict] "
-              "[--expect pass|fail|bounded|incomplete]", file=sys.stderr)
-        return 2
-    manifest_path = args[0]
-    strict = "--strict" in args
-    only = None
-    expect = None
-    for i, a in enumerate(args):
-        if a.startswith("--only"):
-            only = set((a.split("=", 1)[1] if "=" in a else args[i + 1]).split(","))
-        elif a == "--expect":
-            expect = args[i + 1].lower()
-        elif a.startswith("--expect="):
-            expect = a.split("=", 1)[1].lower()
-    valid = {"pass", "fail", "bounded", "incomplete"}
-    if expect is not None and expect not in valid:
-        print(f"--expect must be one of {sorted(valid)}", file=sys.stderr)
-        return 2
+    args = _arguments()
+    manifest_path, strict, only, expect = args.manifest, args.strict, args.only, args.expect
 
     results: list[tuple[str, LayerResult]] = []
     for tag, name, fn in LAYERS:

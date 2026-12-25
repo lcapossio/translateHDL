@@ -28,6 +28,7 @@ optional layer would silently contribute a passing verdict.
 
 from __future__ import annotations
 
+import locale
 import os
 import shutil
 import subprocess
@@ -138,17 +139,26 @@ def run(cmd: list[str], cwd: Path, *, capture: bool = False,
     return result
 
 
+def _encode(text: str | None) -> bytes | None:
+    return None if text is None else text.encode(locale.getpreferredencoding(False))
+
+
+def _decode(out: bytes | None) -> str:
+    """Tool output as text. Tools echo source text, so any byte may turn up."""
+    return (out or b"").decode("utf-8", "replace").replace("\r\n", "\n")
+
+
 def run_capture(cmd: list[str], cwd: Path, *, input_text: str | None = None) -> str:
     print("+ " + " ".join(str(c) for c in cmd), flush=True)
     try:
-        return subprocess.check_output(
+        return _decode(subprocess.check_output(
             [str(c) for c in cmd],
             cwd=str(cwd),
-            text=True,
-            input=input_text,
+            input=_encode(input_text),
             stderr=subprocess.STDOUT,
-        )
+        ))
     except subprocess.CalledProcessError as err:
+        err.output = _decode(err.output)
         if err.output:
             print(err.output, end="")
         raise
@@ -172,14 +182,31 @@ def run_output(cmd: list[str], cwd: Path, *, input_text: str | None = None,
     p = subprocess.run(
         [str(c) for c in cmd],
         cwd=str(cwd),
-        text=True,
-        input=input_text,
+        input=_encode(input_text),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         check=False,          # the whole point: the CALLER judges by output
         timeout=timeout,      # None = wait forever (the default everywhere else)
     )
-    return p.returncode, (p.stdout or "")
+    return p.returncode, _decode(p.stdout)
+
+
+def scratch_path(path: str | Path, root: Path) -> str:
+    """How a command that runs in `root` names a file: from there.
+
+    Yosys splits most arguments at whitespace even when they are quoted, so
+    the folders above the manifest must not appear in its scripts.
+    """
+    try:
+        return Path(os.path.relpath(path, root)).as_posix()
+    except ValueError:                      # another Windows drive
+        return Path(path).as_posix()
+
+
+def scratch_script(script: str, root: Path) -> str:
+    """A Yosys script for `root`, with its scratch files (in a folder of there
+    whose name starts with a dot) named by scratch_path."""
+    return script.replace(f" {root.as_posix()}/.", " .")
 
 
 def load_manifest(path: str | Path) -> dict:
@@ -206,6 +233,10 @@ def resolve_sources(root: Path, sources: list[str]) -> list[str]:
     return out
 
 
+# Languages whose sources can `include files (manifest key `include_dirs`).
+INCLUDE_LANGUAGES = ("verilog", "systemverilog")
+
+
 def resolve_include_dirs(root: Path, side: dict) -> list[str]:
     """A side's optional `include_dirs`, resolved against the manifest.
 
@@ -217,7 +248,7 @@ def resolve_include_dirs(root: Path, side: dict) -> list[str]:
     dirs = side.get("include_dirs")
     if dirs is None:
         return []
-    if str(side.get("language", "")).lower() != "verilog":
+    if str(side.get("language", "")).lower() not in INCLUDE_LANGUAGES:
         raise ValueError("include_dirs are Verilog `include search paths; this side is not Verilog")
     if not isinstance(dirs, list) or not all(isinstance(d, str) for d in dirs):
         raise ValueError("include_dirs must be a list of directory paths")
@@ -234,9 +265,45 @@ def resolve_include_dirs(root: Path, side: dict) -> list[str]:
     return out
 
 
+def formal_configs(mod: dict) -> list[tuple[dict, dict]]:
+    """The golden and candidate parameters of each proof of a `formal` module.
+
+    `configs: [{W: 8}]`, without the sides, would prove the defaults and pass
+    for a proof of W=8.
+    """
+    if not mod.get("configs"):
+        return [(p, p) for p in (mod.get("param_sets") or [{}])]
+    for config in mod["configs"]:
+        if not isinstance(config, dict) or not set(config) <= {"golden", "candidate"}:
+            raise ValueError(f"module '{mod.get('name')}': each of `configs` takes `golden:` and "
+                             f"`candidate:`, not {config!r} (`param_sets` sets both sides)")
+    return [(c.get("golden") or {}, c.get("candidate") or {}) for c in mod["configs"]]
+
+
+def elaboration_params(man: dict, side: str) -> dict:
+    """Parameters L0 and L1 elaborate a SystemVerilog side with.
+
+    The side's own `params`, else the first configuration L2 proves for its
+    top: a parameter may have no default, and then no other layer could
+    elaborate a design L2 can.
+    """
+    spec = man[side]
+    if "params" in spec:
+        return spec["params"] or {}
+    if str(spec.get("language", "")).lower() != "systemverilog":
+        return {}
+    for mod in (man.get("formal") or {}).get("modules") or []:
+        if mod.get(f"{side}_top", mod.get("name")) != spec["top"]:
+            continue
+        if mod.get("configs"):
+            return mod["configs"][0].get(side) or {}
+        return (mod.get("param_sets") or [{}])[0] or {}
+    return {}
+
+
 def simulation_side(man: dict, spec: dict, side: str) -> dict:
     """A simulation section's `golden`/`candidate`, with the top-level side's
-    `include_dirs` when the simulation side is Verilog and sets none itself.
+    `include_dirs` when the simulation side is (System)Verilog and sets none itself.
 
     The simulation sides carry their own sources (a bench, a wrapper), but
     the RTL they include is the top-level side's, so its include paths
@@ -245,7 +312,7 @@ def simulation_side(man: dict, spec: dict, side: str) -> dict:
     sim = dict(spec[side])
     top = man.get(side) or {}
     if ("include_dirs" not in sim and "include_dirs" in top
-            and str(sim.get("language", "")).lower() == "verilog"):
+            and str(sim.get("language", "")).lower() in INCLUDE_LANGUAGES):
         sim["include_dirs"] = top["include_dirs"]
     return sim
 

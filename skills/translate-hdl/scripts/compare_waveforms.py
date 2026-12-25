@@ -27,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import languages
@@ -34,6 +35,7 @@ from _common import (
     FAIL,
     N_A,
     PASS,
+    SKIP,
     LayerResult,
     ToolMissing,
     cli_main,
@@ -69,7 +71,8 @@ def canonical(value: str) -> str:
         return "x"
     if value.startswith("b"):
         bits = "".join("x" if b not in "01" else b for b in value[1:])
-        return bits.lstrip("0") or "0"
+        # Leading bits may be left out: 0 stands before a 0 or 1, x before an x.
+        return re.sub(r"^(?:0+(?=[01])|x+(?=x))", "", bits)
     return value
 
 
@@ -148,6 +151,14 @@ def parse_vcd(path: Path, wanted: dict[str, str]) -> dict[str, list[tuple[int, s
     return samples
 
 
+def end_of_vcd(path: Path) -> int:
+    """The last time in it: a signal may well be silent long before."""
+    text = path.read_text()
+    scale = re.search(r"\$timescale.*?\$end", text, re.DOTALL)
+    times = re.findall(r"(?m)^#(\d+)", text)
+    return round(int(times[-1]) * timescale_to_ps(scale.group(0))) if scale and times else 0
+
+
 def value_at(changes: list[tuple[int, str]], t: int) -> str:
     value = "x"
     for ct, cv in changes:
@@ -166,9 +177,9 @@ def _build(root: Path, side: dict, vcd: Path,
            cocotb_bench: Path | None = None, build_dir: Path | None = None,
            side_label: str = "") -> None:
     if cocotb_bench is not None:
-        lang = side["language"]
-        sim = "ghdl" if lang == "vhdl" else "icarus"
-        std = str(side.get("std", "08" if lang == "vhdl" else "2001"))
+        lang = side["language"].lower()
+        sim = languages.get(lang).cocotb_sim
+        std = languages.side_std(side)
         sources = [str(p) for p in resolve_sources(root, side["sources"])]
         build_dir.mkdir(parents=True, exist_ok=True)
         cmd = [
@@ -189,7 +200,7 @@ def _build(root: Path, side: dict, vcd: Path,
         return
     lang_obj = languages.get(side["language"])
     sources = resolve_sources(root, side["sources"])
-    std = str(side.get("std", "08" if side["language"] == "vhdl" else "2001"))
+    std = languages.side_std(side)
     lang_obj.simulate_vcd(root, side["top"], sources, vcd, std=std,
                           include_dirs=resolve_include_dirs(root, side))
 
@@ -214,9 +225,7 @@ def compare(manifest_path: str) -> LayerResult:
         if not cocotb_bench.exists():
             raise FileNotFoundError(f"cocotb_bench not found: {cocotb_bench}")
 
-    tmp = root / ".wavecmp_tmp"
-    shutil.rmtree(tmp, ignore_errors=True)
-    tmp.mkdir(exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=".wavecmp_", dir=root))
     try:
         gvcd, cvcd = tmp / "golden.vcd", tmp / "candidate.vcd"
         # ToolMissing from either side propagates untouched: cli_main / the
@@ -231,17 +240,23 @@ def compare(manifest_path: str) -> LayerResult:
         golden = parse_vcd(gvcd, {n: p[0] for n, p in signals.items()})
         candidate = parse_vcd(cvcd, {n: p[1] for n, p in signals.items()})
 
-        end_ps = min(
-            max(t for ch in golden.values() for t, _ in ch),
-            max(t for ch in candidate.values() for t, _ in ch),
-        )
+        stop_ps = min(end_of_vcd(gvcd), end_of_vcd(cvcd))
+        end_ps = min(stop_ps, int(spec.get("end_ps", stop_ps)))
+        if start_ps > end_ps:
+            raise ValueError(f"waveform: nothing to compare, start_ps {start_ps} is after "
+                             f"the end ({end_ps} ps)")
         for name in signals:
             times = sorted({t for ch in (golden[name], candidate[name])
-                            for t, _ in ch if start_ps <= t <= end_ps})
+                            for t, _ in ch if start_ps < t <= end_ps} | {start_ps})
             diff = next((t for t in times
                          if value_at(golden[name], t) != value_at(candidate[name], t)), None)
             if diff is None:
                 res.add(name, PASS)
+            elif diff == stop_ps > start_ps and not all(
+                    any(t == diff for t, _ in ch) for ch in (golden[name], candidate[name])):
+                # A simulator that stops in an instant may not have finished it.
+                res.add(name, SKIP, f"only one side changes @{diff}ps, where a simulation stops; "
+                                    "set end_ps to end before it")
             else:
                 res.add(name, FAIL, f"@{diff}ps golden={value_at(golden[name], diff)} "
                                     f"candidate={value_at(candidate[name], diff)}")

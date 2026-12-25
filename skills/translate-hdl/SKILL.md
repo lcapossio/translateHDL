@@ -1,11 +1,11 @@
 ---
 name: translate-hdl
-description: Translate RTL between VHDL and Verilog-2001 and prove sequential equivalence with Yosys. Use to port, convert, or rewrite RTL in another HDL, check parity, or verify an existing translation against the original.
+description: Translate RTL between VHDL, Verilog-2001 and SystemVerilog and prove sequential equivalence with Yosys. Use to port, convert, or rewrite RTL in another HDL, check parity, or verify an existing translation against the original.
 license: MIT
 compatibility: >-
   The parity harness uses Python (3.12 tested in CI) and PyYAML 6.0 or newer.
   The full ladder uses GHDL with synthesis support, Icarus Verilog (iverilog and vvp),
-  and Yosys with rename -unescape. Optional VHDL/PSL properties use the Yosys GHDL
+  and Yosys with rename -unescape. SystemVerilog needs Yosys with read_slang. Optional VHDL/PSL properties use the Yosys GHDL
   plugin. Optional single-bench simulation uses cocotb.
 ---
 
@@ -26,7 +26,9 @@ Triggers: *"translate/port/convert this VHDL to Verilog"* (or the reverse),
 1. **Scope**: modules/files, direction, target language. Note what is out of
    scope (vendor IP, etc.).
 2. **Read** [rules/vhdl_to_verilog.md](rules/vhdl_to_verilog.md) or
-   [rules/verilog_to_vhdl.md](rules/verilog_to_vhdl.md), plus
+   [rules/verilog_to_vhdl.md](rules/verilog_to_vhdl.md), with
+   [rules/systemverilog.md](rules/systemverilog.md) if either side is
+   SystemVerilog, plus
    [rules/pitfalls.md](rules/pitfalls.md); for record ports,
    [rules/interface_contract.md](rules/interface_contract.md).
 3. **Translate faithfully**: preserve the two-process pattern, widths, reset
@@ -55,7 +57,8 @@ Triggers: *"translate/port/convert this VHDL to Verilog"* (or the reverse),
 async resets become solver inputs, so a register on the wrong clock, edge or
 reset domain is a divergence. `global` (one implicit clock, `async2sync`) is
 cheaper but does not check clock assignment, and its verdicts say so. Needs a
-Yosys with `rename -unescape` (0.63 tested); without it L2 SKIPs.
+Yosys with `rename -unescape` (0.63 tested); without it L2 SKIPs. SystemVerilog
+needs a newer one (0.72 tested): 0.63 misreads some of it, so it SKIPs.
 
 ## Verdicts
 
@@ -69,7 +72,7 @@ Yosys with `rename -unescape` (0.63 tested); without it L2 SKIPs.
 
 `--strict` turns BOUNDED and SKIP into FAIL (use in CI). `--expect
 pass|fail|bounded|incomplete` asserts a specific verdict; `--only L0,L2` runs a
-subset. A property-only run (`--only L2b`) is INCOMPLETE by construction -
+subset; an unknown option or layer is an error (exit 2). A property-only run (`--only L2b`) is INCOMPLETE by construction -
 assert it with `--expect incomplete --strict`, which still fails if L2b itself
 proved nothing.
 

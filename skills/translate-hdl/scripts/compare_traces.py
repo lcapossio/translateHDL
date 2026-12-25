@@ -18,6 +18,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import languages
@@ -66,9 +67,9 @@ def _include_args(root: Path, side: dict) -> list[str]:
 def _run_cocotb(root: Path, side: dict, bench: Path, build_dir: Path,
                 side_label: str) -> str:
     """Drive one side through cocotb via the _cocotb_run.py subprocess helper."""
-    lang = side["language"]
-    sim = "ghdl" if lang == "vhdl" else "icarus"
-    std = str(side.get("std", "08" if lang == "vhdl" else "2001"))
+    lang = side["language"].lower()
+    sim = languages.get(lang).cocotb_sim
+    std = languages.side_std(side)
     sources = [str(p) for p in resolve_sources(root, side["sources"])]
     build_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
@@ -80,7 +81,8 @@ def _run_cocotb(root: Path, side: dict, bench: Path, build_dir: Path,
         "--sources", *sources,
     ]
     print("+ " + " ".join(cmd), flush=True)
-    proc = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, cwd=str(root), capture_output=True, check=False,
+                          encoding="utf-8", errors="replace")
     sys.stdout.write(proc.stdout)
     sys.stderr.write(proc.stderr)
     if proc.returncode == 77:
@@ -99,7 +101,7 @@ def _run_side(root: Path, side: dict, marker: str,
         return _trace_lines(out, marker)
     lang = languages.get(side["language"])
     sources = resolve_sources(root, side["sources"])
-    std = str(side.get("std", "08" if side["language"] == "vhdl" else "2001"))
+    std = languages.side_std(side)
     out = lang.simulate(root, side["top"], sources, std=std,
                         include_dirs=resolve_include_dirs(root, side))
     return _trace_lines(out, marker)
@@ -123,9 +125,7 @@ def compare(manifest_path: str) -> LayerResult:
         cocotb_bench = (root / spec["cocotb_bench"]).resolve()
         if not cocotb_bench.exists():
             raise FileNotFoundError(f"cocotb_bench not found: {cocotb_bench}")
-        tmp = root / ".cocotb_trace_tmp"
-        shutil.rmtree(tmp, ignore_errors=True)
-        tmp.mkdir(parents=True, exist_ok=True)
+        tmp = Path(tempfile.mkdtemp(prefix=".cocotb_trace_", dir=root))
     try:
         golden = _run_side(root, simulation_side(man, spec, "golden"), marker,
                            cocotb_bench=cocotb_bench,

@@ -51,6 +51,9 @@ Rules:
   one-cycle-off bug; formal SEC will catch it, but get it right by construction.
 - Reproduce the VHDL signal initializer as a Verilog `initial` block so power-on
   state matches (and so `equiv_induct` starts from the same reset state).
+- A signal **without** an initializer starts at the leftmost value of its type
+  (`T'left`): `integer range 3 to 12` at 3, `7 downto 0` at 7, `positive` at 1.
+  Give the Verilog register that value too, unless it is 0 or a `'U'`.
 
 ## 2. Records → flattened ports
 

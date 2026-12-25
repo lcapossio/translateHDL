@@ -12,8 +12,9 @@ description: one-line summary of what is being compared
 
 # ---- the two designs ---------------------------------------------------------
 golden:                      # the original / reference implementation
-  language: vhdl             # vhdl | verilog
-  std: "08"                  # vhdl std (93/08) or verilog gen (2001); optional
+  language: vhdl             # vhdl | verilog | systemverilog
+  std: "08"                  # vhdl std (93/08), verilog gen (2001) or
+                             # systemverilog year (2012/2017/2023); optional
   top: mymod                 # entity/module name used for elaboration & SEC
   sources:
     - rtl/mymod.vhd
@@ -23,7 +24,7 @@ candidate:                   # the translation under test
   top: mymod
   sources:
     - rtl/mymod.v
-  # Verilog only, optional, on either side: `include search directories
+  # (System)Verilog only, optional, on either side: `include search directories
   # beyond the including file's own (always searched first), e.g. generated
   # headers. Every layer uses them; a Verilog side under `simulation:` takes
   # them from here unless it sets its own. Relative to this manifest; no
@@ -67,7 +68,7 @@ formal:
     #   golden_top: mymod_flat        # synth the wrapper, not the record-port entity
     #   candidate_top: mymod
     #   wrapper: mymod_flat.vhd       # VHDL wrapper for a VHDL golden (NOT .v)
-    #   configs:                      # per-side params (e.g. VHDL generic vs Verilog param)
+    #   configs:                      # per-side params, under golden and candidate only
     #     - golden: {reset_time: 640}
     #       candidate: {RESET_TIME: 640}
 
@@ -147,6 +148,8 @@ simulation:
       sources: [bench/mymod_trace_tb.v, rtl/mymod.v]
   waveform:                  # 3b: normalized VCD compare of top-level observables
     start_ps: 25000          # ignore power-on settling before this time
+    # end_ps: 990000         # and what comes after this one. Needed if the benches stop on a
+                             # clock edge: one simulator may stop before it applies the edge
     # Same cocotb_bench option applies here (a single .py drives both VCDs):
     # cocotb_bench: bench/mymod_cocotb.py
     golden:

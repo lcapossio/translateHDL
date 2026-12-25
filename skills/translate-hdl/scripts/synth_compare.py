@@ -14,6 +14,7 @@ divergence and documenting area parity. A delta beyond ``synth.tolerance_pct``
 from __future__ import annotations
 
 import json
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from _common import (
     FAIL,
     N_A,
     PASS,
+    SKIP,
     LayerResult,
     ToolMissing,
     cli_main,
@@ -31,6 +33,7 @@ from _common import (
     resolve_include_dirs,
     resolve_sources,
     run_output,
+    scratch_script,
     tool,
 )
 
@@ -38,7 +41,7 @@ from _common import (
 def _stats(root: Path, side: dict, params: dict, tmp: Path, tag: str) -> dict:
     lang = languages.get(side["language"])
     sources = resolve_sources(root, side["sources"])
-    std = str(side.get("std", "08" if side["language"] == "vhdl" else "2001"))
+    std = languages.side_std(side)
     read_cmds = lang.yosys_read(root, side["top"], sources, params=params, std=std, workdir=tmp,
                                 include_dirs=resolve_include_dirs(root, side))
     stats_path = tmp / f"{tag}.json"
@@ -59,7 +62,8 @@ def _stats(root: Path, side: dict, params: dict, tmp: Path, tag: str) -> dict:
                         f"tee -o {stats_path.as_posix()} stat -json"])
     # Decide on output, not exit code (yowasp-yosys may exit 0 on error): if
     # synth errored, refuse to report bogus stats.
-    _, out = run_output([tool("yosys"), "-q", "-"], root, input_text=script + "\n")
+    _, out = run_output([tool("yosys"), "-q", "-"], root,
+                        input_text=scratch_script(script, root) + "\n")
     if "ERROR" in out or not stats_path.exists():
         tail = next((ln.strip() for ln in reversed(out.splitlines()) if "ERROR" in ln),
                     "no stats produced")
@@ -118,11 +122,19 @@ def compare(manifest_path: str) -> LayerResult:
         tmp = Path(tmpname)
         rows = []
         for i, params in enumerate(param_sets):
-            g = _stats(root, man["golden"], params, tmp, f"g{i}")
-            c = _stats(root, man["candidate"], params, tmp, f"c{i}")
+            label = ",".join(f"{k}={v}" for k, v in params.items()) or "default"
+            # Per config: one that cannot run must not hide what the others found.
+            try:
+                g = _stats(root, man["golden"], params, tmp, f"g{i}")
+                c = _stats(root, man["candidate"], params, tmp, f"c{i}")
+            except ToolMissing as exc:
+                res.add(label, SKIP, str(exc))
+                continue
+            except (RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
+                res.add(label, FAIL, f"could not run: {exc}")
+                continue
             ref = g["cells"] or 1
             delta = 100.0 * (c["cells"] - g["cells"]) / ref
-            label = ",".join(f"{k}={v}" for k, v in params.items()) or "default"
             rows.append((label, g["cells"], c["cells"], delta))
             status = FAIL if abs(delta) > tol else PASS
             res.add(label, status, f"cells golden={g['cells']} candidate={c['cells']} "

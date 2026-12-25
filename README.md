@@ -3,7 +3,7 @@
 Translate RTL between hardware description languages **and prove the translation
 is equivalent to the original.**
 
-VHDL ↔ Verilog-2001 today, architected for more languages. The translation is
+VHDL, Verilog-2001 and SystemVerilog, in any direction; architected for more. The translation is
 authored to be faithful and human-readable; equivalence is established by a
 layered **parity ladder** whose centerpiece is **formal sequential equivalence
 checking** (Yosys `equiv_induct`). A translation that can't be proven equivalent isn't
@@ -19,6 +19,7 @@ Markdown plus Python, tied to no particular agent runtime. Entry point:
 - [Why](#why)
 - [Quickstart](#quickstart)
 - [Features](#features)
+- [SystemVerilog](#systemverilog)
 - [The parity ladder](#the-parity-ladder)
 - [Repository layout](#repository-layout)
 - [Self-tests](#self-tests)
@@ -55,13 +56,13 @@ it isn't required to run it.
 
 ## Features
 
-- **VHDL ↔ Verilog-2001** translation guidance (faithful, state-preserving;
+- **VHDL, Verilog-2001 and SystemVerilog** translation guidance (faithful, state-preserving;
   pluggable to more languages via a small registry).
 - **Layered parity ladder**: interface check, lint, **formal sequential
   equivalence (Yosys)**, deterministic trace compare, normalized VCD waveform
   compare, synth-stat sanity.
 - **Optional property verification (L2b)**: prove stated properties (PSL for
-  VHDL, immediate SV assertions for Verilog) on *each side* — unbounded
+  VHDL, immediate SV assertions for Verilog and SystemVerilog) on *each side* — unbounded
   (`sat -tempinduct`) or bounded. Says what SEC cannot: *which* side broke the
   contract. A contract result, deliberately kept out of the equivalence verdict.
 - **Honest verdicts**: PASS (full unbounded proof) / FAIL / **BOUNDED**
@@ -73,6 +74,18 @@ it isn't required to run it.
   for L3 — stimulus identical by construction (kills mirrored-bench drift).
 - **Tool-skip aware** (exit `77`), `--strict` for CI, manifest-driven, OS-agnostic.
 - **GitHub Actions CI** running the full ladder on OSS CAD Suite.
+
+## SystemVerilog
+
+Set `language: systemverilog` on either side. Packages, enums, packed structs,
+interfaces and typed parameters are elaborated by slang through Yosys'
+`read_slang`, which YoWASP builds include and other builds load as a plugin;
+without it, or with the faulty one in Yosys 0.63, the layers that need it SKIP
+(0.72 works). Simulation uses Icarus `-g2012`, which
+supports less of the language. Limits and translation rules:
+[rules/systemverilog.md](skills/translate-hdl/rules/systemverilog.md).
+A design using a construct that slang is not known to carry into the netlist SKIPs
+and names it; see [the guide](skills/translate-hdl/rules/systemverilog.md).
 
 ## Why
 
@@ -170,6 +183,9 @@ skills/translate-hdl/           the skill bundle (portable):
     parity.py iface_check.py lint.py formal_equiv.py properties.py
     compare_traces.py compare_waveforms.py synth_compare.py
     manifest.py languages.py _common.py
+    sv_ast.py sv_two_state.py sv_feedback.py rtlil.py netlist_check.py sim_check.py latch_check.py
+    sv_arrays.py
+    verilog_arrays.py vhdl_starts.py races.py vhdl_shared.py
   templates/                      manifest, eqy config, CI workflow templates
   tests/                          pytest self-tests + counter fixture
   examples/                       worked examples (against spacewire_light)
@@ -189,12 +205,19 @@ ruff check scripts tests # python lint (also run in CI)
 
 The `tests/fixtures/counter/` fixture ships an equivalent translation, a
 **deliberately broken** one (counts by 2), and a cross-language VHDL/Verilog
-pair. The broken case must fail every comparison layer — that's how we know the
+pair. `tests/fixtures/svpkt/` does the same for SystemVerilog, with a broken
+translation that differs only at a non-default parameter. The broken case must fail every comparison layer — that's how we know the
 harness actually detects divergence instead of rubber-stamping.
+
+`tests/test_regressions.py` holds designs that once got a wrong verdict, and compares
+the verdict on random designs with Icarus. `FUZZ_SEEDS=1000:200 pytest
+tests/test_regressions.py -k random` tries more of them. `tests/test_layers.py` covers
+runs that share a folder, the waveform window and the command line.
 
 ## Toolchain
 
-GHDL · Icarus Verilog · Yosys (with ghdl-yosys-plugin for VHDL/PSL properties) ·
+GHDL · Icarus Verilog · Yosys (with ghdl-yosys-plugin for VHDL/PSL properties
+and yosys-slang for SystemVerilog) ·
 (eqy is not used: its engine is disabled until verified). All bundled in the
 [OSS CAD Suite](https://github.com/YosysHQ/oss-cad-suite-build) for Linux and
 Windows. A simulator-only machine still runs L0/L1(Verilog)/L3; the formal proof
@@ -214,7 +237,8 @@ Real-module results (see [skills/translate-hdl/examples/](skills/translate-hdl/e
 - **`spwlink`** — record ports proven via a golden-side wrapper; induction proves
   42/49 cells, a 40-cycle bounded miter finds no counterexample → **BOUNDED**
   ([examples/spwlink](skills/translate-hdl/examples/spwlink/parity.yml)).
-- **`spwstream_trace`** — deterministic trace + normalized VCD waveform parity
+- **`spwstream_trace`** — simulation only: identical trace (8 marker lines) and VCD waveforms
+  (17 signals), no formal proof
   ([examples/spwstream_trace](skills/translate-hdl/examples/spwstream_trace/parity.yml)).
 
 ## Extending to other languages
