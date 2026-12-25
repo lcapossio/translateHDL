@@ -999,6 +999,9 @@ RACES = {
     "output-of-a-task": (
         QR + "task automatic cp; input [3:0] x; output [3:0] z; z = x; endtask\n"
         + CLK + "cp(a, q);\n" + CLK + "r <= q;", "q"),
+    "output-of-a-function": (
+        QR + "function automatic [0:0] f; input [3:0] x; output [3:0] z; begin z = x; f = 0; end\n"
+        "endfunction reg d; " + CLK + "d = f(a, q);\n" + CLK + "r <= q;", "q"),
     "bits-of-one-vector": (
         "reg [4:3] s = 0; assign y = {6'd0, s};\n" + CLK + "s[3] = en;\n"
         + CLK + "s[4] <= s[3];", "s"),

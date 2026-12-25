@@ -490,7 +490,7 @@ def verilog_writes(parsed: str) -> dict[str, set[str]]:
 
     def writes(node) -> set[str]:
         out = {n for a in _under(node, {"AST_ASSIGN_EQ"}) for n in _targets(a.children[0])}
-        for call in _under(node, {"AST_TCALL"}):
+        for call in _under(node, {"AST_TCALL", "AST_FCALL"}):
             if not call.name.startswith("\\$"):
                 into = returned.get(_plain(call.name))
                 out |= {n for at, arg in enumerate(call.children) if into is None or at in into
