@@ -996,6 +996,33 @@ RACES = {
     "kept-value-of-a-shared-variable": (
         QR + "reg [3:0] t = 0;\n" + CLK + "begin if (en) t = a; q <= t; end\n"
         + CLK + "begin if (rst) t = b; r <= t; end", "t"),
+    "output-of-a-task": (
+        QR + "task automatic cp; input [3:0] x; output [3:0] z; z = x; endtask\n"
+        + CLK + "cp(a, q);\n" + CLK + "r <= q;", "q"),
+    "bits-of-one-vector": (
+        "reg [4:3] s = 0; assign y = {6'd0, s};\n" + CLK + "s[3] = en;\n"
+        + CLK + "s[4] <= s[3];", "s"),
+    "name-with-an-apostrophe": (
+        "reg [3:0] \\q' = 0; reg [3:0] r = 0; assign y = {4'd0, r};\n"
+        + CLK + "\\q' = a;\n" + CLK + "r <= \\q' ;", "q'"),
+    "written-by-one-iteration": (
+        "reg [3:0] o = 0; assign y = {4'd0, o}; genvar g; generate\n"
+        "for (g = 2; g < 6; g = g + 2) begin : s reg [3:0] p = 0;\n"
+        "if (g == 2) begin : f " + CLK + "p = a; end\n"
+        "else begin : n " + CLK + "begin p = b; o <= s[2].p; end end end endgenerate", "s[2].p"),
+    # The reset may come at the reader's edge.
+    "reset-at-the-other-edge": (
+        QR + "always @(posedge clk or posedge rst) if (rst) q = 0; else q = a;\n"
+        "always @(negedge clk) r <= q;", "q"),
+    "read-during-the-reset": (
+        QR + CLK + "q = a;\nalways @(negedge clk or posedge rst) if (rst) r <= q; else r <= b;",
+        "q"),
+    "gate-of-a-clock": (
+        "reg e = 0; reg [3:0] r = 0; assign y = {4'd0, r}; wire g = clk & e;\n"
+        + CLK + "e = en;\nalways @(posedge g) r <= a;", "e"),
+    "gate-in-combinational-code": (
+        "reg e = 0, g; reg [3:0] r = 0; assign y = {4'd0, r}; always @* if (e) g = clk; else g = 0;\n"
+        + CLK + "e = en;\nalways @(posedge g) r <= a;", "e"),
 }
 # No other block reads the value at that edge.
 NO_RACES = {
@@ -1012,6 +1039,30 @@ NO_RACES = {
     "same-name-in-a-child": (
         "wire [3:0] s; reg [3:0] o = 0, r = 0; assign y = {r, s}; sub u(clk, a, s);\n"
         + CLK + "o <= b;\n" + CLK + "r <= o;\n" + CHILD),
+    "opposite-edge-and-one-reset": (
+        QR + "always @(posedge clk or negedge rst) if (!rst) q = 0; else q = a;\n"
+        "always @(negedge clk or negedge rst) if (rst == 1'b0) r <= 0; else r <= q;"),
+    "opposite-edge-and-reset-of-the-reader": (
+        QR + CLK + "q = a;\nalways @(negedge clk or negedge rst) if (~rst) r <= 0; else r <= q;"),
+    "opposite-edge-and-synchronous-reset": (
+        QR + "always @(posedge clk or posedge rst) if (rst) q = 0; else q = a;\n"
+        "always @(negedge clk) if (rst) r <= 0; else r <= q;"),
+    "variable-of-a-function": (
+        "reg [3:0] cnt = 0, r = 0; assign y = {cnt, r}; function automatic [3:0] step;\n"
+        "input [3:0] cnt; begin if (cnt == 9) cnt = 15; step = cnt + 1; end endfunction\n"
+        + CLK + "cnt <= step(cnt);\n" + CLK + "r <= cnt;"),
+    "input-of-a-task": (
+        QR + "task automatic cp; input [3:0] x; output [3:0] z; z = x; endtask\n"
+        + CLK + "q <= a;\n" + CLK + "cp(q, r);"),
+    "gate-of-a-clock-set-while-it-is-low": (
+        "reg e = 0; reg [3:0] r = 0; assign y = {4'd0, r}; wire g = clk & e;\n"
+        "always @(negedge clk) e = en;\nalways @(posedge g) r <= a;"),
+    "clock-gate-with-a-latch": (
+        "reg q = 0, e = 0; reg [3:0] r = 0; assign y = {4'd0, r}; wire g = clk & e;\n"
+        "always @* if (!clk) e = q;\n" + CLK + "q = en;\nalways @(posedge g) r <= a;"),
+    "divided-clock-and-a-test-clock": (
+        "reg d = 0; reg [3:0] r = 0; assign y = {3'd0, d, r}; wire g = en ? clk : d;\n"
+        + CLK + "d = ~d;\nalways @(posedge g) r <= a;"),
 }
 BOTH = [pytest.param("v", marks=needs_yosys), pytest.param("sv", marks=needs_slang)]
 
@@ -1029,7 +1080,10 @@ def test_race_between_clocked_blocks_is_refused(tmp_path, name, lang):
 def test_blocking_assignment_without_a_race_is_proven(tmp_path, name, lang):
     body = NO_RACES[name]
     res = _verdict(tmp_path, _source(body, lang), _source(body, lang), name)
-    assert res.status in ((PASS, BOUNDED) if "edge" in name else (PASS,)), res.items
+    if "clock" in name and res.status == SKIP:      # no proof of these, for another reason
+        assert "one meaning" not in str(res.items)
+        return
+    assert res.status in ((PASS, BOUNDED) if re.search("edge|clock", name) else (PASS,)), res.items
 
 
 @pytest.mark.parametrize("lang", BOTH)
@@ -1089,6 +1143,11 @@ SHARED_RACES = {
     "generated-processes": (
         "", "g: for i in 0 to 3 generate " + _process("y(i) <= q(3 - i); q(i) := a(i);")
         + "end generate;"),
+    "clocks-in-two-records": (
+        "type ck is record c: std_logic; end record; signal k1, k2: ck;",
+        "k1.c <= clk; k2.c <= not clk;\n"
+        "process(k1) begin if rising_edge(k1.c) then q := a; end if; end process;\n"
+        "process(k2) begin if falling_edge(k2.c) then y <= q; end if; end process;"),
 }
 SHARED_FINE = {
     "one-process": (PUT, _process("y <= q; put(a);")),
@@ -1126,7 +1185,7 @@ def test_verilog_name_into_an_instance_is_refused(tmp_path, use):
     body = "wire [3:0] q; sub u(clk, a, q); initial y = 0;\n" + CLK
     res = _verdict(tmp_path, _source(body + use + "\n" + child, "v"),
                    _source(body + "y <= q;\n" + child, "v"), "inside")
-    assert res.status == SKIP and "'u.o' into the instance" in str(res.items), res.items
+    assert res.status == SKIP and "looks for 'u.o'" in str(res.items), res.items
 
 
 @needs_yosys
@@ -1137,6 +1196,28 @@ def test_verilog_name_into_a_generate_block_is_proven(tmp_path):
         for of in ("g.z", "(a + 4'd1) & 4'd15", "a"))
     assert _verdict(tmp_path, golden, right, "right").status == PASS
     assert _verdict(tmp_path, golden, wrong, "wrong").status == FAIL
+
+
+@needs_yosys
+@pytest.mark.parametrize(("body", "want"), (
+    ("reg [3:0] q = 0; assign y = q; always @(posedge clk) q = a & 3;\n"
+     "always @* assert (q < 8);", PASS),
+    ("reg [3:0] q = 0; assign y = q; always @(posedge clk) q = a & 3;\n"
+     "always @(posedge clk) if (en) assert (q < 8);", SKIP),
+    ("struct packed {logic [3:0] p;} s; reg [3:0] r = 0; assign y = r;\ninitial s = 0;\n"
+     "always @(posedge clk) s.p = a; always @(posedge clk) r <= s.p;\n"
+     "always @* assert (r < 16);", SKIP),
+), ids=("not-clocked", "clocked", "struct"))
+def test_races_where_properties_are_proven(tmp_path, body, want):
+    name, text = _source(body, "v")
+    (tmp_path / name).write_text(text, encoding="utf-8")
+    side = {"language": "verilog", "top": "m", "sources": [name]}
+    (tmp_path / "m.yml").write_text(yaml.safe_dump({
+        "golden": side, "candidate": side, "properties": {
+            "enabled": True, "mode": "prove", "single_clock": True, "sides": ["golden"],
+            "expect_asserts": 1, "modules": [{"name": "m"}]}}), encoding="utf-8")
+    res = properties.check(str(tmp_path / "m.yml"))
+    assert res.status == want and (want == PASS or "one meaning" in str(res.items)), res.items
 
 
 # --- messages and refusals of the front end ----------------------------------

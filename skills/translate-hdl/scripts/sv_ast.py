@@ -404,6 +404,7 @@ class ClockedWrites:
     """What the clocked blocks set (see races). Signals are known by address."""
 
     paths: dict[str, set[int]] = field(default_factory=dict)    # u.g.q, without indexes
+    exact: dict[str, set[int]] = field(default_factory=dict)    # u.g[2].q
     names: dict[str, set[int]] = field(default_factory=dict)
     blocks: dict[int, set[int]] = field(default_factory=dict)   # signal -> blocks that set it
     at_once: set[int] = field(default_factory=set)              # set with `=`
@@ -917,11 +918,18 @@ class _Checker:
             if node.get("kind") in ("Instance", "InstanceArray", "GenerateBlock",
                                     "GenerateBlockArray", "Subroutine") and node.get("name"):
                 path = (*path, node["name"])
+            elif node.get("branchKind") == "LoopIteration" and path:
+                # The one constant every iteration starts with is its genvar.
+                index = next((n.get("value") for n in node.get("members") or ()
+                              if n.get("kind") == "Parameter"), "")
+                path = (*path[:-1], f"{path[-1]}[{index}]")
             elif node.get("kind") in ("Variable", "FormalArgument") and "addr" in node:
                 if node.get("lifetime") == "Automatic":
                     automatic.add(node["addr"])
                 # The first name is that of the top module.
-                full = without_indexes(".".join((*path[1:], str(node.get("name")))))
+                exact = ".".join((*path[1:], str(node.get("name"))))
+                out.exact.setdefault(exact, set()).add(node["addr"])
+                full = without_indexes(exact)
                 out.paths.setdefault(full, set()).add(node["addr"])
                 out.names.setdefault(full.rpartition(".")[2], set()).add(node["addr"])
             for val in node.values():

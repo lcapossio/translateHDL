@@ -380,8 +380,8 @@ def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | No
     if inside:
         for f in names:
             f.unlink(missing_ok=True)
-        raise ToolMissing([f"a Yosys that follows '{inside.group(1)}' into the instance; it makes "
-                           "a wire of its own of that name (use a port; see "
+        raise ToolMissing([f"a Yosys that looks for '{inside.group(1)}' outside this module, or in "
+                           "a task; it makes a wire of its own of that name (use a port; see "
                            "rules/proof_discipline.md)"])
     if all(f.exists() for f in names):
         text, live = (f.read_text(encoding="utf-8", errors="surrogateescape") for f in names)

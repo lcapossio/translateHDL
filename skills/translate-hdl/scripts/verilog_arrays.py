@@ -19,7 +19,8 @@ _WRITE = re.compile(r"\$memwr\$\\(.+)\$\d+_ADDR$")
 # The data wire of a read, as 0.63 and as 0.72 name it.
 _READ = re.compile(r"\$memrd\$(\\.+)\$\d+_DATA$|\$(.+)\$memrd\$\d+\$\\.+_DATA$")
 _NODE = re.compile(r"^( *)(AST_\w+) <((.*?:\d+)\.\d+-[\d.]+)>(.*)$")
-_STR = re.compile(r" str='(.*?)'")
+# An escaped name may have a ' of its own, but no space.
+_STR = re.compile(r" str='(\\\S+(?='(?:\s|$))|.*?)'")
 # The sign of these comes from their operands, that of a shift from the first one.
 _ARITHMETIC = {"AST_ADD", "AST_SUB", "AST_MUL", "AST_DIV", "AST_MOD", "AST_BIT_AND",
                "AST_BIT_OR", "AST_BIT_XOR", "AST_BIT_XNOR", "AST_BIT_NOT", "AST_POS", "AST_NEG"}

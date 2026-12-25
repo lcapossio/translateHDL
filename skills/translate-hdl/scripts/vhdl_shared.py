@@ -72,7 +72,8 @@ class _Tree:
         test = steps[0].find("condition")
         called = self.by_id.get(ref.get("ref")) if test is not None \
             and (ref := test.find("implementation")) is not None else None
-        clock = test.find("parameter_association_chain/el/actual/named_entity") \
+        # Of `k.clk` it names the field alone, and other records have it too.
+        clock = test.find("parameter_association_chain/el/actual[@kind='simple_name']/named_entity") \
             if called is not None else None
         name = (called.get("identifier") or "").lower() if called is not None else ""
         # GHDL marks the files of the standard packages, or gives their path.
