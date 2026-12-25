@@ -25,6 +25,7 @@ from _common import (
     PASS,
     LayerResult,
     cli_main,
+    formal_configs,
     load_manifest,
     manifest_root,
     resolve_include_dirs,
@@ -73,6 +74,11 @@ def validate(man: dict, root: Path) -> list[tuple[str, str, str]]:
             if isinstance(spec.get(side), dict) and "include_dirs" in spec[side]:
                 issues.append(_check_include_dirs(spec[side], root,
                                                   f"simulation.{sect}.{side}"))
+    for mod in (man.get("formal") or {}).get("modules") or []:
+        try:
+            formal_configs(mod)
+        except ValueError as exc:
+            issues.append(("formal.modules", FAIL, str(exc)))
     issues += validate_properties(man, root)
     return issues
 

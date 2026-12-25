@@ -11,8 +11,10 @@ _vhdl_netlist_*.v
 _sv_netlist_*.il
 _*.ys
 *.log
-.wavecmp_tmp/
-.cocotb_trace_tmp/
+.wavecmp_*/
+.cocotb_trace_*/
+.ghdl_*/
+.sim_*/
 sim_build/
 .formal_*/
 .synthcmp_*/

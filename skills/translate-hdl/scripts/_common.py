@@ -191,6 +191,24 @@ def run_output(cmd: list[str], cwd: Path, *, input_text: str | None = None,
     return p.returncode, _decode(p.stdout)
 
 
+def scratch_path(path: str | Path, root: Path) -> str:
+    """How a command that runs in `root` names a file: from there.
+
+    Yosys splits most arguments at whitespace even when they are quoted, so
+    the folders above the manifest must not appear in its scripts.
+    """
+    try:
+        return Path(os.path.relpath(path, root)).as_posix()
+    except ValueError:                      # another Windows drive
+        return Path(path).as_posix()
+
+
+def scratch_script(script: str, root: Path) -> str:
+    """A Yosys script for `root`, with its scratch files (in a folder of there
+    whose name starts with a dot) named by scratch_path."""
+    return script.replace(f" {root.as_posix()}/.", " .")
+
+
 def load_manifest(path: str | Path) -> dict:
     data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     if not isinstance(data, dict):
@@ -245,6 +263,21 @@ def resolve_include_dirs(root: Path, side: dict) -> list[str]:
             raise ValueError(f"include directory has whitespace, which Yosys cannot take: {d}")
         out.append(str(p))
     return out
+
+
+def formal_configs(mod: dict) -> list[tuple[dict, dict]]:
+    """The golden and candidate parameters of each proof of a `formal` module.
+
+    `configs: [{W: 8}]`, without the sides, would prove the defaults and pass
+    for a proof of W=8.
+    """
+    if not mod.get("configs"):
+        return [(p, p) for p in (mod.get("param_sets") or [{}])]
+    for config in mod["configs"]:
+        if not isinstance(config, dict) or not set(config) <= {"golden", "candidate"}:
+            raise ValueError(f"module '{mod.get('name')}': each of `configs` takes `golden:` and "
+                             f"`candidate:`, not {config!r} (`param_sets` sets both sides)")
+    return [(c.get("golden") or {}, c.get("candidate") or {}) for c in mod["configs"]]
 
 
 def elaboration_params(man: dict, side: str) -> dict:

@@ -33,6 +33,7 @@ from _common import (
     resolve_include_dirs,
     resolve_sources,
     run_output,
+    scratch_script,
     tool,
 )
 
@@ -61,7 +62,8 @@ def _stats(root: Path, side: dict, params: dict, tmp: Path, tag: str) -> dict:
                         f"tee -o {stats_path.as_posix()} stat -json"])
     # Decide on output, not exit code (yowasp-yosys may exit 0 on error): if
     # synth errored, refuse to report bogus stats.
-    _, out = run_output([tool("yosys"), "-q", "-"], root, input_text=script + "\n")
+    _, out = run_output([tool("yosys"), "-q", "-"], root,
+                        input_text=scratch_script(script, root) + "\n")
     if "ERROR" in out or not stats_path.exists():
         tail = next((ln.strip() for ln in reversed(out.splitlines()) if "ERROR" in ln),
                     "no stats produced")

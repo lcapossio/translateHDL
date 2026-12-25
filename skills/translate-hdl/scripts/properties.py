@@ -81,6 +81,7 @@ from _common import (
     resolve_include_dirs,
     resolve_sources,
     run_output,
+    scratch_script,
     tool,
 )
 
@@ -271,7 +272,7 @@ def _check_module(root: Path, script: str, mode: str, depth: int, timeout: float
     """Run one property check and gate the verdict on property ingestion."""
     try:
         _, out = run_output([tool("yosys"), *yosys_args, "-"], root,
-                            input_text=script, timeout=timeout)
+                            input_text=scratch_script(script, root), timeout=timeout)
     except subprocess.TimeoutExpired:
         return SKIP, (f"inconclusive: solver exceeded {timeout:g}s. A true property that is "
                       f"not k-inductive never closes - strengthen it, or use mode: bmc")

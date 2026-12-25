@@ -116,12 +116,14 @@ from _common import (
     LayerResult,
     ToolMissing,
     cli_main,
+    formal_configs,
     have,
     load_manifest,
     manifest_root,
     resolve_include_dirs,
     resolve_sources,
     run_output,
+    scratch_script,
     tool,
 )
 
@@ -475,7 +477,8 @@ def _list_names(root: Path, cmds: list[str], top: str, clock_model: str,
                         *(f"tee -q -o {f.as_posix()} select -list {sel}"
                           for f, sel in zip(files, ("w:*", "i:*", "o:*"))),
                         *netlist_check.loop_commands(tmp, tag)]) + "\n"
-    _, log = run_output([tool("yosys"), "-q", "-"], root, input_text=script)
+    _, log = run_output([tool("yosys"), "-q", "-"], root,
+                        input_text=scratch_script(script, root))
     if not all(f.exists() for f in files):
         return _error_tail(log)
     wires, inputs, outputs = (_select_names(f, top) for f in files)
@@ -818,7 +821,8 @@ def _run_logged(root: Path, script: str, logs: dict[str, Path],
     for f in logs.values():
         f.unlink(missing_ok=True)
     try:
-        _, log = run_output([tool("yosys"), "-"], root, input_text=script, timeout=timeout)
+        _, log = run_output([tool("yosys"), "-"], root,
+                            input_text=scratch_script(script, root), timeout=timeout)
     except subprocess.TimeoutExpired:
         return f"stopped after {timeout:g} s", dict.fromkeys(logs)
     return log, {k: f.read_text(encoding="utf-8") if f.exists() else None
@@ -1194,11 +1198,7 @@ def prove(manifest_path: str) -> LayerResult:
             wrapper = mod.get("wrapper")
             # Symmetric param_sets (same on both sides) or per-side configs
             # (e.g. VHDL generic `reset_time` vs Verilog param `RESET_TIME`).
-            if mod.get("configs"):
-                configs = [(c.get("golden", {}), c.get("candidate", {})) for c in mod["configs"]]
-            else:
-                configs = [(p, p) for p in (mod.get("param_sets") or [{}])]
-            for gparams, cparams in configs:
+            for gparams, cparams in formal_configs(mod):
                 merged = {**gparams, **cparams}
                 tag = name + ("[" + ",".join(f"{k}={v}" for k, v in merged.items()) + "]"
                               if merged else "")

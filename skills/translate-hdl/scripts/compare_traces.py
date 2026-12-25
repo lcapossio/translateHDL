@@ -18,6 +18,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import languages
@@ -124,9 +125,7 @@ def compare(manifest_path: str) -> LayerResult:
         cocotb_bench = (root / spec["cocotb_bench"]).resolve()
         if not cocotb_bench.exists():
             raise FileNotFoundError(f"cocotb_bench not found: {cocotb_bench}")
-        tmp = root / ".cocotb_trace_tmp"
-        shutil.rmtree(tmp, ignore_errors=True)
-        tmp.mkdir(parents=True, exist_ok=True)
+        tmp = Path(tempfile.mkdtemp(prefix=".cocotb_trace_", dir=root))
     try:
         golden = _run_side(root, simulation_side(man, spec, "golden"), marker,
                            cocotb_bench=cocotb_bench,

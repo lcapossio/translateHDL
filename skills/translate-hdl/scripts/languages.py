@@ -36,6 +36,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import uuid
 import xml.etree.ElementTree as ET
@@ -54,7 +55,16 @@ import sv_two_state
 import verilog_arrays
 import vhdl_shared
 import vhdl_starts
-from _common import ToolMissing, have, require, run, run_capture, run_output, tool
+from _common import (
+    ToolMissing,
+    have,
+    require,
+    run,
+    run_capture,
+    run_output,
+    scratch_path,
+    tool,
+)
 
 
 @dataclass
@@ -71,6 +81,13 @@ def yosys_path(path: str | Path) -> str:
     """
     text = Path(path).as_posix()
     return f'"{text}"' if any(c.isspace() for c in text) else text
+
+
+def _yosys_source(path: str | Path, root: Path) -> str:
+    """A source for read_verilog, which runs in `root`. Whitespace above that
+    folder stays out: Yosys puts the path into names it cannot read back."""
+    spaced = any(c.isspace() for c in str(path))
+    return yosys_path(scratch_path(path, root) if spaced else path)
 
 
 def is_string_param(val) -> bool:
@@ -601,12 +618,11 @@ class Verilog(Language):
     def simulate(self, root, top, sources, *, std=None, plusargs=None,
                  include_dirs=None) -> str:
         require("iverilog", "vvp")
-        out = root / f".{top}.vvp"
-        self._compile(root, top, sources, out, include_dirs, std or self.default_std)
-        try:
+        # A folder of its own: another run in this one may have a bench of that name.
+        with tempfile.TemporaryDirectory(prefix=".sim_", dir=root) as tmp:
+            out = Path(tmp) / "bench.vvp"
+            self._compile(root, top, sources, out, include_dirs, std or self.default_std)
             return run_capture([tool("vvp"), str(out), *(plusargs or [])], root)
-        finally:
-            out.unlink(missing_ok=True)
 
     def simulate_vcd(self, root, top, sources, vcd, *, std=None, include_dirs=None) -> str:
         # The bench must honour +WAVE=<path>. Give the receiving reg room
@@ -627,7 +643,7 @@ class Verilog(Language):
                    include_dirs=None, synthesis=True) -> list[str]:
         require("yosys")
         cmds = [f"read_verilog{'' if synthesis else ' -nosynthesis'}{_yosys_incdirs(root, include_dirs)} "
-                + " ".join(yosys_path(s) for s in sources)]
+                + " ".join(_yosys_source(s, root) for s in sources)]
         pre, chparam = verilog_param_cmds(top, params)
         cmds += [*pre, f"hierarchy -check -top {top}{chparam}"]
         return _case_as_simulated(root, cmds, top, workdir)
@@ -641,7 +657,7 @@ class Verilog(Language):
         # Verilog-2001 RTL file stays legal under the SV reader, so this is safe
         # to use for both the RTL and the property harness.
         require("yosys")
-        files = " ".join(yosys_path(s) for s in [*sources, *(props or [])])
+        files = " ".join(_yosys_source(s, root) for s in [*sources, *(props or [])])
         pre, chparam = verilog_param_cmds(top, params)
         cmds = [f"read_verilog -sv -formal{_yosys_incdirs(root, include_dirs)} {files}", *pre,
                 f"hierarchy -check -top {top}{chparam}"]
@@ -1113,50 +1129,48 @@ class Vhdl(Language):
     def missing_tools(self, root: Path) -> list[str]:
         return [t for t in ("ghdl", "yosys") if not have(t)]
 
-    def _analyze(self, root: Path, sources: list[str], std: str) -> None:
+    @staticmethod
+    def _options(std: str, library: Path) -> list[str]:
+        return [f"--std={std}", "-fsynopsys", f"--workdir={library}"]
+
+    def _analyze(self, root: Path, sources: list[str], std: str, library: Path) -> None:
+        """Analyse into `library`, a folder of this run alone: one in the manifest's
+        folder would be shared with any other run there."""
         require("ghdl")
-        run([tool("ghdl"), "--remove"], root, check=False)
-        for cf in root.glob("work-obj*.cf"):
+        for cf in library.glob("work-obj*.cf"):
             cf.unlink()
-        run([tool("ghdl"), "-a", f"--std={std}", "-fsynopsys", *sources], root)
+        run([tool("ghdl"), "-a", *self._options(std, library), *sources], root)
+
+    def _run_bench(self, root: Path, top: str, sources: list[str], std: str, *args: str) -> str:
+        with tempfile.TemporaryDirectory(prefix=".ghdl_", dir=root) as tmp:
+            library = Path(tmp)
+            self._analyze(root, sources, std, library)
+            options, program = self._options(std, library), library / f"{top}.exe"
+            run([tool("ghdl"), "-e", *options, "-o", str(program), top], root)
+            # A GHDL that compiles makes a program, the others run the library.
+            start = [str(program)] if program.exists() else [tool("ghdl"), "-r", *options, top]
+            return run_capture([*start, "--assert-level=error", *args], root)
 
     def simulate(self, root, top, sources, *, std="08", plusargs=None,
                  include_dirs=None) -> str:
         require("ghdl")
-        self._analyze(root, sources, std)
-        run([tool("ghdl"), "-e", f"--std={std}", "-fsynopsys", top], root)
-        try:
-            return run_capture(
-                [tool("ghdl"), "-r", f"--std={std}", "-fsynopsys", top, "--assert-level=error"],
-                root,
-            )
-        finally:
-            for cf in root.glob("work-obj*.cf"):
-                cf.unlink()
+        return self._run_bench(root, top, sources, std)
 
     def simulate_vcd(self, root, top, sources, vcd, *, std="08", include_dirs=None) -> str:
         require("ghdl")
-        self._analyze(root, sources, std)
-        run([tool("ghdl"), "-e", f"--std={std}", "-fsynopsys", top], root)
-        try:
-            return run_capture(
-                [tool("ghdl"), "-r", f"--std={std}", "-fsynopsys", top,
-                 "--assert-level=error", f"--vcd={vcd}"],
-                root,
-            )
-        finally:
-            for cf in root.glob("work-obj*.cf"):
-                cf.unlink()
+        return self._run_bench(root, top, sources, std, f"--vcd={vcd}")
 
     def lint(self, root, sources, *, std="08", include_dirs=None, top=None,
              params=None) -> None:
         require("ghdl")
-        self._analyze(root, sources, std)
+        with tempfile.TemporaryDirectory(prefix=".ghdl_", dir=root) as library:
+            self._analyze(root, sources, std, Path(library))
 
-    def _with_starts(self, root: Path, sources: list[str], std: str, workdir: Path) -> list[str]:
+    def _with_starts(self, root: Path, sources: list[str], std: str, workdir: Path,
+                     library: Path) -> list[str]:
         """`sources`, analysed, with the start values `ghdl --synth` leaves out written
         into copies in `workdir` (see vhdl_starts)."""
-        self._analyze(root, sources, std)
+        self._analyze(root, sources, std, library)
         tree = _vhdl_tree(root, sources, std)
         if tree is None:
             raise ToolMissing(["a GHDL that can list the declarations of these VHDL sources "
@@ -1178,7 +1192,7 @@ class Vhdl(Language):
         print(f"+ start value taken from the type: {listed}", flush=True)
         changed = [str(copies.get(str(p), s)) for p, s in zip(paths, sources)]
         try:
-            self._analyze(root, changed, std)
+            self._analyze(root, changed, std, library)
         except subprocess.CalledProcessError as exc:
             raise ToolMissing([f"a way to give {listed} the start value of simulation, the "
                                "leftmost of the type (write it on a copy)"]) from exc
@@ -1188,25 +1202,36 @@ class Vhdl(Language):
                 std: str = "08", params: dict[str, int] | None = None) -> None:
         """Emit a Verilog netlist for `top` via ghdl --synth (VHDL->Yosys bridge)."""
         require("ghdl")
-        self._with_starts(root, sources, std, out.parent)
-        gen = ghdl_generic_args(params, _string_generics_needed(root, sources, top, std, params))
-        def synth(kind: str) -> str:
-            return subprocess.run(
-                [tool("ghdl"), "--synth", f"--std={std}", "-fsynopsys", f"--out={kind}", *gen, top],
-                cwd=str(root), stdout=subprocess.PIPE, check=True,
-            ).stdout.decode("utf-8", "surrogateescape").replace("\r\n", "\n")
+        with tempfile.TemporaryDirectory(prefix=".ghdl_", dir=root) as tmp:
+            library = Path(tmp)
+            self._with_starts(root, sources, std, out.parent, library)
+            gen = ghdl_generic_args(params,
+                                    _string_generics_needed(root, sources, top, std, params))
 
-        print(f"+ ghdl --synth --out=verilog {top} > {out}", flush=True)
-        text = synth("verilog")
-        if vhdl_starts.async_registers(text):
-            try:
-                text = vhdl_starts.with_async_starts(text, synth("raw-vhdl"))
-            except (vhdl_starts.Unsupported, subprocess.CalledProcessError) as exc:
-                raise ToolMissing(["a GHDL whose netlist tells the start value of a register with "
-                                   f"an asynchronous reset ({exc})"]) from exc
+            def synth(kind: str) -> str:
+                res = subprocess.run(
+                    [tool("ghdl"), "--synth", *self._options(std, library), f"--out={kind}",
+                     *gen, top], cwd=str(root), capture_output=True, check=False)
+                said = res.stderr.decode("utf-8", "replace")
+                print(said, end="", file=sys.stderr)
+                if res.returncode:
+                    # The sources are legal, or analysis had failed: this is no
+                    # difference between the designs.
+                    lines = [ln.strip() for ln in said.splitlines() if ln.strip()]
+                    why = next((ln for ln in lines if "error" in ln), lines[0] if lines else
+                               f"exit code {res.returncode}")
+                    raise ToolMissing([f"a GHDL that can synthesise '{top}' as configured: {why}"])
+                return res.stdout.decode("utf-8", "surrogateescape").replace("\r\n", "\n")
+
+            print(f"+ ghdl --synth --out=verilog {top} > {out}", flush=True)
+            text = synth("verilog")
+            if vhdl_starts.async_registers(text):
+                try:
+                    text = vhdl_starts.with_async_starts(text, synth("raw-vhdl"))
+                except vhdl_starts.Unsupported as exc:
+                    raise ToolMissing(["a GHDL whose netlist tells the start value of a register "
+                                       f"with an asynchronous reset ({exc})"]) from exc
         out.write_text(text, encoding="utf-8", errors="surrogateescape", newline="\n")
-        for cf in root.glob("work-obj*.cf"):
-            cf.unlink()
 
     def yosys_read(self, root, top, sources, *, params=None, std="08", workdir=None,
                    include_dirs=None, synthesis=True) -> list[str]:
@@ -1214,7 +1239,7 @@ class Vhdl(Language):
         workdir = workdir or root
         net = _vhdl_netlist(workdir, top)
         self.netlist(root, top, sources, net, std=std, params=params)
-        cmds = [f"read_verilog {net.as_posix()}", f"hierarchy -check -top {top}"]
+        cmds = [f"read_verilog {scratch_path(net, root)}", f"hierarchy -check -top {top}"]
         _check_latches(root, cmds, top)
         return cmds
 
@@ -1229,17 +1254,24 @@ class Vhdl(Language):
         # instead of trusting that everything written was read.
         # Availability of that plugin is the caller's check (see properties.py).
         require("ghdl", "yosys")
-        read = self._with_starts(root, [*sources, *(props or [])], std, workdir or root)
-        for cf in root.glob("work-obj*.cf"):
-            cf.unlink()
-        files = " ".join(yosys_path(s) for s in read)
+        workdir = workdir or root
+        with tempfile.TemporaryDirectory(prefix=".ghdl_", dir=root) as library:
+            read = self._with_starts(root, [*sources, *(props or [])], std, workdir, Path(library))
+        # The plugin keeps the quotes of a quoted argument.
+        files = [scratch_path(s, root) for s in read]
+        if spaced := [f for f in files if any(c.isspace() for c in f)]:
+            raise ToolMissing([f"a GHDL plugin that takes a path with whitespace: {spaced[0]}"])
+        # An empty library: it would otherwise look at one beside the manifest.
+        library = Path(workdir) / "ghdl_library"
+        library.mkdir(exist_ok=True)
         # Generic overrides are plain options and must precede the source files:
         # everything after `-e` is read as a unit name. This mirrors the option
         # order of the `ghdl --synth` call in netlist() above, which is the one
         # shape proven to work against the pinned toolchain.
         gen = "".join(" " + g for g in ghdl_generic_args(
             params, _string_generics_needed(root, sources, top, std, params)))
-        return [f"ghdl --std={std} -fsynopsys -fpsl{gen} {files} -e {top}",
+        return [f"ghdl --std={std} -fsynopsys --workdir={scratch_path(library, root)} "
+                f"-fpsl{gen} {' '.join(files)} -e {top}",
                 f"hierarchy -check -top {top}"]
 
 
