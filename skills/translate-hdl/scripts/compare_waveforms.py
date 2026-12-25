@@ -35,6 +35,7 @@ from _common import (
     FAIL,
     N_A,
     PASS,
+    SKIP,
     LayerResult,
     ToolMissing,
     cli_main,
@@ -239,7 +240,11 @@ def compare(manifest_path: str) -> LayerResult:
         golden = parse_vcd(gvcd, {n: p[0] for n, p in signals.items()})
         candidate = parse_vcd(cvcd, {n: p[1] for n, p in signals.items()})
 
-        end_ps = min(end_of_vcd(gvcd), end_of_vcd(cvcd))
+        stop_ps = min(end_of_vcd(gvcd), end_of_vcd(cvcd))
+        end_ps = min(stop_ps, int(spec.get("end_ps", stop_ps)))
+        if start_ps > end_ps:
+            raise ValueError(f"waveform: nothing to compare, start_ps {start_ps} is after "
+                             f"the end ({end_ps} ps)")
         for name in signals:
             times = sorted({t for ch in (golden[name], candidate[name])
                             for t, _ in ch if start_ps < t <= end_ps} | {start_ps})
@@ -247,6 +252,11 @@ def compare(manifest_path: str) -> LayerResult:
                          if value_at(golden[name], t) != value_at(candidate[name], t)), None)
             if diff is None:
                 res.add(name, PASS)
+            elif diff == stop_ps > start_ps and not all(
+                    any(t == diff for t, _ in ch) for ch in (golden[name], candidate[name])):
+                # A simulator that stops in an instant may not have finished it.
+                res.add(name, SKIP, f"only one side changes @{diff}ps, where a simulation stops; "
+                                    "set end_ps to end before it")
             else:
                 res.add(name, FAIL, f"@{diff}ps golden={value_at(golden[name], diff)} "
                                     f"candidate={value_at(candidate[name], diff)}")

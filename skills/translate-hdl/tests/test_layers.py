@@ -167,6 +167,29 @@ def test_waveform_differences_in_the_window(tmp_path, golden, candidate, start, 
     assert res.status == want, res.items
 
 
+@needs_icarus
+@pytest.mark.parametrize(("golden", "candidate", "end", "want"), (
+    (";", "e = 1;", None, SKIP),                     # stopped before or after the change?
+    (";", "e = 1;", 99, PASS),
+    ("e = 1'bx;", "e = 1;", None, FAIL),            # both change, to different values
+    (";", ";", 10, None),
+), ids=("last-instant", "end-before-it", "both-change", "empty-window"))
+def test_waveform_where_the_simulation_stops(tmp_path, golden, candidate, end, want):
+    tb = PULSE_TB.replace("#100 $dumpflush; #1 $finish;", "#100 #0 #0 $finish;")
+    (tmp_path / "tb.v").write_text("`timescale 1ps/1ps\n" + tb, encoding="utf-8")
+    sides = {side: {"language": "verilog", "top": "tb", "sources": ["tb.v", f"{side}.v"]}
+             for side in ("golden", "candidate")}
+    man = _manifest(tmp_path, PULSE % (0, "#100 " + golden), PULSE % (0, "#100 " + candidate),
+                    simulation={"waveform": {**sides, "start_ps": 25, "signals": {
+                        "e": ["tb.e", "tb.e"]}, **({"end_ps": end} if end else {})}})
+    if want is None:
+        with pytest.raises(ValueError, match="nothing to compare"):
+            compare_waveforms.compare(man)
+        return
+    res = compare_waveforms.compare(man)
+    assert res.status == want, res.items
+
+
 def test_values_as_different_tools_write_them():
     same = (("bUUUU", "bx"), ("b0011", "b11"), ("b0000", "b0"), ("bxx01", "bx01"), ("b00x", "b0x"))
     assert all(len({compare_waveforms.canonical(v) for v in pair}) == 1 for pair in same)

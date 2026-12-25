@@ -72,7 +72,7 @@ needs a newer one (0.72 tested): 0.63 misreads some of it, so it SKIPs.
 
 `--strict` turns BOUNDED and SKIP into FAIL (use in CI). `--expect
 pass|fail|bounded|incomplete` asserts a specific verdict; `--only L0,L2` runs a
-subset. A property-only run (`--only L2b`) is INCOMPLETE by construction -
+subset; an unknown option or layer is an error (exit 2). A property-only run (`--only L2b`) is INCOMPLETE by construction -
 assert it with `--expect incomplete --strict`, which still fails if L2b itself
 proved nothing.
 

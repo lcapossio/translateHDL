@@ -2,13 +2,13 @@
 # Worked example: reproduce spacewire_light's VHDL<->Verilog streamtest parity
 # through the generic translateHDL harness.
 #
-# Expects spacewire_light checked out as a SIBLING of translateHDL:
-#   <parent>/translateHDL/   <parent>/spacewire_light/
-# Paths below are relative to THIS manifest file.
+# Needs the external/spacewire_light submodule. Paths are relative to THIS file.
 #
 # Run (needs ghdl + iverilog; add yosys for nothing here - formal is disabled
 # because the record-port modules need an interface wrapper, see notes):
 #   python ../../scripts/parity.py parity.yml
+#
+# The benches are listed for the simulation only: lint reads the design itself.
 version: 1
 name: spwstream_trace_parity
 description: spacewire_light streamtest VHDL golden vs Verilog candidate
@@ -16,8 +16,8 @@ description: spacewire_light streamtest VHDL golden vs Verilog candidate
 golden:
   language: vhdl
   std: "08"
-  top: streamtest_trace_tb
-  sources: &vhdl_sources
+  top: streamtest
+  sources:
     - ../../../../external/spacewire_light/rtl/vhdl/spwpkg.vhd
     - ../../../../external/spacewire_light/rtl/vhdl/spwlink.vhd
     - ../../../../external/spacewire_light/rtl/vhdl/spwrecv.vhd
@@ -29,13 +29,11 @@ golden:
     - ../../../../external/spacewire_light/rtl/vhdl/spwram.vhd
     - ../../../../external/spacewire_light/rtl/vhdl/spwstream.vhd
     - ../../../../external/spacewire_light/rtl/vhdl/streamtest.vhd
-    - ../../../../external/spacewire_light/bench/vhdl/streamtest_trace_tb.vhd
 
 candidate:
   language: verilog
-  top: streamtest_trace_tb
-  sources: &verilog_sources
-    - ../../../../external/spacewire_light/bench/verilog/streamtest_trace_tb.v
+  top: streamtest
+  sources:
     - ../../../../external/spacewire_light/rtl/verilog/streamtest.v
     - ../../../../external/spacewire_light/rtl/verilog/syncdff.v
     - ../../../../external/spacewire_light/rtl/verilog/spwram.v
@@ -52,6 +50,32 @@ candidate:
 # rules/interface_contract.md). The simulation layers below already mirror
 # spacewire_light's own CI parity checks through the generic harness.
 
+x-vhdl-bench: &vhdl_sources
+  - ../../../../external/spacewire_light/rtl/vhdl/spwpkg.vhd
+  - ../../../../external/spacewire_light/rtl/vhdl/spwlink.vhd
+  - ../../../../external/spacewire_light/rtl/vhdl/spwrecv.vhd
+  - ../../../../external/spacewire_light/rtl/vhdl/spwxmit.vhd
+  - ../../../../external/spacewire_light/rtl/vhdl/spwxmit_fast.vhd
+  - ../../../../external/spacewire_light/rtl/vhdl/spwrecvfront_generic.vhd
+  - ../../../../external/spacewire_light/rtl/vhdl/spwrecvfront_fast.vhd
+  - ../../../../external/spacewire_light/rtl/vhdl/syncdff.vhd
+  - ../../../../external/spacewire_light/rtl/vhdl/spwram.vhd
+  - ../../../../external/spacewire_light/rtl/vhdl/spwstream.vhd
+  - ../../../../external/spacewire_light/rtl/vhdl/streamtest.vhd
+  - ../../../../external/spacewire_light/bench/vhdl/streamtest_trace_tb.vhd
+x-verilog-bench: &verilog_sources
+  - ../../../../external/spacewire_light/rtl/verilog/streamtest.v
+  - ../../../../external/spacewire_light/rtl/verilog/syncdff.v
+  - ../../../../external/spacewire_light/rtl/verilog/spwram.v
+  - ../../../../external/spacewire_light/rtl/verilog/spwlink.v
+  - ../../../../external/spacewire_light/rtl/verilog/spwxmit.v
+  - ../../../../external/spacewire_light/rtl/verilog/spwxmit_fast.v
+  - ../../../../external/spacewire_light/rtl/verilog/spwrecv.v
+  - ../../../../external/spacewire_light/rtl/verilog/spwrecvfront_generic.v
+  - ../../../../external/spacewire_light/rtl/verilog/spwrecvfront_fast.v
+  - ../../../../external/spacewire_light/rtl/verilog/spwstream.v
+  - ../../../../external/spacewire_light/bench/verilog/streamtest_trace_tb.v
+
 simulation:
   trace:
     marker: "TRACE "
@@ -59,6 +83,7 @@ simulation:
     candidate: {language: verilog, top: streamtest_trace_tb, sources: *verilog_sources}
   waveform:
     start_ps: 25000
+    end_ps: 1080124999       # the benches stop on the clock edge at 1080125000
     golden:    {language: vhdl, std: "08", top: streamtest_trace_tb, sources: *vhdl_sources}
     candidate: {language: verilog, top: streamtest_trace_tb, sources: *verilog_sources}
     signals:
@@ -67,7 +92,7 @@ simulation:
       loopback:   ["streamtest_trace_tb.s_loopback",   "streamtest_trace_tb.loopback"]
       linkstart:  ["streamtest_trace_tb.s_linkstart",  "streamtest_trace_tb.linkstart"]
       autostart:  ["streamtest_trace_tb.s_autostart",  "streamtest_trace_tb.autostart"]
-      linkdisable:["streamtest_trace_tb.s_linkdisable","streamtest_trace_tb.linkdisable"]
+      linkdisable: ["streamtest_trace_tb.s_linkdisable","streamtest_trace_tb.linkdisable"]
       txdivcnt:   ["streamtest_trace_tb.s_divcnt",     "streamtest_trace_tb.txdivcnt"]
       nreceived:  ["streamtest_trace_tb.s_nreceived",  "streamtest_trace_tb.nreceived"]
       linkrun:    ["streamtest_trace_tb.s_linkrun",    "streamtest_trace_tb.linkrun"]

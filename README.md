@@ -211,7 +211,8 @@ harness actually detects divergence instead of rubber-stamping.
 
 `tests/test_regressions.py` holds designs that once got a wrong verdict, and compares
 the verdict on random designs with Icarus. `FUZZ_SEEDS=1000:200 pytest
-tests/test_regressions.py -k random` tries more of them.
+tests/test_regressions.py -k random` tries more of them. `tests/test_layers.py` covers
+runs that share a folder, the waveform window and the command line.
 
 ## Toolchain
 
@@ -236,7 +237,8 @@ Real-module results (see [skills/translate-hdl/examples/](skills/translate-hdl/e
 - **`spwlink`** — record ports proven via a golden-side wrapper; induction proves
   42/49 cells, a 40-cycle bounded miter finds no counterexample → **BOUNDED**
   ([examples/spwlink](skills/translate-hdl/examples/spwlink/parity.yml)).
-- **`spwstream_trace`** — deterministic trace + normalized VCD waveform parity
+- **`spwstream_trace`** — simulation only: identical trace (8 marker lines) and VCD waveforms
+  (17 signals), no formal proof
   ([examples/spwstream_trace](skills/translate-hdl/examples/spwstream_trace/parity.yml)).
 
 ## Extending to other languages

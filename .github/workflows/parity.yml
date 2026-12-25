@@ -38,6 +38,7 @@ jobs:
         # crashes in its GHDL plugin on plain VHDL (STORAGE_ERROR), which SKIPs L2b.
         with:
           version: '2026-12-22'
+          github-token: ${{ secrets.GITHUB_TOKEN }}     # without it GitHub limits the download
 
       # Cocotb's VPI loads libpython at simulation time. OSS CAD Suite's
       # iverilog/ghdl are RPATH-linked to OSS CAD Suite's bundled libm.so.6
@@ -92,3 +93,6 @@ jobs:
 
       - name: Check real spacewire_light spwlink (record-port wrapper; expect BOUNDED)
         run: python scripts/parity.py examples/spwlink/parity.yml --expect bounded
+
+      - name: Simulate real spacewire_light streamtest (trace and waveform)
+        run: python scripts/parity.py examples/spwstream_trace/parity.yml --strict

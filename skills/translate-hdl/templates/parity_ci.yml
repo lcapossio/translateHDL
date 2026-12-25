@@ -33,6 +33,10 @@ jobs:
 
       - name: Install OSS CAD Suite (yosys, ghdl, eqy, sby, iverilog)
         uses: YosysHQ/setup-oss-cad-suite@v3
+        # Pinned: a new build can change a verdict. That of 2026-12-23 crashes on VHDL.
+        with:
+          version: '2026-12-22'
+          github-token: ${{ secrets.GITHUB_TOKEN }}     # without it GitHub limits the download
 
       - name: Harness self-tests (the broken-fixture negative test lives here)
         run: pytest tests/ -v

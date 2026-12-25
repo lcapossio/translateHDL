@@ -79,6 +79,11 @@ divergence into a silent one. Identify and match across sides:
 - A comparison with a constant that holds `x` (`a == 4'b1x01`) SKIPs: it is x in
   simulation, and the solver would take the x for a 0.
 - A memory written on several clocks SKIPs: Yosys cannot build it.
+- A design that GHDL analyses but cannot synthesise SKIPs, and so does VHDL in a folder
+  with whitespace in its path below the manifest's: the GHDL plugin splits it.
+- L3b compares up to the last time that both waveforms have. If only one side changes in
+  that very instant, the signal SKIPs: a simulator that stops on an edge may not have
+  applied it. Set `end_ps` in the manifest to end before it.
 - A Verilog memory that Yosys turns into registers (one with an async reset, for
   example) SKIPs if an index has more bits than it needs: Yosys cuts the index, so a
   write past the end would hit another word. Write `m[a[1:0]]` on a copy.
@@ -101,10 +106,15 @@ divergence into a silent one. Identify and match across sides:
   `assign`, a port or a memory. It is a race: the reader sees the old value or the new one,
   whichever block a simulator runs first, and a netlist has only the old one. Write it with
   `<=`. A temporary that only its own block reads, or a reader on the opposite edge of the
-  same clock, is no race. Different clocks count as able to change together.
+  same clock, is no race. Different clocks count as able to change together, and so do a
+  clock and an asynchronous reset: a reader on the opposite edge is only safe if it does
+  not read the register while the reset that writes it is active.
+- The same goes for a register written with `=` that gates the clock of another block
+  (`clk & en`), unless it changes while the clock is held: on the other edge, or through a latch.
 - A VHDL `shared variable` that one process sets and another uses SKIPs for the same reason
   (`--std=93`; later standards want a protected type). Use a signal. Only a single `if
-  rising_edge(clk)` against a single `if falling_edge(clk)` of the same clock is accepted.
+  rising_edge(clk)` against a single `if falling_edge(clk)` of the same clock is accepted,
+  and that clock must be a plain signal, not a record field or a bit.
 - A Verilog name that leads into an instance (`u.count`) SKIPs: Yosys does not look inside,
   but makes a wire of that name that nothing drives. Use a port. Names into a generate
   block are fine.

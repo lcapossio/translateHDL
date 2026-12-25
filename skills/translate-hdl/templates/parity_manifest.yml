@@ -68,7 +68,7 @@ formal:
     #   golden_top: mymod_flat        # synth the wrapper, not the record-port entity
     #   candidate_top: mymod
     #   wrapper: mymod_flat.vhd       # VHDL wrapper for a VHDL golden (NOT .v)
-    #   configs:                      # per-side params (e.g. VHDL generic vs Verilog param)
+    #   configs:                      # per-side params, under golden and candidate only
     #     - golden: {reset_time: 640}
     #       candidate: {RESET_TIME: 640}
 
@@ -148,6 +148,8 @@ simulation:
       sources: [bench/mymod_trace_tb.v, rtl/mymod.v]
   waveform:                  # 3b: normalized VCD compare of top-level observables
     start_ps: 25000          # ignore power-on settling before this time
+    # end_ps: 990000         # and what comes after this one. Needed if the benches stop on a
+                             # clock edge: one simulator may stop before it applies the edge
     # Same cocotb_bench option applies here (a single .py drives both VCDs):
     # cocotb_bench: bench/mymod_cocotb.py
     golden:
