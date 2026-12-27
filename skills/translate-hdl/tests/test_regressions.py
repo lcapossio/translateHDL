@@ -1055,6 +1055,19 @@ UNSAFE_CLOCKS = {
     "enable-set-at-the-rising-edge": GATED % "clk & e" + CLK + "e <= en;" + ON_G,
     "enable-from-another-clock": GATED % "b[0] & e" + CLK + "e <= en;" + ON_G,
     "two-registers": GATED % "e & f" + CLK + "e = a[0];\n" + CLK + "f <= b[0];" + ON_G,
+    "reset-from-two-clocks": (
+        "reg d = 0, u = 0, v = 0; reg [3:0] r = 0; assign y = {4'd0, r}; wire g = u & ~v;\n"
+        + CLK + "begin d <= ~d; if (!d) u <= en; end\nalways @(posedge d) v <= en;\n"
+        "always @(negedge clk or posedge g) if (g) r <= 1; else r <= a & r;"),
+    "reset-from-a-register-that-another-one-resets": (
+        "reg s = 0, u = 0; reg [3:0] r = 0; assign y = {4'd0, r};\n" + CLK + "s <= en;\n"
+        "always @(posedge clk or posedge s) if (s) u <= 0; else u <= 1;\n"
+        "always @(negedge clk or posedge u) if (u) r <= 1; else r <= a & r;"),
+    "reset-from-a-register-with-another-reset": (
+        "reg s = 0, u = 1, v = 1; reg [3:0] r = 0; assign y = {4'd0, r}; wire g = u & ~v;\n"
+        + CLK + "begin s <= en; v <= ~en; end\n"
+        "always @(posedge clk or posedge s) if (s) u <= 0; else u <= 1;\n"
+        "always @(negedge clk or posedge g) if (g) r <= 1; else r <= a & r;"),
     "latch-open-at-the-rising-edge": (
         GATED % "clk & e" + "always @* if (clk) e = f;\nalways @(negedge clk) f <= en;" + ON_G),
     # These two may be right, which this check does not try to find out.
@@ -1062,6 +1075,66 @@ UNSAFE_CLOCKS = {
     "divider-with-a-bypass": (
         "reg [3:0] c = 0, r = 0; assign y = {4'd0, r}; wire g = en ? clk : c[b[1:0]];\n"
         + CLK + "c = c + 1;" + ON_G),
+}
+DIV = "reg d = 0, t = 0; reg [3:0] p = 0, r = 0; assign y = {4'd0, r};\n"
+ON_CLK_RST = "always @(posedge clk or posedge rst) if (rst) "
+# A divided clock with a reset or its own source in the data: (common part, golden,
+# another design). The two simulate differently; the netlists are the same.
+MIXED_RESETS = {
+    "reset-of-the-data-only": (
+        DIV + CLK + "d <= ~d;\nalways @(negedge clk or posedge rst) if (rst) p <= 0; else p <= a;",
+        "always @(negedge d) r <= p;", CLK + "if (d) r <= p;"),
+    "reset-of-the-data-of-a-memory": (
+        "reg d = 0; reg [3:0] p = 0; reg [3:0] mem [0:3]; assign y = {4'd0, mem[b[1:0]]};\n"
+        "integer i; initial for (i = 0; i < 4; i = i + 1) mem[i] = 0;\n" + CLK + "d <= ~d;\n"
+        "always @(negedge clk or posedge rst) if (rst) p <= 0; else p <= a;",
+        "always @(negedge d) mem[a[1:0]] <= p;", CLK + "if (d) mem[a[1:0]] <= p;"),
+    "reset-that-makes-the-clock-edge": (
+        DIV + ON_CLK_RST + "d <= 0; else d <= 1;\nalways @(negedge clk) p <= a;",
+        "always @(negedge d) r <= p;", "always @(posedge rst) if (d) r <= p;"),
+    "reset-as-data": (
+        DIV + ON_CLK_RST + "d <= 0; else d <= ~d;",
+        "always @(negedge d) r <= {3'd0, rst};", "always @(negedge d) r <= 0;"),
+    "shared-reset-from-a-register": (
+        DIV + "reg s = 1;\n" + CLK + "begin s <= rst; t <= ~t; end\nalways @(posedge t) d <= ~d;\n"
+        "always @(negedge t or posedge s) if (s) p <= 0; else p <= a;",
+        "always @(posedge d or posedge s) if (s) r <= 0; else r <= ~p;",
+        "always @(posedge clk or posedge s) if (s) r <= 0; else if (!t && !d) r <= ~p;"),
+    "reset-in-a-ripple-chain": (
+        DIV + "reg h = 0, e = 1;\n" + CLK + "h <= ~h;\nalways @(posedge h) t <= ~t;\n"
+        "always @(posedge t) d <= ~d;\n"
+        "always @(negedge d or posedge rst) if (rst) e <= 0; else e <= 1;\n"
+        "always @(negedge e) p <= a;",
+        "always @(posedge d) r <= p;", CLK + "if (!h && !t && !d) r <= p;"),
+    "original-clock-as-data": (
+        DIV + CLK + "d <= ~d;",
+        "always @(negedge d) r <= {3'd0, clk};", "always @(negedge d) r <= 0;"),
+    "original-clock-of-a-gate-as-data": (
+        DIV + "always @(negedge clk) t <= en;\nwire g = clk & t;\nalways @(posedge g) d <= ~d;",
+        "always @(posedge d) r <= {3'd0, clk};", "always @(posedge d) r <= 0;"),
+}
+ON_D = "\nalways @(posedge d%s) %sr <= r + a;"
+# Ordinary designs with such a clock, and the end of a wrong translation.
+ONE_RESET = {
+    "none": (DIV + CLK + "d <= ~d;", ON_D % ("", "")),
+    "synchronous": (DIV + CLK + "if (rst) d <= 0; else d <= ~d;",
+                    ON_D % ("", "if (rst) r <= 0; else ")),
+    "for-all": (DIV + ON_CLK_RST + "d <= 0; else d <= ~d;",
+                ON_D % (" or posedge rst", "if (rst) r <= 0; else ")),
+    "for-all-active-low": (
+        DIV + "always @(posedge clk or negedge rst) if (!rst) d <= 0; else d <= ~d;",
+        ON_D % (" or negedge rst", "if (!rst) r <= 0; else ")),
+    "for-all-once-inverted": (
+        DIV + "wire n = ~rst;\n" + ON_CLK_RST + "d <= 0; else d <= ~d;",
+        ON_D % (" or negedge n", "if (!n) r <= 0; else ")),
+    "for-the-register-only": (DIV + CLK + "d <= ~d;",
+                              ON_D % (" or posedge rst", "if (rst) r <= 0; else ")),
+    "for-a-register-elsewhere": (
+        DIV + CLK + "d <= ~d;\n" + ON_CLK_RST + "p <= 0; else p <= r;", ON_D % ("", "")),
+    "for-a-ripple-counter": (
+        DIV + ON_CLK_RST + "t <= 0; else t <= ~t;\n"
+        "always @(posedge t or posedge rst) if (rst) d <= 0; else d <= ~d;",
+        ON_D % (" or posedge rst", "if (rst) r <= 0; else ")),
 }
 # No other block reads the value at that edge.
 NO_RACES = {
@@ -1161,6 +1234,26 @@ def test_clock_made_by_logic_is_refused(tmp_path, name, lang):
     assert res.status == SKIP and "is made by logic from" in str(res.items), res.items
 
 
+@pytest.mark.parametrize("lang", BOTH)
+@pytest.mark.parametrize("name", MIXED_RESETS)
+def test_divided_clock_with_another_reset_is_refused(tmp_path, name, lang):
+    common, golden, other = MIXED_RESETS[name]
+    src = _source(f"{common}\n{golden}", lang)
+    for n, end in enumerate((golden, other)):
+        res = _verdict(tmp_path, src, _source(f"{common}\n{end}", lang), f"{name}{n}")
+        assert res.status == SKIP and "can change what it samples" in str(res.items), res.items
+
+
+@pytest.mark.parametrize("lang", BOTH)
+@pytest.mark.parametrize("name", ONE_RESET)
+def test_divided_clock_with_one_reset_is_compared(tmp_path, name, lang):
+    common, end = ONE_RESET[name]
+    src = _source(common + end, lang)
+    assert _verdict(tmp_path, src, src, "right").status == PASS
+    wrong = _source(common + end.replace("r + a", "r - a"), lang)
+    assert _verdict(tmp_path, src, wrong, "wrong").status == FAIL
+
+
 @needs_yosys
 @needs_ghdl
 def test_gated_clock_in_vhdl_is_not_an_enable(tmp_path):
@@ -1173,6 +1266,24 @@ def test_gated_clock_in_vhdl_is_not_an_enable(tmp_path):
             "process(g) begin if rising_edge(g) then q <= a; end if; end process; end;\n")
     enabled = _source("reg [3:0] r = 0; assign y = {4'd0, r}; " + CLK + "if (en) r <= a;", "v")
     assert _verdict(tmp_path, ("m.vhd", vhdl), enabled, "vhdl").status == SKIP
+
+
+@needs_yosys
+@needs_ghdl
+def test_divided_clock_with_one_reset_in_vhdl_is_compared(tmp_path):
+    vhdl = ("library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;\n"
+            "entity m is port(clk, rst, en: in std_logic; a, b: in std_logic_vector(3 downto 0);\n"
+            "y: out std_logic_vector(7 downto 0)); end;\narchitecture r of m is\n"
+            "signal d: std_logic := '0'; signal q: unsigned(3 downto 0) := x\"0\";\n"
+            "begin y <= x\"0\" & std_logic_vector(q);\n"
+            "process(clk, rst) begin if rst = '1' then d <= '0';\n"
+            "elsif rising_edge(clk) then d <= not d; end if; end process;\n"
+            "process(d, rst) begin if rst = '1' then q <= x\"0\";\n"
+            "elsif rising_edge(d) then q <= q + unsigned(a); end if; end process; end;\n")
+    common, end = ONE_RESET["for-all"]
+    for n, (text, verdict) in enumerate(((end, PASS), (end.replace("r + a", "r - a"), FAIL))):
+        res = _verdict(tmp_path, ("m.vhd", vhdl), _source(common + text, "v"), f"vhdl{n}")
+        assert res.status == verdict, res.items
 
 
 def test_deep_design_is_read():

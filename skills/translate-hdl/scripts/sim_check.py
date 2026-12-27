@@ -11,6 +11,10 @@ that very moment. It does when
   together with that register has its new value by the time the edge arrives;
 * the data depends on the clock itself.
 
+An asynchronous reset gives a register, or a clock made by one, a second moment
+to change. Which comes first is not worked out: on a clock made by a register,
+only one reset is accepted, an input that resets the reading register too.
+
 A clock made by logic may also give an edge in one of the two only: with
 `clk & e`, simulation sees the clock rise before `e` changes at that edge. So
 only a gate whose enable changes while the clock holds it is accepted.
@@ -101,6 +105,7 @@ class Netlist:
         self._fixed: Values | None = None
         self._clocks: set | None = None
         self._down: dict[tuple[int, Bit | str], bool] = {}
+        self._above: dict[Bit | str, tuple[set, set]] = {}
 
     def memory(self, i: int) -> str:
         return self.mod.params[i].get("MEMID", "").strip('"').lstrip("\\")
@@ -311,6 +316,11 @@ class Netlist:
                 return False
         return True
 
+    def _is_divided(self, net) -> bool:
+        """Whether the edges of this clock come from a register."""
+        source = self.event(net, True)
+        return source is not None and self.driver.get(source[0]) in self.flops
+
     def clocks(self) -> set:
         """The nets whose edges a register waits for."""
         if self._clocks is None:
@@ -338,10 +348,17 @@ class Netlist:
 
     def _reset_is_safe(self, bit) -> bool:
         """A reset may be made by logic, unless one of its registers changes at an
-        edge of a signal that the reset itself also comes from."""
+        edge of a signal that the reset itself also comes from, a little after its own
+        edge (reset by a register), or a little after another one (on a divided clock)."""
         net = self.edge(bit, True)[0]
         cone = self.cone([net])
-        for i in {self.driver[b] for b in cone if self.driver.get(b) in self.flops}:
+        made_of = {self.driver[b] for b in cone if self.driver.get(b) in self.flops}
+        if any(b in self.driver for i in made_of for b, _ in self._resets(i)):
+            return False
+        clocks = {self.domain(i)[0] for i in made_of}
+        if len(clocks) > 1 and any(map(self._is_divided, clocks)):
+            return False
+        for i in made_of:
             for port in ("CLK", *RESETS):
                 for b in self.pins[i].get(port, ()):
                     source, level = self.edge(b, is_on(self.mod.params[i].get(f"{port}_POLARITY")))
@@ -450,6 +467,53 @@ class Netlist:
             found += [i for i in clocked if any(b in moving for b in self.data(i))]
         return found
 
+    def _resets(self, i: int) -> set[Event]:
+        return {self.edge(b, is_on(self.mod.params[i].get(f"{port}_POLARITY", "1")))
+                for port in RESETS for b in self.pins[i].get(port, ()) if not isinstance(b, str)}
+
+    def _clocked_by(self, net) -> tuple[set, set]:
+        """All that makes a clock, back to the inputs: (nets, resets of its registers)."""
+        if net not in self._above:
+            nets, flops, todo = set(), set(), [net]
+            while todo:
+                clock = todo.pop()
+                if clock in nets or isinstance(clock, str):
+                    continue
+                nets.add(clock)
+                more, made_by, _ = self.clock_cone(clock)
+                nets |= more - {clock}
+                todo += [self.domain(f)[0] for f in made_by - flops]
+                flops |= made_by
+            self._above[net] = nets, {r for f in flops for r in self._resets(f)}
+        return self._above[net]
+
+    def mixed_resets(self) -> list[int]:
+        """Flops on a divided clock for which another moment than its edges matters:
+        an asynchronous reset that is not one input, which resets the flop too, or
+        a clock further up that it reads."""
+        readers = defaultdict(list)
+        for i in self.flops:
+            readers[self.domain(i)[0], frozenset(self._resets(i))].append(i)
+        state = [i for i, k in enumerate(self.kinds) if i in self._state()]
+        resets = {i: self._resets(i) | (self._clocked_by(self.domain(i)[0])[1]
+                                        if "CLK" in self.pins[i] else set()) for i in state}
+        found = []
+        for (net, own), flops in readers.items():
+            if isinstance(net, str) or not self._is_divided(net):
+                continue
+            nets, above = self._clocked_by(net)
+            if len(own) > 1 or above - own or any(b in self.driver or b in nets for b, _ in own):
+                found += flops
+                continue
+            other = [i for i in state if resets[i] - own]
+            start = [b for i in other for b in self.outputs(i)] + list(nets)
+            written = {self.memory(i) for i in other if self.kinds[i].startswith("$memwr")}
+            start += [b for i, k in enumerate(self.kinds) if k.startswith("$memrd")
+                      and self.memory(i) in written for b in self.outputs(i)]
+            moving = self.spread(start, True)
+            found += [i for i in flops if any(b in moving for b in self.data(i))]
+        return found
+
     # --- loads, memories, comparisons ----------------------------------------
     def transparent(self) -> list[int]:
         """Flops with an asynchronous load of something that can change, or with
@@ -535,6 +599,11 @@ def problem(mod: rtlil.Module, known: dict[str, str]) -> str:
     if late:
         return (f"the clock of {names(late)} is made by a register, or is also used as data: "
                 "simulation samples the new value, the netlist the old one")
+    mixed = net.mixed_resets()
+    if mixed:
+        return (f"the clock of {names(mixed)} is made by a register, and an asynchronous reset or "
+                "the original clock can change what it samples: simulation may sample another value "
+                "than the netlist; compared is only one reset for all, straight from an input")
     loads = net.transparent()
     if loads:
         return (f"an asynchronous load of {names(loads)} (from a signal, or a set and a reset "

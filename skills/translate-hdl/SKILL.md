@@ -57,7 +57,8 @@ Triggers: *"translate/port/convert this VHDL to Verilog"* (or the reverse),
 async resets become solver inputs, so a register on the wrong clock, edge or
 reset domain is a divergence. `global` (one implicit clock, `async2sync`) is
 cheaper but does not check clock assignment, and its verdicts say so. A clock made
-by logic is compared only if it is divided or safely gated, else L2 SKIPs. Needs a
+by logic is compared only if it is divided or safely gated, and a divided one only with
+no asynchronous reset or a single one from an input, else L2 SKIPs. Needs a
 Yosys with `rename -unescape` (0.63 tested); without it L2 SKIPs. SystemVerilog
 needs a newer one (0.72 tested): 0.63 misreads some of it, so it SKIPs.
 

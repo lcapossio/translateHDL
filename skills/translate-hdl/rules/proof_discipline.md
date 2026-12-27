@@ -19,18 +19,25 @@ divergence into a silent one. Identify and match across sides:
   that edge: a register clocked by another register (a divider, a strobe) that samples
   signals of the original clock, or a clock also used as data. L2 and L2b SKIP such a
   design. Use an enable instead, or prove the parts on each clock on their own.
-  Compared are: an input clock, also inverted; a register as the clock (a divider, a
-  ripple counter); and a clock gated by an AND or OR whose enable changes while the clock
-  is held (set at the other edge, or through a latch). Any other clock made by logic
-  SKIPs, with "is made by logic": simulation may see an edge there that the netlist
+- **Asynchronous resets with a divided clock**: a reset is a second moment at which a
+  register, or the divided clock itself, changes, and simulation then depends on what comes
+  first. So a register on a divided clock is compared only if it, all that it samples, and
+  all that makes its clock have no asynchronous reset, or one and the same: an input
+  (inverted or not) that resets this register too. Else L2 SKIPs ("can change what it
+  samples"), also for correct designs: a reset that goes through a synchronizer first, or a
+  register without a reset behind a divider that has one. The same goes for a register that
+  samples the original clock. A synchronous reset is fine.
+- **Clocks that are compared**: an input clock, also inverted; a register as the clock (a
+  divider, a ripple counter); and a clock gated by an AND or OR whose enable changes while
+  the clock is held (set at the other edge, or through a latch). Any other clock made by
+  logic SKIPs, with "is made by logic": simulation may see an edge there that the netlist
   lacks, or the reverse. Some of those are correct designs, such as a clock multiplexer or
   a divider with a bypass. So does an asynchronous reset made from a register that changes
-  at an edge of a signal in that same logic.
-- **Inputs at a clock edge**: an input is taken not to change in the very instant of a
-  clock edge, and an input that gates a clock to change only while the clock is held.
-  A divided clock comes a little after the original one, so a reset that starts right at
-  that edge can clear a register before the divided clock reads it. The netlist reads the
-  old value there, and L2 does not report this. State it if your design has such clocks.
+  at an edge of a signal in that same logic, from one that another register resets, or from
+  registers on different clocks if one of these is divided.
+- **Inputs at a clock edge**: an input, a reset included, is taken not to change in the
+  very instant of a clock edge, and an input that gates a clock to change only while the
+  clock is held.
   In VHDL, `clk2 <= clk;` delays the clock by a delta cycle; that is **not** modelled.
 - **Asynchronous loads**: a register that loads a changing value in its reset branch, or
   has both a set and a reset, SKIPs. The netlist follows the value while the reset is
