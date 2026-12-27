@@ -169,6 +169,12 @@ def _base(expr) -> dict | None:
         "NamedValue", "HierarchicalValue") else None
 
 
+def _whole_signal(expr) -> int | None:
+    """The signal this expression is, if it is one."""
+    return _addr(expr.get("symbol")) if isinstance(expr, dict) \
+        and expr.get("kind") == "NamedValue" else None
+
+
 def _split_target(expr) -> tuple[list[tuple[int, bool]], list]:
     """(signals written, each with whether it is written whole; expressions read)."""
     if isinstance(expr, dict) and expr.get("kind") == "Concatenation":
@@ -400,14 +406,16 @@ class CombBlock:
 
 
 @dataclass
-class ClockedWrites:
-    """What the clocked blocks set (see races). Signals are known by address."""
+class Writes:
+    """What the blocks set (see races). Signals are known by address."""
 
     paths: dict[str, set[int]] = field(default_factory=dict)    # u.g.q, without indexes
     exact: dict[str, set[int]] = field(default_factory=dict)    # u.g[2].q
     names: dict[str, set[int]] = field(default_factory=dict)
-    blocks: dict[int, set[int]] = field(default_factory=dict)   # signal -> blocks that set it
-    at_once: set[int] = field(default_factory=set)              # set with `=`
+    # signal -> clocked blocks that set it -> the bits, if known
+    blocks: dict[int, dict[int, set[int] | None]] = field(default_factory=dict)
+    at_once: set[int] = field(default_factory=set)              # set with `=` by one of these
+    bodies: list[list[tuple]] = field(default_factory=list)     # of all blocks, see races.Statement
 
 
 class _Checker:
@@ -906,8 +914,8 @@ class _Checker:
                 out.append(CombBlock(frozenset(names), frozenset(names - late)))
         return out
 
-    def clocked_writes(self, root) -> ClockedWrites:
-        out, automatic = ClockedWrites(), set()
+    def block_writes(self, root) -> Writes:
+        out, automatic = Writes(), set()
 
         def name(node, path: tuple[str, ...]) -> None:
             if isinstance(node, list):
@@ -939,17 +947,78 @@ class _Checker:
         for at, node in enumerate(_nodes(root)):
             body = node.get("body")
             if node.get("kind") != "ProceduralBlock" or not isinstance(body, dict) \
-                    or not any(n.get("edge") in ("PosEdge", "NegEdge", "BothEdges")
-                               for n in _nodes(body.get("timing"))):
+                    or node.get("procedureKind") in ("Initial", "Final"):
                 continue
+            out.bodies.append(self.statements(body))
+            if not any(n.get("edge") in ("PosEdge", "NegEdge", "BothEdges")
+                       for n in _nodes(body.get("timing"))):
+                continue
+            bits = self._bits_set(body)
             for ref, what in self._in_order(body):
                 addr = self.same.get(ref, ref)
                 if what.startswith("set"):
-                    out.blocks.setdefault(addr, set()).add(at)
+                    out.blocks.setdefault(addr, {})[at] = bits.get(ref)
                     if what == "set":
                         out.at_once.add(addr)
         out.at_once -= automatic
         return out
+
+    def _bits_set(self, body) -> dict[int, set[int] | None]:
+        """Signal -> the bits this code sets by constant index; None if others too."""
+        out: dict[int, set[int] | None] = dict.fromkeys(self.outside(body, _written))
+        for n in _nodes(self._with_locals(body)):
+            if n.get("kind") != "Assignment" and n.get("op") not in _INCREMENTS:
+                continue
+            target = n.get("left", n.get("operand"))
+            bits, base = None, target.get("value") if isinstance(target, dict) else None
+            if isinstance(base, dict) and base.get("kind") == "NamedValue" and re.fullmatch(
+                    r"(?:logic|reg|bit)(?: signed)?\[\d+:0\]", str(base.get("type"))):
+                ends = [target.get(k, {}).get("constant") for k in (
+                    ("selector",) if target["kind"] == "ElementSelect" else ("left", "right"))]
+                ends = [_literal(e) for e in ends]
+                if all(isinstance(e, int) for e in ends) and \
+                        target.get("selectionKind", "Simple") == "Simple":
+                    bits = set(range(ends[-1], ends[0] + 1))
+            for addr, _ in _split_target(target)[0]:
+                old = out.get(addr, set())
+                out[addr] = None if None in (bits, old) else bits | old
+        return out
+
+    def statements(self, node, seen: frozenset = frozenset()) -> list[tuple]:
+        """What this code sets, by name, as a list of races.Statement."""
+        def run(part) -> list[tuple]:
+            return self.statements(part, seen)
+
+        if isinstance(node, list):
+            return [s for val in node for s in run(val)]
+        if not isinstance(node, dict):
+            return []
+        kind = node.get("kind")
+        if kind == "Conditional":
+            return [*run(node.get("conditions")),
+                    ("either", [run(node.get("ifTrue")), run(node.get("ifFalse"))])]
+        if kind == "Case":
+            arms = [run(i.get("stmt")) for i in node.get("items") or ()]
+            return [*run(node.get("expr")), ("either", [*arms, run(node.get("defaultCase"))])]
+        if kind == "Assignment" or (kind == "UnaryOp" and node.get("op") in _INCREMENTS):
+            target, value = node.get("left", node.get("operand")), node.get("right")
+            const = _literal(value.get("constant")) if isinstance(value, dict) else None
+            out = run(value)
+            for addr, whole in _split_target(target)[0]:
+                var = self.signals.get(self.same.get(addr, addr), {})
+                if var.get("lifetime") != "Automatic" and var and not (
+                        whole and _whole_signal(value) == addr):
+                    out.append(("set", var.get("name"), bool(const) if const in (0, 1) else None,
+                                not node.get("isNonBlocking")))
+            return out
+        if kind == "Call":
+            addr = _addr(node.get("subroutine"))
+            body = self.statements(self.subs[addr].get("body"), seen | {addr}) \
+                if addr in self.subs and addr not in seen else []
+            return body + run(node.get("arguments"))
+        out = run(list(node.values()))
+        return out + out if kind in ("ForLoop", "ForeachLoop", "WhileLoop", "RepeatLoop",
+                                     "DoWhileLoop") else out
 
     # --- walk ---------------------------------------------------------------
     def visit(self, node, clocked: bool = False) -> None:
@@ -1168,9 +1237,9 @@ def comb_blocks(root: dict) -> list[CombBlock]:
     return _Checker(root).comb_blocks(root)
 
 
-def clocked_writes(root: dict) -> ClockedWrites:
-    """What the clocked blocks of a design that `check` accepts set, and how."""
-    return _Checker(root).clocked_writes(root)
+def block_writes(root: dict) -> Writes:
+    """What the blocks of a design that `check` accepts set, and how."""
+    return _Checker(root).block_writes(root)
 
 
 # --- parameters ---------------------------------------------------------------

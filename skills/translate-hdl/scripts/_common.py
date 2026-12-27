@@ -47,6 +47,10 @@ _TOOL_ENV = {
 }
 
 
+# An `else if` chain is as deep in a parsed design as it is long.
+sys.setrecursionlimit(max(sys.getrecursionlimit(), 50_000))
+
+
 def tool(name: str) -> str:
     return os.environ.get(_TOOL_ENV.get(name, ""), "") or name
 
@@ -265,12 +269,22 @@ def resolve_include_dirs(root: Path, side: dict) -> list[str]:
     return out
 
 
+FORMAL_MODULE_KEYS = {"name", "description", "golden_top", "candidate_top", "wrapper",
+                      "param_sets", "configs"}
+
+
 def formal_configs(mod: dict) -> list[tuple[dict, dict]]:
     """The golden and candidate parameters of each proof of a `formal` module.
 
     `configs: [{W: 8}]`, without the sides, would prove the defaults and pass
     for a proof of W=8.
     """
+    if "configs" in mod and "param_sets" in mod:
+        raise ValueError(f"module '{mod.get('name')}': `configs` and `param_sets` exclude each "
+                         "other (`param_sets` sets both sides)")
+    if wrong := sorted(map(str, set(mod) - FORMAL_MODULE_KEYS)):
+        raise ValueError(f"module '{mod.get('name')}': unknown key '{wrong[0]}' "
+                         f"(known: {', '.join(sorted(FORMAL_MODULE_KEYS))})")
     if not mod.get("configs"):
         return [(p, p) for p in (mod.get("param_sets") or [{}])]
     for config in mod["configs"]:

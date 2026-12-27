@@ -18,8 +18,17 @@ divergence into a silent one. Identify and match across sides:
   just before its clock edge. Simulation does not, if the data changes together with
   that edge: a register clocked by another register (a divider, a strobe) that samples
   signals of the original clock, or a clock also used as data. L2 and L2b SKIP such a
-  design. Ripple counters, clock gates (latch and AND) and separate input clocks are
-  compared. Use an enable instead, or prove the parts on each clock on their own.
+  design. Use an enable instead, or prove the parts on each clock on their own.
+  Compared are: an input clock, also inverted; a register as the clock (a divider, a
+  ripple counter); and a clock gated by an AND or OR whose enable changes while the clock
+  is held (set at the other edge, or through a latch). Any other clock made by logic
+  SKIPs, with "is made by logic from": simulation may see an edge there that the netlist
+  lacks, or the reverse. Some of those are correct designs, such as a clock multiplexer or
+  a divider with a bypass. So does an asynchronous reset made from a register that changes
+  at an edge of a signal in that same logic.
+- **Inputs at a clock edge**: an input that gates a clock is taken to change only while
+  the clock is held. With a divided clock, every input, a reset included, is taken not to
+  change in the very instant of its edge. State this if your design has such clocks.
   In VHDL, `clk2 <= clk;` delays the clock by a delta cycle; that is **not** modelled.
 - **Asynchronous loads**: a register that loads a changing value in its reset branch, or
   has both a set and a reset, SKIPs. The netlist follows the value while the reset is
@@ -79,11 +88,16 @@ divergence into a silent one. Identify and match across sides:
 - A comparison with a constant that holds `x` (`a == 4'b1x01`) SKIPs: it is x in
   simulation, and the solver would take the x for a 0.
 - A memory written on several clocks SKIPs: Yosys cannot build it.
-- A design that GHDL analyses but cannot synthesise SKIPs, and so does VHDL in a folder
-  with whitespace in its path below the manifest's: the GHDL plugin splits it.
-- L3b compares up to the last time that both waveforms have. If only one side changes in
-  that very instant, the signal SKIPs: a simulator that stops on an edge may not have
-  applied it. Set `end_ps` in the manifest to end before it.
+- A design that GHDL analyses but cannot synthesise SKIPs. That may be an error in the
+  design too, such as an index out of range or two drivers: L1 only analyses VHDL. A folder
+  with whitespace in its path below the manifest's SKIPs L2b for VHDL (the GHDL plugin
+  splits it) and L2 for SystemVerilog.
+- L3b compares from `start_ps` to `end_ps`. If a simulation stops before that, or the two
+  stop at different times and no `end_ps` is set, the window SKIPs. If one side changes in
+  the very instant where the other stops, the signal SKIPs too: a simulator that stops on an
+  edge may not have applied it. Set `end_ps` to end before it.
+- In L3b `z` is not `x`, a weak `H` or `L` is 1 or 0, and `U` agrees with `x` and `z`. Reals
+  are compared to 9 digits.
 - A Verilog memory that Yosys turns into registers (one with an async reset, for
   example) SKIPs if an index has more bits than it needs: Yosys cuts the index, so a
   write past the end would hit another word. Write `m[a[1:0]]` on a copy.
@@ -101,6 +115,11 @@ divergence into a silent one. Identify and match across sides:
   copy, or write it whole.
 - `x` in a Verilog `case` item SKIPs on Yosys 0.63, which takes it as a wildcard.
 - Some `for` loops in an `initial` SKIP on Yosys 0.63, which crashes reading them.
+- A memory that two clocked blocks write SKIPs, also with `<=`, if both may do so at the
+  same instant: nothing says which write is last. So does a clock or a reset that a block
+  gives two values in one run (`begin g = 0; if (en) g = clk; end`): simulation may see
+  both, the netlist has the last one only. A loop counter that several clocked blocks
+  share SKIPs as well: give each block its own.
 - A register written with `=` in one clocked block and read in another that may run at the
   same instant SKIPs, in Verilog and SystemVerilog, also if the value gets there through an
   `assign`, a port or a memory. It is a race: the reader sees the old value or the new one,
@@ -109,8 +128,7 @@ divergence into a silent one. Identify and match across sides:
   same clock, is no race. Different clocks count as able to change together, and so do a
   clock and an asynchronous reset: a reader on the opposite edge is only safe if it does
   not read the register while the reset that writes it is active.
-- The same goes for a register written with `=` that gates the clock of another block
-  (`clk & en`), unless it changes while the clock is held: on the other edge, or through a latch.
+  A latch reads when it opens, and is read like the register behind it while it is open.
 - A VHDL `shared variable` that one process sets and another uses SKIPs for the same reason
   (`--std=93`; later standards want a protected type). Use a signal. Only a single `if
   rising_edge(clk)` against a single `if falling_edge(clk)` of the same clock is accepted,

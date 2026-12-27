@@ -8,446 +8,360 @@ same clock edge then reads the old value or the new one, depending on which of
 the two a simulator runs first, and the language leaves that open. A netlist
 always has the old one, so a proof would cover one of the two behaviours.
 
-The parsed text says what each block writes with `=`, the flat netlist who
-reads it, also through an `assign` or a port. An event also tells a value: a
-block that runs at `posedge rst` sees a 1 there, so what it then does not read
-is no race.
+The source says what each block writes with `=`, the flat netlist after `proc`
+who reads it. For each two events that may come together, the names of what is
+written at the one are carried forward through the logic to the registers that
+load at the other. An event also tells a value: a block that runs at `posedge
+rst` sees a 1 there, so what it then does not read is no race.
+
+The same goes for a latch that opens at the reader's edge, for a memory that
+two blocks write, and for a clock that a block gives more than one value.
 """
 
 from __future__ import annotations
 
 import itertools
 import re
-from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass, field
+from collections import defaultdict
+from collections.abc import Callable, Hashable, Iterable, Iterator
+from dataclasses import dataclass
 
 import rtlil
 import sv_ast
 import sv_feedback
 import verilog_arrays
+from sim_check import LATCH, RESETS, Event, Netlist, Values, is_on
 
-Bit = tuple[str, int]                   # of a memory: ("memory NAME", 0)
-Event = tuple[Bit, "bool | None"]       # a signal and its edge; None: either
-Known = dict[Bit, bool]
+Bit = tuple[str, int]
+Owner = Hashable                        # the block that writes something; None: not known
 
-_EDGES = {"posedge": True, "negedge": False, "edge": None}
-_INVERTS = {"$not", "$_NOT_", "$logic_not"}
-_COPIES = {"$buf", "$pos", "$_BUF_"}
-_BITWISE = _INVERTS - {"$logic_not"} | _COPIES | {"$and", "$or", "$xor", "$xnor", "$mux", "$bwmux"}
-_OUTPUTS = ("Y", "Q", "DATA", "RD_DATA")
-_NOT_READ = {*_OUTPUTS, "CLK", "WR_CLK", "RD_CLK"}
-_MOST_LEAVES = 12                       # of a gated clock, to try every value
+
+@dataclass(frozen=True)
+class _Edge:
+    """An event of a block: the edge behind it, and what it tells."""
+
+    net: Bit | str
+    level: bool
+    known: frozenset[Event] = frozenset()
+
+    def excludes(self, other: _Edge) -> bool:
+        """Only opposite edges of one signal: two clocks, or a clock and a
+        reset, may well change together."""
+        return self.net == other.net and self.level != other.level
+
+
+# A statement: ("set", name, value, whether with `=`), or ("either", the lists of
+# statements of which one runs). A value is True, False or None: not known.
+Statement = tuple
+
+
+def passing_values(body: list[Statement], last: dict[str, set] | None = None,
+                   out: dict[str, set] | None = None) -> dict[str, set]:
+    """Name -> the values that a run of the body gives it and then replaces."""
+    last, out = {} if last is None else last, {} if out is None else out
+    for what, *rest in body:
+        if what == "set":
+            name, value, _ = rest
+            if name in last:
+                out.setdefault(name, set()).update(last[name])
+            last[name] = {value}
+        else:
+            ends = []
+            for arm in rest[0]:
+                ends.append({name: set(vals) for name, vals in last.items()})
+                passing_values(arm, ends[-1], out)
+            for name in set().union(*ends):
+                last[name] = set().union(*(e.get(name, ()) for e in ends))
+    return out
+
+
+def set_at_once(body: list[Statement]) -> set[str]:
+    """The names that the body sets with `=`."""
+    return {rest[0] for what, *rest in body if what == "set" and rest[2]}.union(
+        *(set_at_once(arm) for what, *rest in body if what == "either" for arm in rest[0]))
 
 
 @dataclass
-class _Block:
-    """A clocked block, or one register of it."""
+class Source:
+    """What the text of a design says about its blocks."""
 
-    place: str = ""                     # file:line.column of the block, if known
-    clocks: list[Event] = field(default_factory=list)   # and asynchronous resets
-    reads: set[Bit] = field(default_factory=set)
-    writes: set[Bit] = field(default_factory=set)
-    reset: Event | None = None          # of a register: while this holds,
-    loads: set[Bit] = field(default_factory=set)        # it reads only these
-    body: list | None = None            # of a process, with what else it reads
-    also: set[Bit] = field(default_factory=set)
+    owner: Callable[[str, int], Owner]      # which block writes a bit of a register
+    at_once: Callable[[str, int], bool]     # whether with `=`
+    passing: dict[str, set]                 # values a block replaces in the same run
+    writers: Callable[[str], int]           # how many blocks write a memory
+    late: Callable[[str, int], bool] | None = None  # whether the enable of a latch is a wire
 
 
-class _Netlist:
-    """What drives each bit of a flat netlist, back to its registers."""
-
-    def __init__(self, text: str):
+class _Races:
+    def __init__(self, netlist: str, source: Source | None = None):
         # Black boxes stay modules of their own.
-        self.mod = next(m for m in rtlil.modules(text) if m.top)
-        self.numbered = rtlil.names(text)
-        self.same: dict[Bit, tuple[Bit, bool]] = {}     # driver, and whether it inverts
-        self.inputs: dict[Bit, set[Bit]] = {}
-        self.made_in: dict[Bit, list] = {}              # bodies of processes
-        self.gates: dict[Bit, tuple[str, dict[str, list], int]] = {}    # kind, inputs, bit of it
-        self.updated: set[Bit] = set()                  # by a combinational process
-        self.latches: dict[Bit, Event] = {}             # when they are open
-        self.blocks: list[_Block] = []
-        for left, right in self.mod.connects:
-            self._copy(left, right)
-        for (kind, ports), params in zip(self.mod.cells, self.mod.params, strict=True):
-            self._cell(kind, ports, params)
-        for lines, place in zip(self.mod.processes, self.mod.places, strict=True):
-            self._process(lines, place)
+        mod = next(m for m in rtlil.modules(netlist) if m.top)
+        self.net, self.known, self.source = Netlist(mod), rtlil.names(netlist), source
+        self.named: dict[Bit, list[Bit]] = defaultdict(list)
+        for wire in mod.source:
+            for at in range(mod.widths[wire]):
+                self.named[self.net.root((wire, at))].append((wire, at))
+        self.memories: dict[str, list[int]] = defaultdict(list)     # name -> its read ports
+        for i, kind in enumerate(self.net.kinds):
+            if kind.startswith("$memrd"):
+                self.memories[self.net.memory(i)].append(i)
 
-    def _bits(self, sig: str) -> list[Bit]:
-        return [b for b in self.mod.bits(sig) if not isinstance(b, str)]
-
-    def _copy(self, left: str, right: str, inverts: bool = False) -> None:
-        for a, b in zip(reversed(self.mod.bits(left)), reversed(self.mod.bits(right)),
-                        strict=False):
-            if not isinstance(a, str) and not isinstance(b, str):
-                self.inputs.setdefault(a, set()).add(b)
-                self.same[a] = b, inverts
-
-    def _memory(self, name: str) -> Bit:
-        return "memory " + self.numbered.get(name, name).strip('"').replace("\\", ""), 0
-
-    def _cell(self, kind: str, ports: dict[str, str], params: dict[str, str]) -> None:
-        read = {b for port, sig in ports.items() if port not in _NOT_READ
-                for b in self._bits(sig)}
-        if "MEMID" in params:
-            memory = self._memory(params["MEMID"])
-            read.add(memory)
-            if "memwr" in kind:
-                self.blocks.append(_Block("", self._clock(ports["CLK"], params, "CLK_POLARITY"),
-                                          read - {memory}, {memory}))
-                return
-        elif "dff" in kind or kind == "$check":
-            clock = "TRG" if kind == "$check" else "CLK"
-            events = self._clock(ports.get(clock, ""), params, f"{clock}_POLARITY")
-            # A $check without a trigger is an `always @*`: it has no instant of its own.
-            if clock in ports and (events or kind != "$check"):
-                resets = {p: self._clock(ports[p], params, f"{p}_POLARITY")
-                          for p in ("ARST", "ALOAD", "SET", "CLR") if p in ports}
-                reset = [*resets.get("ARST", ()), *resets.get("ALOAD", ())]
-                self.blocks.append(_Block(
-                    "", events + [e for some in resets.values() for e in some], read,
-                    set(self._bits(ports.get("Q", ""))), reset[0] if reset else None,
-                    set(self._bits(ports.get("AD", "")))))
-            return
-        elif kind in _COPIES | _INVERTS and len(self.mod.bits(ports["Y"])) \
-                == len(self.mod.bits(ports["A"])):
-            self._copy(ports["Y"], ports["A"], kind in _INVERTS)
-            return
-        for port in _OUTPUTS:
-            wide = self.mod.bits(ports.get(port, ""))
-            args = {p: self.mod.bits(s) for p, s in ports.items() if p not in _OUTPUTS}
-            # Two signed operands are extended with their sign, which _gate does not do.
-            extends = len({len(args[p]) for p in "AB" if p in args}) > 1 and all(
-                params.get(f"{p}_SIGNED", "0")[-1] == "1" for p in "AB")
-            for at, bit in enumerate(reversed(wide)):
-                if isinstance(bit, str):
-                    continue
-                if kind == "$dlatch":
-                    self.latches[bit] = next(iter(self._clock(ports["EN"], params, "EN_POLARITY")),
-                                             (bit, None))
-                elif not extends:
-                    self.gates[bit] = kind, args, at
-            apart = kind in _BITWISE and all(
-                len(a) == len(wide) for p, a in args.items() if p != "S" or kind == "$bwmux")
-            for at, bit in enumerate(wide):
-                if not isinstance(bit, str):
-                    self.inputs.setdefault(bit, set()).update(
-                        read if not apart else
-                        {b for a in args.values() for b in (a if len(a) != len(wide) else [a[at]])
-                         if not isinstance(b, str)})
-
-    def _clock(self, sig: str, params: dict[str, str], polarity: str) -> list[Event]:
-        # Without the parameter, or with one per bit, it may be either edge.
-        rising = {"1'1": True, "1": True, "1'0": False, "0": False}.get(params.get(polarity, ""))
-        return [(b, rising) for b in self._bits(sig)]
-
-    def _process(self, lines: list[str], place: str) -> None:
-        body, at = sv_feedback.parse_process(lines)
-        block, latest = _Block(place, body=body), {}
-        sync = ""
-        for line in lines[at:]:
-            word, _, rest = line.strip().partition(" ")
-            if word == "sync":
-                sync, _, signal = rest.partition(" ")
-                if sync in _EDGES:
-                    block.clocks += [(b, _EDGES[sync]) for b in self._bits(signal)]
-            elif word == "memwr":
-                name, _, values = rest.partition(" ")
-                block.writes.add(self._memory(name))
-                block.also |= set(self._bits(values))
-            elif sync != "init" and (pair := rtlil.assignment(line)):
-                for a, b in zip(self.mod.bits(pair[0]), self.mod.bits(pair[1]), strict=False):
-                    if not isinstance(a, str):
-                        latest[a] = b
-        for line in lines[:at]:
-            if pair := rtlil.assignment(line):
-                for bit in self._bits(pair[0]):
-                    self.made_in.setdefault(bit, []).append(body)
-        if not block.clocks:
-            for a, b in latest.items():
-                if not isinstance(b, str):
-                    self.inputs.setdefault(a, set()).add(b)
-                    self.updated.add(a)
-            return
-        block.writes |= set(latest)
-        block.reads = self.reads_at(block, {})
-        self.blocks.append(block)
-
-    # --- what is read while some signals have a known value ---
-    def reads_at(self, block: _Block, known: Known) -> set[Bit]:
-        if block.reset and self.value(block.reset[0], known) == block.reset[1] is not None:
-            return block.loads
-        if block.body is None:
-            return block.reads
-        return self._body_reads(block.body, known) | block.also
-
-    def _body_reads(self, body: list, known: Known, kept: bool = False) -> set[Bit]:
-        """What the statements read that may run, with `kept` also the values
-        they only hand on."""
-        out: set[Bit] = set()
-        for target, value in body:
-            if isinstance(value, str):
-                out |= {b for a, b in zip(self.mod.bits(target), self.mod.bits(value), strict=False)
-                        if not isinstance(b, str) and (kept or not self._keeps(a, b))}
-                continue
-            arms, sure = self._arms(target, value, known)
-            if not sure:
-                out |= {b for sig in (target, *(p.replace(" , ", " ") for p, _ in value))
-                        for b in self._bits(sig)}
-            for arm in arms:
-                out |= self._body_reads(arm, known, kept)
-        return out
-
-    def _arms(self, signal: str, arms: list, known: Known) -> tuple[list[list], bool]:
-        """The statements a `switch` may run, and whether it is known to run these."""
-        have = [self.value(b, known) for b in self.mod.bits(signal)]
-        out: list[list] = []
-        for patterns, arm in arms:
-            hits = [self._matches(have, self.mod.bits(p)) for p in patterns.split(" , ")] \
-                if patterns else [True]
-            if any(h is not False for h in hits):
-                out.append(arm)
-            if True in hits:
-                return out, len(out) == 1
-        return out, not out
-
-    @staticmethod
-    def _matches(have: list, pattern: list) -> bool | None:
-        pairs = [(h, p) for h, p in zip(have, pattern, strict=False) if p != "-"]
-        if any(h is not None and p in ("0", "1") and h != (p == "1") for h, p in pairs):
-            return False
-        return True if all(h is not None and p in ("0", "1") for h, p in pairs) else None
-
-    def value(self, bit: Bit | str, known: Known, depth: int = 0) -> bool | None:
-        """What this bit is, if the known ones decide it."""
-        if isinstance(bit, str):
-            return {"0": False, "1": True}.get(bit)
-        if bit in known or not known or depth > 100:
-            return known.get(bit)
-        if bit in self.same:
-            source, inverts = self.same[bit]
-            val = self.value(source, known, depth + 1)
-            return val if val is None or not inverts else not val
-        if bit in self.gates:
-            return _gate(*self.gates[bit], lambda b: self.value(b, known, depth + 1))
-        bodies, plain = self.made_in.get(bit, ()), self.inputs.get(bit, ())
-        if len(bodies) == 1 and not plain:
-            return self._made(bodies[0], bit, known, depth + 1)
-        return self.value(next(iter(plain)), known, depth + 1) \
-            if len(plain) == 1 and not bodies and bit in self.updated else None
-
-    def _made(self, body: list, bit: Bit, known: Known, depth: int) -> bool | None:
-        """The value this body gives the bit."""
-        out = None
-        for target, value in body:
-            if isinstance(value, str):
-                for a, b in zip(self.mod.bits(target), self.mod.bits(value), strict=False):
-                    if a == bit:
-                        out = self.value(b, known, depth)
-            elif any(bit in self._bits(a) for _, arm in value for a, _ in _assigned(arm)):
-                arms, sure = self._arms(target, value, known)
-                if not sure:
-                    out = None
-                elif arms and any(bit in self._bits(a) for a, _ in _assigned(arms[0])):
-                    out = self._made(arms[0], bit, known, depth)
-        return out
-
-    def _keeps(self, target: Bit | str, value: Bit) -> bool:
-        """Whether this only hands on a value of the same register, as in
-        `$1\\q[3:0] = \\q`: that is how a block leaves q alone."""
-        def register(bit: Bit) -> Bit:
-            name = self.numbered.get(bit[0], bit[0])
-            temp = re.fullmatch(r"\$\d+(\\.*)\[\d+:(\d+)\]", name)
-            return (temp[1], int(temp[2]) + bit[1]) if temp else (name, bit[1])
-
-        return not isinstance(target, str) and register(target) == register(value)
-
-    def _drivers(self, bit: Bit, known: Known) -> set[Bit]:
-        out = set(self.inputs.get(bit, ()))
-        if known and bit in self.latches:
-            enable, opens = self.latches[bit]
-            if opens is not None and self.value(enable, known) == (not opens):
-                return set()
-        if known and self.gates.get(bit, ("",))[0] == "$mux":
-            _, ports, at = self.gates[bit]
-            chosen = self.value(ports["S"][-1], known)
-            if chosen is not None:
-                val = ports["B" if chosen else "A"][-1 - at]
-                return set() if isinstance(val, str) else {val}
-        for body in self.made_in.get(bit, ()):
-            values: list[str] = []
-            sv_feedback.values_of(self.mod, body, {bit}, values)
-            found = {b for sig in values for b in self._bits(sig)}
-            if known:
-                found &= self._body_reads(body, known, kept=True)
-            out |= found
-        return out
-
-    def cone(self, reads: Iterable[Bit], registers: set[Bit], known: Known) -> set[Bit]:
-        """All that these bits are computed from, back to the registers."""
-        seen, todo = set(), list(reads)
-        while todo:
-            bit = todo.pop()
-            if bit in seen or self.value(bit, known) is not None:
-                continue
-            seen.add(bit)
-            if bit not in registers:
-                todo += self._drivers(bit, known)
-        return seen
-
-    def stored(self, reads: Iterable[Bit], registers: set[Bit],
-               known: Known | None = None) -> set[Bit]:
-        """The registers and memories these bits are computed from."""
-        return self.cone(reads, registers, known or {}) & registers
-
-    def origin(self, clock: Event) -> Event:
-        bit, rising = clock
-        seen = set()
-        while bit in self.same and bit not in seen:
-            seen.add(bit)
-            bit, inverts = self.same[bit]
-            rising = rising if rising is None or not inverts else not rising
-        return bit, rising
-
-    def reads_when_written(self, writer: _Block, reader: _Block, bit: Bit,
-                           registers: set[Bit]) -> bool:
-        """Whether both may run at the same instant and the reader then reads
-        the bit. Only opposite edges of one signal exclude each other: two
-        clocks, or a clock and a reset, may well change together."""
-        for a, b in itertools.product(*(map(self.origin, x.clocks) for x in (writer, reader))):
-            if a[0] == b[0] and None not in (a[1], b[1]) and a[1] != b[1]:
-                continue
-            known = {bit: edge for bit, edge in (a, b) if edge is not None}
-            if a[0] == b[0] and None in (a[1], b[1]):
-                known = {}
-            if bit in self.stored(self.reads_at(reader, known), registers, known):
-                return True
-        return not (writer.clocks and reader.clocks)
-
-    def pulses(self, clock: Event, writer: _Block, mine: set[Bit], others: set[Bit],
-               registers: set[Bit]) -> bool:
-        """Whether a gated clock gives an edge or not, depending on what runs
-        first: this writer of the registers `mine`, or what else changes the
-        clock (its own event, which comes before it, or `others`)."""
-        cone = self.cone([clock[0]], registers, {})
-        leaves = {b for b in cone if b in registers or not self._drivers(b, {})}
-        mine = mine & leaves
-        for event, edge in map(self.origin, writer.clocks):
-            if edge is not None and not mine & self.stored([clock[0]], registers, {event: edge}):
-                continue
-            if event in cone - leaves:
-                return True             # it is computed itself: not worth following
-            movers = [(event, True)] if event in leaves else []
-            movers += [(b, False) for b in sorted(others & leaves - {event} - mine)]
-            static = sorted(leaves - mine)
-            if movers and len(static) + 2 * len(mine) > _MOST_LEAVES:
-                return True
-            for mover, first in movers:
-                for vals in itertools.product((False, True), repeat=len(static) + 2 * len(mine)):
-                    before = dict(zip(static, vals, strict=False))
-                    if first and edge is not None and before[mover] == edge:
-                        continue
-                    old, new = (dict(zip(sorted(mine), vals[len(static) + n * len(mine):],
-                                         strict=False)) for n in (0, 1))
-                    after = before | {mover: not before[mover]}
-                    at = [self.value(clock[0], when) for when in
-                          (before | old, after | old, before | new, after | new)]
-                    if None in at:
-                        return True
-                    fires = {_fires(steps, clock[1]) for steps in (
-                        (at[0], at[1], at[3]), (at[0], at[3]),
-                        *([] if first else [(at[0], at[2], at[3])]))}
-                    if len(fires) > 1:
-                        return True
-        return False
-
-    def name(self, bit: Bit) -> str:
+    def name(self, wire: str) -> str:
         """Name with its scopes, as in the source if it is from there."""
-        wire = bit[0]
-        return wire[7:] if wire.startswith("memory ") else self.mod.source.get(
-            wire, self.numbered.get(wire, wire).lstrip("\\")).replace(" ", ".")
+        return self.net.mod.source.get(
+            wire, self.known.get(wire, wire).lstrip("\\")).replace(" ", ".")
 
+    def written(self, i: int) -> list[Bit]:
+        """The bits that a register, a latch or a memory port changes."""
+        if self.net.kinds[i].startswith("$memwr"):
+            return [("memory " + self.net.memory(i), 0)]
+        return [b for b in self.net.mod.bits(self.net.mod.cells[i][1].get("Q", ""))
+                if not isinstance(b, str)]
 
-def _assigned(body: list) -> Iterator[tuple[str, str]]:
-    for target, value in body:
-        if isinstance(value, str):
-            yield target, value
-        else:
-            for _, arm in value:
-                yield from _assigned(arm)
+    def _in_source(self, bit: Bit) -> tuple[str, int]:
+        return self.name(bit[0].removeprefix("memory ")), bit[1]
 
+    # --- events ---------------------------------------------------------------
+    def edge(self, bit, level: bool) -> _Edge:
+        own = self.net.edge(bit, level)
+        behind = self.net.event(bit, level) or own
+        return _Edge(*behind, frozenset({own, behind}))
 
-def _fires(steps: tuple[bool, ...], edge: bool | None) -> bool:
-    return any(a != b and edge in (None, b) for a, b in itertools.pairwise(steps))
+    def _level(self, i: int, port: str) -> bool:
+        return is_on(self.net.mod.params[i].get(f"{port}_POLARITY", "1"))
 
+    def events(self, i: int) -> list[_Edge]:
+        """When a register, a memory port or an assertion runs."""
+        pins = self.net.pins[i]
+        if "TRG" in pins:
+            ways = self.net.mod.params[i].get("TRG_POLARITY", "")[-len(pins["TRG"]):]
+            return [self.edge(b, way == "1") for b, way in zip(pins["TRG"], ways, strict=False)]
+        return [self.edge(b, self._level(i, p)) for p in ("CLK", *RESETS) for b in pins.get(p, ())
+                if not isinstance(b, str)]
 
-def _gate(kind: str, ports: dict[str, list], at: int, value: Callable) -> bool | None:
-    """Bit `at` of a cell's output, if the known inputs decide it."""
-    def all_of(vals: list) -> bool | None:
-        return False if False in vals else None if None in vals else True
+    def reads(self, i: int, values: Values) -> list:
+        """What it reads, with these values, when it runs."""
+        pins, level = self.net.pins[i], self.net.level
+        if "TRG" in pins:
+            return [b for p in ("A", "EN", "ARGS") for b in pins.get(p, ())]
+        if LATCH.match(self.net.kinds[i]):
+            return [] if level(pins["EN"][0], values) == self._level(i, "EN") else pins["D"]
+        out = []
+        for port, loads in (("ARST", ()), ("ALOAD", pins.get("AD", ()))):
+            if port in pins:
+                active = level(pins[port][0], values)
+                if active == self._level(i, port):
+                    return list(loads)
+                if active is None:
+                    out += [*pins[port], *loads]
+        return out + [b for p in ("D", "EN", "SRST", "SET", "CLR", "ADDR", "DATA")
+                      for b in pins.get(p, ())]
 
-    def any_of(vals: list) -> bool | None:
-        return True if True in vals else None if None in vals else False
+    # --- who writes and who reads ------------------------------------------------
+    def writers(self) -> Iterator[tuple[_Edge, str, Owner, Bit]]:
+        """(event, name, block, bit) of all that changes at once at an event."""
+        net = self.net
+        for i in net.flops:
+            for bit in self.written(i):
+                place = self._in_source(bit)
+                if self.source.at_once(*place):
+                    for edge in self.events(i):
+                        yield edge, place[0], self.source.owner(*place), net.root(bit)
+        for i in self._latches():           # when it opens
+            for edge in self._turns(net.pins[i]["EN"][0], self._level(i, "EN")):
+                for bit in self.written(i):
+                    yield edge, self._in_source(bit)[0], None, net.root(bit)
 
-    def inverse(val: bool | None) -> bool | None:
-        return None if val is None else not val
+    def readers(self) -> Iterator[tuple[_Edge, Owner, int]]:
+        """(event, block, cell) of all that keeps what it reads at an event."""
+        net = self.net
+        for i in range(len(net.kinds)):
+            if i in net.flops or "TRG" in net.pins[i]:
+                owners = {self.source.owner(*self._in_source(b)) for b in self.written(i)}
+                for edge in self.events(i):
+                    yield edge, owners.pop() if len(owners) == 1 else None, i
+        # A latch keeps what it has when it closes. If its enable is the clock
+        # itself, that is before anything else can change.
+        for i in self._latches():
+            enable = net.pins[i]["EN"][0]
+            for bit in sorted(net.cone([enable], through_latches=False)):
+                if net.driver.get(bit) in net.flops:
+                    owner = self.source.owner(*self._in_source(self.named.get(bit, [bit])[0]))
+                    for edge in self.events(net.driver[bit]):
+                        yield edge, owner, i
+            if any(self.late(b) for b in self.written(i)):
+                for edge in self._turns(enable, not self._level(i, "EN")):
+                    yield edge, None, i
 
-    a, b = (ports.get(p, [])[::-1] for p in "AB")       # least significant first
-    if kind in ("$and", "$or", "$xor", "$mux"):
-        if at >= min(len(a), len(b)):
-            return None
-        one, two = value(a[at]), value(b[at])
-        if kind == "$mux":
-            chosen = value(ports["S"][-1])
-            return (two if chosen else one) if chosen is not None else one if one == two else None
-        return all_of([one, two]) if kind == "$and" else any_of([one, two]) if kind == "$or" \
-            else None if None in (one, two) else one != two
-    if kind not in ("$logic_not", "$logic_and", "$logic_or", "$reduce_and", "$reduce_or",
-                    "$reduce_bool", "$eq", "$eqx", "$ne", "$nex"):
-        return None
-    if at:
-        return False
-    one, two = [value(x) for x in a], [value(x) for x in b]
-    if kind in ("$eq", "$eqx", "$ne", "$nex"):
-        pairs = itertools.zip_longest(one, two, fillvalue=False)
-        equal = all_of([None if None in pair else pair[0] == pair[1] for pair in pairs])
-        return equal if kind in ("$eq", "$eqx") else inverse(equal)
-    if kind in ("$logic_and", "$logic_or"):
-        return (all_of if kind == "$logic_and" else any_of)([any_of(one), any_of(two)])
-    return all_of(one) if kind == "$reduce_and" else inverse(any_of(one)) \
-        if kind == "$logic_not" else any_of(one)
+    def _turns(self, signal: Bit, level: bool) -> Iterator[_Edge]:
+        """The edges of clocks and resets that may give this signal that level."""
+        net = self.net
+        for clock in sorted(net.cone([signal]) & net.clocks()):
+            for rising in (False, True):
+                before, after = (net.level(signal, net.settled({clock: at}))
+                                 for at in (not rising, rising))
+                if before != level and after in (level, None):
+                    yield self.edge(clock, rising)
 
+    def _latches(self) -> list[int]:
+        return [i for i, kind in enumerate(self.net.kinds) if LATCH.match(kind)
+                and not isinstance(self.net.pins[i]["EN"][0], str)]
 
-def _find(net: _Netlist, at_once: Callable[[_Block, Bit], bool],
-          together: Callable[[_Block, _Block, Bit], bool]) -> str:
-    """Name of a register that has a race, or "". `at_once`: whether this block
-    writes the bit with `=`; `together`: whether two blocks are really one."""
-    writers: dict[Bit, list[_Block]] = {}
-    for block in net.blocks:
-        for bit in block.writes:
-            writers.setdefault(bit, []).append(block)
-    risky = {bit: some for bit, blocks in writers.items()
-             if (some := [b for b in blocks if at_once(b, bit)])}
-    if not risky:
+    def late(self, latch: Bit) -> bool:
+        if self.source.late:
+            return self.source.late(*self._in_source(latch))
+        return self.over_a_wire(self.net.pins[self.net.driver[self.net.root(latch)]]["EN"])
+
+    def over_a_wire(self, enable: Iterable) -> bool:
+        """Whether something else than the block itself computes its enable."""
+        net = self.net
+
+        def computed(bit) -> bool:
+            i = net.driver.get(bit)
+            if i is None or i in net.flops or LATCH.match(net.kinds[i]):
+                return False
+            return net.kinds[i] != "$buf" or computed(net.pins[i]["A"][-1 - net.place[bit]])
+
+        return any(bit in self.named and computed(bit)
+                   for bit in net.cone(enable, through_latches=False))
+
+    # --- the check ---------------------------------------------------------------
+    def find(self) -> tuple[str, str]:
+        """(a register that has a race, one that a block keeps while another may
+        write it); "" if none."""
+        writers, readers = defaultdict(list), defaultdict(list)
+        kept = ""
+        for edge, *what in self.writers():
+            writers[edge].append(what)
+        for edge, *what in self.readers() if writers else ():
+            readers[edge].append(what)
+        for (one, written), (two, reading) in itertools.product(writers.items(), readers.items()):
+            if one.excludes(two):
+                continue
+            values = self.net.settled(dict(one.known | two.known))
+            blocks = {}                     # (name, block) -> its mark
+            marks: dict[Bit, int] = defaultdict(int)
+            for name, owner, bit in written:
+                marks[bit] |= 1 << blocks.setdefault((name, owner), len(blocks))
+            self._carry(marks, values)
+            for owner, i in reading:
+                seen = 0
+                for bit in self.reads(i, values):
+                    if not isinstance(bit, str) and bit not in values:
+                        seen |= marks.get(bit, 0)
+                for (name, writer), mark in blocks.items() if seen else ():
+                    if not seen >> mark & 1 or (owner is not None and writer == owner):
+                        continue
+                    if any(self._in_source(b)[0] == name for b in self.written(i)):
+                        kept = name     # it may only hold it
+                    else:
+                        return name, ""
+        return self._reset_pulse(writers), kept
+
+    def _carry(self, marks: dict[Bit, int], values: Values) -> None:
+        """Add to each bit the marks of all that it is computed from."""
+        net = self.net
+        todo: dict[int, None] = {}          # in order, each once
+
+        def changed(bit: Bit) -> None:
+            cells = self.memories[bit[0][7:]] if bit[0].startswith("memory ") else net.readers(bit)
+            todo.update(dict.fromkeys(cells))
+
+        for bit in list(marks):
+            changed(bit)
+        while todo:
+            i = next(iter(todo))
+            del todo[i]
+            if i in net.flops or net.kinds[i].startswith("$memwr"):
+                continue
+            stored = marks.get(("memory " + net.memory(i), 0), 0) \
+                if net.kinds[i].startswith("$memrd") else 0
+            words: dict[tuple, int] = {}    # many outputs may have the same sources
+            for bit in net.outputs(i):
+                if isinstance(bit, str) or bit in values:
+                    continue
+                sources = tuple(net.sources(i, bit, values))
+                if sources not in words:
+                    words[sources] = stored
+                    for b in sources:
+                        if not isinstance(b, str) and b not in values:
+                            words[sources] |= marks.get(b, 0)
+                if words[sources] & ~marks.get(bit, 0):
+                    marks[bit] |= words[sources]
+                    changed(bit)
+
+    def _resets(self) -> list[tuple[Bit, bool]]:
+        """The asynchronous resets, with their active level."""
+        net = self.net
+        return sorted({net.edge(b, self._level(i, p)) for i in net.flops for p in RESETS
+                       for b in net.pins[i].get(p, ()) if not isinstance(b, str)})
+
+    def _reset_pulse(self, writers: dict[_Edge, list]) -> str:
+        """A register that makes a reset together with something else that changes
+        at the same instant: in between, the reset may have another value."""
+        net = self.net
+        for reset, _ in self._resets():
+            if reset not in net.driver or not net.combinational(net.driver[reset]):
+                continue
+            for edge, written in writers.items():
+                cone = net.cone([reset], net.settled(dict(edge.known)))
+                others = {self.source.owner(*self._in_source(self.named.get(b, [b])[0]))
+                          for b in cone if net.driver.get(b) in net.flops}
+                for name, owner, bit in written:
+                    if bit in cone and (others != {owner} or edge.net in net.cone([reset])):
+                        return name
         return ""
-    registers = set(writers)
-    found = {net.name(bit) for reader in net.blocks
-             for bit in net.stored(reader.reads, registers) & set(risky)
-             for writer in risky[bit]
-             if writer is not reader and not together(writer, reader, bit)
-             and net.reads_when_written(writer, reader, bit, registers)}
-    # The clock of a block may depend on a register too.
-    events = {net.origin(c)[0] for b in net.blocks for c in b.clocks}
-    for clock in {net.origin(c) for b in net.blocks for c in b.clocks} - {
-            (bit, edge) for bit in registers for edge in _EDGES.values()}:
-        used = net.stored([clock[0]], registers) & set(risky)
-        for bit, writer in ((bit, w) for bit in used for w in risky[bit]):
-            mine = {b for b in used if any(
-                w is writer or together(w, writer, b) for w in risky[b])}
-            if net.pulses(clock, writer, mine | {bit}, (events | used) - mine, registers):
-                found.add(net.name(bit))
-    return min(found, default="")
+
+    def shared_memory(self) -> str:
+        """A memory that several blocks write, perhaps in the same word."""
+        for memory, ports in self.net.writes.items():
+            if len(ports) > 1 and self.source.writers(self.name(memory)) > 1:
+                for one, two in itertools.combinations(ports, 2):
+                    words = [reversed(self.net.pins[i]["ADDR"]) for i in (one, two)]
+                    if not any({a, b} == {"0", "1"} for a, b in zip(*words, strict=False)):
+                        return self.name(memory)
+        return ""
+
+    def pulsing_clock(self) -> str:
+        """A clock or reset to which a block may give several values in one run."""
+        net = self.net
+        for i, pins in enumerate(net.pins):
+            for port in ("CLK", "TRG") if i in net.flops or "TRG" in pins else ():
+                for bit in pins.get(port, ()):
+                    # A gate's enable may do so: the clock is held then.
+                    for on_way in sorted((net.behind(bit, True) or ((), ()))[1], key=str):
+                        for wire, _ in self.named.get(on_way, ()):
+                            if _plain(self.name(wire)) in self.source.passing:
+                                return self.name(wire)
+        for reset, active in self._resets():
+            for bit in sorted(net.cone([reset], through_latches=False)):
+                for wire, _ in self.named.get(bit, ()):
+                    for value in self.source.passing.get(_plain(self.name(wire)), ()):
+                        # No harm if the other value is the one that resets.
+                        if value is None or net.mod.widths[wire] > 1 or net.level(
+                                reset, net.settled({bit: not value})) != active:
+                            return self.name(wire)
+        return ""
+
+
+def _check(netlist: str, source: Source) -> str:
+    """Why this netlist (flat, after `proc`) is only one of several meanings, or ""."""
+    races = _Races(netlist, source)
+    register, kept = races.find()
+    if register:
+        return (f"one meaning for '{register}': a block writes it with `=` and another reads it at "
+                "the same clock edge, so that one may see the old value or the new one (write it "
+                "with `<=`")
+    if kept:
+        return (f"one meaning for '{kept}': several clocked blocks write it (give each of them a "
+                "variable of its own")
+    if memory := races.shared_memory():
+        return (f"one meaning for '{memory}': two blocks write this memory at the same clock edge, "
+                "and nothing says which of them is last (write it in one block")
+    if clock := races.pulsing_clock():
+        return (f"one meaning for '{clock}': a block may give this clock or reset two values in one "
+                "run, and simulation takes the first for an edge (give it one value")
+    return ""
 
 
 # --- Verilog ------------------------------------------------------------------
@@ -457,99 +371,180 @@ def _plain(name: str) -> str:
         .rpartition(".")[2]
 
 
-def _under(node, kinds: set[str]):
-    for child in node.children:
+def _under(node, kinds: set[str]) -> Iterator:
+    todo = [*reversed(node.children)]
+    while todo:
+        child = todo.pop()
         if child.kind in kinds:
             yield child
-        yield from _under(child, kinds)
+        todo += reversed(child.children)
 
 
 def _targets(node):
     """The names an assignment writes; not those in an index. `s.p` may be a
     field of s or a register p of the block s."""
     if node.kind == "AST_IDENTIFIER":
-        yield _plain(node.name)
-        yield from (_plain(part) for part in node.name.split(".")[:-1])
+        yield node.name.lstrip("\\")
+        yield from (part for part in node.name.lstrip("\\").split(".")[:-1])
     else:
         for child in node.children:
             yield from _targets(child)
 
 
-def verilog_writes(parsed: str) -> dict[str, set[str]]:
-    """Place of each clocked block -> what it writes with `=`, from a
-    `read_verilog -dump_ast1` output."""
-    trees = verilog_arrays.parse_tree(parsed)
+class _Text:
+    """The statements of the blocks in a `read_verilog -dump_ast1` output."""
 
-    # Which subroutine is called is not worth finding out: any of that name.
-    bodies = [s for t in trees for s in _under(t, {"AST_TASK", "AST_FUNCTION"})]
-    returned: dict[str, set[int]] = {}
-    for sub in bodies:
-        places = [c.rest for c in sub.children if c.kind == "AST_WIRE" and " port=" in c.rest]
-        returned.setdefault(_plain(sub.name), set()).update(
-            at for at, rest in enumerate(places) if re.search(r" output\b", rest))
+    def __init__(self, parsed: str):
+        self.trees = verilog_arrays.parse_tree(parsed)
+        # Which subroutine is called is not worth finding out: any of that name.
+        self.subs: dict[str, list] = defaultdict(list)
+        for sub in (s for t in self.trees for s in _under(t, {"AST_TASK", "AST_FUNCTION"})):
+            self.subs[_plain(sub.name)].append(sub)
+        self.bodies: dict[str, list[Statement]] = {}
 
-    def writes(node) -> set[str]:
-        out = {n for a in _under(node, {"AST_ASSIGN_EQ"}) for n in _targets(a.children[0])}
-        for call in _under(node, {"AST_TCALL", "AST_FCALL"}):
-            if not call.name.startswith("\\$"):
-                into = returned.get(_plain(call.name))
-                out |= {n for at, arg in enumerate(call.children) if into is None or at in into
-                        for n in _targets(arg)}
+    def statements(self, node, local: frozenset[str] = frozenset()) -> list[Statement]:
+        """`local`: the variables of the subroutine or block around the node."""
+        kind = node.kind
+        if kind in ("AST_WIRE", "AST_MEMORY"):
+            return []
+        local |= {w.name.lstrip("\\") for w in node.children if w.kind in ("AST_WIRE", "AST_MEMORY")}
+        if kind in ("AST_ASSIGN_EQ", "AST_ASSIGN_LE"):
+            target, value = node.children[:2]
+            if target.kind == value.kind == "AST_IDENTIFIER" and target.name == value.name:
+                return self.statements(value, local)
+            return self.statements(value, local) + self._sets(
+                target, _constant(value), kind == "AST_ASSIGN_EQ", local)
+        if kind == "AST_CASE":
+            arms = [self.statements(arm, local) for arm in node.children[1:]]
+            if not any(c.kind == "AST_DEFAULT" for arm in node.children for c in arm.children):
+                arms.append([])
+            return [*self.statements(node.children[0], local), ("either", arms)]
+        out = [s for child in node.children for s in self.statements(child, local)]
+        if kind in ("AST_FOR", "AST_WHILE", "AST_REPEAT"):
+            return out + out
+        if kind in ("AST_TCALL", "AST_FCALL") and not node.name.startswith("\\$"):
+            name = _plain(node.name)
+            out += self.body(name)
+            into = {at for sub in self.subs[name] for at, port in enumerate(
+                c for c in sub.children if c.kind == "AST_WIRE" and " port=" in c.rest)
+                if re.search(r" output\b", port.rest)}
+            for at, arg in enumerate(node.children):
+                if at in into or not self.subs[name]:
+                    out += self._sets(arg, None, True, local)
         return out
 
-    # A variable of the subroutine may have the name of a register.
-    subs = {n for s in bodies
-            for n in writes(s) - {_plain(w.name) for w in _under(s, {"AST_WIRE"})}}
-    out: dict[str, set[str]] = {}
-    for block in (b for t in trees for b in _under(t, {"AST_ALWAYS"})):
-        if any(c.kind in ("AST_POSEDGE", "AST_NEGEDGE") for c in block.children):
-            calls = any(not c.name.startswith("\\$") for c in _under(block, {"AST_TCALL", "AST_FCALL"}))
-            out.setdefault(block.span, set()).update(writes(block), subs if calls else ())
-    return out
+    @staticmethod
+    def _sets(target, value, at_once: bool, local: frozenset[str]) -> list[Statement]:
+        return [("set", _plain(n), value, at_once) for n in dict.fromkeys(_targets(target))
+                if n not in local]
+
+    def body(self, name: str) -> list[Statement]:
+        """What a call of this subroutine sets outside it."""
+        if name not in self.bodies:
+            self.bodies[name] = []          # it may call itself
+            self.bodies[name] = [s for sub in self.subs[name] for s in self.statements(
+                sub, frozenset({sub.name.lstrip("\\")}))]
+        return self.bodies[name]
+
+    def blocks(self) -> Iterator[tuple[str, bool, list[Statement]]]:
+        """(place, whether it is clocked, statements) of each `always`."""
+        for block in (b for t in self.trees for b in _under(t, {"AST_ALWAYS"})):
+            clocked = any(c.kind in ("AST_POSEDGE", "AST_NEGEDGE") for c in block.children)
+            yield block.span, clocked, self.statements(block)
 
 
-def in_verilog(netlist: str, writes: dict[str, set[str]]) -> str:
-    """Name of a register that has a race, or "". `netlist`: flat, before `proc`."""
-    net, anywhere = _Netlist(netlist), set().union(*writes.values())
+def _constant(node) -> bool | None:
+    bits = re.search(r"\bbits='0*([01]?)'", node.rest) if node.kind == "AST_CONSTANT" else None
+    return bits and bits[1] == "1"
 
-    def at_once(block: _Block, bit: Bit) -> bool:
-        return _plain(net.name(bit)) in writes.get(block.place, anywhere)
 
-    return _find(net, at_once, lambda *_: False)
+def in_verilog(before: str, after: str, parsed: str) -> str:
+    """Why this design has several meanings, or "". The netlist is flat, `before`
+    and `after` `proc`; `parsed`: a `read_verilog -dump_ast1` output."""
+    text = _Text(parsed)
+    at_once: dict[str, set[str]] = defaultdict(set)     # place of a block -> names
+    passing: dict[str, set] = defaultdict(set)
+    for place, clocked, body in text.blocks():
+        if clocked:
+            at_once[place] |= set_at_once(body)
+        for name, values in passing_values(body).items():
+            passing[name] |= values
+    anywhere = set().union(*at_once.values())
+
+    # Only the netlist before `proc` still has the blocks.
+    flat = _Races(before)
+    owners: dict[tuple[str, int], set[int]] = defaultdict(set)
+    places, late = [], set()
+    for n, lines in enumerate(flat.net.mod.processes):
+        body, at = sv_feedback.parse_process(lines)
+        clocked = any(re.match(r" *sync (?:posedge|negedge|edge) ", line) for line in lines)
+        places.append(flat.net.mod.places[n])
+        written = set()
+        for line in lines[at:]:
+            if line.split()[:1] == ["memwr"]:
+                written.add((line.split()[1], 0))
+            elif pair := rtlil.assignment(line):
+                written |= {b for b in flat.net.mod.bits(pair[0]) if not isinstance(b, str)}
+        named = {(flat.name(wire), at) for wire, at in written}
+        if clocked:
+            for bit in named:
+                owners[bit].add(n)
+        elif flat.over_a_wire({flat.net.root(b) for sig in _switches(body)
+                               for b in flat.net.mod.bits(sig)}):
+            late |= named
+
+    def set_with_equals(name: str, at: int) -> bool:
+        blocks = owners.get((name, at)) or ()
+        return any(_plain(name) in at_once.get(places[n], anywhere) for n in blocks) \
+            if blocks else _plain(name) in anywhere
+
+    return _check(after, Source(
+        owner=lambda *bit: next(iter(owners[bit])) if len(owners.get(bit, ())) == 1 else None,
+        at_once=set_with_equals, passing=passing,
+        writers=lambda name: len(owners.get((name, 0), ())),
+        late=lambda *bit: bit in late))
+
+
+def _switches(body: list) -> Iterator[str]:
+    """The signals a process decides on."""
+    for target, value in body:
+        if not isinstance(value, str):
+            yield target
+            for _, arm in value:
+                yield from _switches(arm)
 
 
 # --- SystemVerilog ------------------------------------------------------------
-def in_systemverilog(netlist: str, writes: sv_ast.ClockedWrites) -> str:
-    """Name of a register that has a race, or "". `netlist`: flat, after `proc`.
-
-    It has one cell per register here, so two of them may be of one block.
-    """
-    net = _Netlist(netlist)
+def in_systemverilog(netlist: str, writes: sv_ast.Writes) -> str:
+    """Why this design (flat, after `proc`) has several meanings, or ""."""
 
     def signals(name: str) -> set[int]:
+        # A register of an array of instances is not in the front end's list.
         path = sv_ast.without_indexes(name)
-        return writes.paths.get(path) or writes.names.get(path.rpartition(".")[2], set())
+        return writes.exact.get(name) or writes.exact.get(re.sub(r"(?:\[[^\]]*\])+$", "", name)) \
+            or writes.paths.get(path) or writes.names.get(path.rpartition(".")[2], set())
 
-    def at_once(_block: _Block, bit: Bit) -> bool:
-        found = signals(net.name(bit))
-        return not found or bool(found & writes.at_once)    # not known: it may be
+    def blocks(name: str, at: int) -> list[set[int]]:
+        """Of each signal it may be, the blocks that write this bit."""
+        return [{block for block, bits in writes.blocks.get(s, {}).items()
+                 if bits is None or at in bits} for s in signals(name)]
 
-    def blocks(name: str) -> set[int]:
-        """The blocks that write it; several only for elements of an array of
-        instances, whose names in the netlist the front end's list lacks."""
-        by = [writes.blocks.get(s, set())
-              for s in writes.exact.get(re.sub(r"(?:\[[^\]]*\])+$", "", name)) or signals(name)]
-        # Several blocks may write parts of one signal.
-        return set().union(*by) if all(len(b) == 1 for b in by) else set()
+    def owner(name: str, at: int) -> Owner:
+        by = blocks(name, at)
+        if not by or any(len(b) != 1 for b in by):
+            return None
+        return frozenset().union(*by), "" if len(by) == 1 else name.rpartition(".")[0]
 
-    def together(_writer: _Block, reader: _Block, bit: Bit) -> bool:
-        if bit in reader.writes:
-            return True                     # it keeps its value
-        one = net.name(bit)
-        mine = blocks(one)
-        return bool(mine) and all(
-            blocks(other) == mine and (
-                len(mine) == 1 or one.rpartition(".")[0] == other.rpartition(".")[0])
-            for other in {net.name(b) for b in reader.writes} or {""})
+    def at_once(name: str, _at: int) -> bool:
+        found = signals(name)
+        if not found:       # not known: it may be, but for a register that $past makes
+            return not name.rpartition(".")[2].startswith("$$past$")
+        return bool(found & writes.at_once)
 
-    return _find(net, at_once, together)
+    passing: dict[str, set] = defaultdict(set)
+    for body in writes.bodies:
+        for name, values in passing_values(body).items():
+            passing[name] |= values
+    return _check(netlist, Source(
+        owner=owner, at_once=at_once, passing=passing,
+        writers=lambda name: max((len(writes.blocks.get(s, ())) for s in signals(name)), default=0)))

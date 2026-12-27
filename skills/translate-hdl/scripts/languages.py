@@ -329,27 +329,9 @@ _ARRAY_INDEX = {
 _INTO_INSTANCE = re.compile(r"Warning: Identifier `\\([^\s']*\.[^\s']*)' is implicitly declared")
 
 
-def _refuse_race(signal: str) -> None:
-    if signal:
-        raise ToolMissing([f"one meaning for '{signal}': a clocked block writes it with `=` and "
-                           "another reads it at the same clock edge, so that one may see the old "
-                           "value or the new one (write it with `<=`; see "
-                           "rules/proof_discipline.md)"])
-
-
-def _verilog_race(root: Path, cmds: list[str], top: str, parsed: str, scratch: Path) -> str:
-    writes = races.verilog_writes(parsed)
-    if not any(writes.values()):
-        return ""
-    scratch.unlink(missing_ok=True)
-    rel = yosys_path(os.path.relpath(scratch, root))
-    _, out = run_output([tool("yosys"), "-"], root, input_text="\n".join(
-        [*cmds, *netlist_check.FLATTEN_ALL, "flatten", f"write_rtlil {rel}"]) + "\n")
-    if not scratch.exists():
-        why = re.search(r"(?m)^ERROR: .*", out)
-        raise ToolMissing([f"a Yosys that can build '{top}': "
-                           f"{why.group(0) if why else out[-300:]}"])
-    return races.in_verilog(scratch.read_text(encoding="utf-8", errors="surrogateescape"), writes)
+def _refuse_race(why: str) -> None:
+    if why:
+        raise ToolMissing([f"{why}; see rules/proof_discipline.md)"])
 
 
 def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | None) -> list[str]:
@@ -361,17 +343,20 @@ def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | No
     x when the netlist appears, so that design is refused. Also checks the
     latches (see _check_latches) and where arrays and slices are written.
     """
-    names = [Path(workdir or root) / f"_v_{kind}_{top}.il" for kind in ("netlist", "reachable")]
+    names = [Path(workdir or root) / f"_v_{kind}_{top}.il"
+             for kind in ("netlist", "reachable", "blocks", "flat")]
     for f in names:
         f.unlink(missing_ok=True)       # never a previous configuration's
-    rel, reach = (yosys_path(os.path.relpath(f, root)) for f in names)
+    rel, reach, blocks, flat = (yosys_path(os.path.relpath(f, root)) for f in names)
     refused, parsed = None, ""
     # The parsed text: what the netlist no longer says about an index.
     cmds_seen = [cmds[0].replace("read_verilog", "read_verilog -dump_ast1", 1), *cmds[1:]]
     try:
-        # proc_rmdead drops a default that no value can reach.
+        # proc_rmdead drops a default that no value can reach. The last two are for races.
         parsed = _check_latches(root, [*cmds_seen, f"write_rtlil {rel}", "proc_rmdead",
-                                       f"write_rtlil {reach}"], top)
+                                       f"write_rtlil {reach}"], top, "design -reset", *cmds,
+                                *netlist_check.FLATTEN_ALL, "flatten", f"write_rtlil {blocks}",
+                                "proc", f"write_rtlil {flat}")
     except ToolMissing as exc:
         refused = exc                   # it may stand only with the attributes
         _, parsed = run_output([tool("yosys"), "-"], root,
@@ -383,8 +368,8 @@ def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | No
         raise ToolMissing([f"a Yosys that looks for '{inside.group(1)}' outside this module, or in "
                            "a task; it makes a wire of its own of that name (use a port; see "
                            "rules/proof_discipline.md)"])
-    if all(f.exists() for f in names):
-        text, live = (f.read_text(encoding="utf-8", errors="surrogateescape") for f in names)
+    if all(f.exists() for f in names[:2]):
+        text, live = (f.read_text(encoding="utf-8", errors="surrogateescape") for f in names[:2])
         array, wrong = verilog_arrays.low_write(parsed), "low"
         if " AST_MODULE " not in parsed:
             array, wrong = "a signal", "unknown"
@@ -401,7 +386,12 @@ def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | No
                 f.unlink(missing_ok=True)
             raise ToolMissing([f"a Yosys that {_ARRAY_INDEX[wrong].format(array)}; see "
                                "rules/proof_discipline.md)"])
-        _refuse_race(_verilog_race(root, cmds, top, parsed, names[1]))
+        if not all(f.exists() for f in names[2:]):
+            why = re.findall(r"(?m)^ERROR: .*", parsed)
+            raise ToolMissing([f"a Yosys that can build '{top}': "
+                               f"{why[-1] if why else parsed[-300:]}"])
+        _refuse_race(races.in_verilog(*(f.read_text(encoding="utf-8", errors="surrogateescape")
+                                        for f in names[2:]), parsed))
         if _X_ITEM.search(live) and not _x_items_are_sound(tool("yosys")):
             raise ToolMissing(["a Yosys that never matches an x in a `case` item "
                                "(0.63 does; see rules/proof_discipline.md)"])
@@ -630,7 +620,7 @@ class Verilog(Language):
         # `reg [1023:0]` holds 128 and $value$plusargs front-truncates
         # silently past that. Worked bench:
         # tests/fixtures/counter/counter_trace_tb.v
-        return self.simulate(root, top, sources, std=std, plusargs=[f"+WAVE={vcd}"],
+        return self.simulate(root, top, sources, std=std, plusargs=[f"+WAVE={scratch_path(vcd, root)}"],
                              include_dirs=include_dirs)
 
     def lint(self, root, sources, *, std="2001", include_dirs=None, top=None,
@@ -758,7 +748,8 @@ class SystemVerilog(Verilog):
             except ValueError:      # another Windows drive
                 pass
         if any(c.isspace() for c in text):
-            raise ValueError(f"read_slang cannot take a source path with whitespace: {text}")
+            raise ToolMissing([f"a `read_slang` that takes a path with whitespace ({text}); "
+                               "rename the folder or the file"])
         return text
 
     @staticmethod
@@ -904,9 +895,8 @@ class SystemVerilog(Verilog):
             raise CombinationalLoop(f"combinational loop in '{top}': {loop.group(0)}")
         lost = sv_feedback.latches(flat.read_text(encoding="utf-8")) \
             & sv_ast.lost_initials(sv_ast.split_dump(ast)[0])
-        writes = sv_ast.clocked_writes(sv_ast.split_dump(ast)[0])
-        race = races.in_systemverilog(flat.read_text(encoding="utf-8"), writes) \
-            if writes.at_once else ""
+        race = races.in_systemverilog(flat.read_text(encoding="utf-8"),
+                                      sv_ast.block_writes(sv_ast.split_dump(ast)[0]))
         flat.unlink()
         _refuse_race(race)
         if lost:
@@ -1158,7 +1148,7 @@ class Vhdl(Language):
 
     def simulate_vcd(self, root, top, sources, vcd, *, std="08", include_dirs=None) -> str:
         require("ghdl")
-        return self._run_bench(root, top, sources, std, f"--vcd={vcd}")
+        return self._run_bench(root, top, sources, std, f"--vcd={scratch_path(vcd, root)}")
 
     def lint(self, root, sources, *, std="08", include_dirs=None, top=None,
              params=None) -> None:
@@ -1215,12 +1205,15 @@ class Vhdl(Language):
                 said = res.stderr.decode("utf-8", "replace")
                 print(said, end="", file=sys.stderr)
                 if res.returncode:
-                    # The sources are legal, or analysis had failed: this is no
-                    # difference between the designs.
                     lines = [ln.strip() for ln in said.splitlines() if ln.strip()]
+                    if unknown := next((ln for ln in lines if "no generic " in ln), None):
+                        raise RuntimeError(f"'{top}' cannot be configured so: {unknown}")
+                    # Legal VHDL as far as analysis goes: no difference between the designs.
                     why = next((ln for ln in lines if "error" in ln), lines[0] if lines else
                                f"exit code {res.returncode}")
-                    raise ToolMissing([f"a GHDL that can synthesise '{top}' as configured: {why}"])
+                    raise ToolMissing([f"a GHDL that can synthesise '{top}' as configured: {why} "
+                                       "(a limit of `ghdl --synth`, or an error in the design that "
+                                       "simulation finds when it gets there)"])
                 return res.stdout.decode("utf-8", "surrogateescape").replace("\r\n", "\n")
 
             print(f"+ ghdl --synth --out=verilog {top} > {out}", flush=True)

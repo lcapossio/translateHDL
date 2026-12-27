@@ -22,6 +22,7 @@ import languages
 import lint
 import properties
 import pytest
+import races
 import rtlil
 import sv_feedback
 import yaml
@@ -1026,6 +1027,41 @@ RACES = {
     "gate-in-combinational-code": (
         "reg e = 0, g; reg [3:0] r = 0; assign y = {4'd0, r}; always @* if (e) g = clk; else g = 0;\n"
         + CLK + "e = en;\nalways @(posedge g) r <= a;", "e"),
+    "in-a-function-with-a-local-of-that-name": (
+        "generate if (1) begin : k reg [3:0] q = 0; end endgenerate reg [3:0] r = 0; reg d;\n"
+        "assign y = {4'd0, r}; function f; input [3:0] q; begin k.q = q; f = 0; end endfunction\n"
+        + CLK + "d = f(a);\n" + CLK + "r <= k.q;", "k.q"),
+    "latch-that-opens-at-that-edge": (
+        "reg [3:0] p = 0, l = 0, r = 0; assign y = {4'd0, r};\nalways @(negedge clk) p <= a;\n"
+        "always @* if (clk) l = p;\n" + CLK + "r <= l;", "l"),
+    "escaped-names-that-differ-in-an-index": (
+        "reg [3:0] \\q[0] = 0; reg [3:0] \\q[1] = 0; assign y = {\\q[0] , \\q[1] };\n"
+        + CLK + "\\q[0] = a;\n" + CLK + "\\q[1] <= \\q[0] ;", "q[0]"),
+    **{f"two-blocks-write-one-memory-with-{op}": (
+        "reg [3:0] m [0:3]; integer i; initial for (i = 0; i < 4; i = i + 1) m[i] = 0;\n"
+        "assign y = {4'd0, m[a[3:2]]};\n" + CLK + f"if (a[2]) m[b[1:0]] {op} a;\n"
+        + CLK + f"if (en) m[a[1:0]] {op} b;", "m") for op in ("=", "<=")},
+    "clock-that-a-block-sets-twice": (
+        "reg [3:0] r = 0; assign y = {4'd0, r}; reg g;\n"
+        "always @* begin g = 0; if (en) g = clk; end\nalways @(posedge g) r <= a;", "g"),
+    "register-that-a-block-sets-twice-as-a-clock": (
+        "reg [3:0] r = 0; assign y = {4'd0, r}; reg t = 0;\n"
+        + CLK + "begin t <= 0; if (en) t <= 1; end\nalways @(posedge t) r <= a;", "t"),
+}
+GATED = "reg e = 0, f = 0; reg [3:0] r = 0; assign y = {4'd0, r}; wire g = %s;\n"
+ON_G = "\nalways @(posedge g) r <= a;"
+# Clocks for which netlist and simulation may see different edges.
+UNSAFE_CLOCKS = {
+    "enable-set-at-the-rising-edge": GATED % "clk & e" + CLK + "e <= en;" + ON_G,
+    "enable-from-another-clock": GATED % "b[0] & e" + CLK + "e <= en;" + ON_G,
+    "two-registers": GATED % "e & f" + CLK + "e = a[0];\n" + CLK + "f <= b[0];" + ON_G,
+    "latch-open-at-the-rising-edge": (
+        GATED % "clk & e" + "always @* if (clk) e = f;\nalways @(negedge clk) f <= en;" + ON_G),
+    # These two may be right, which this check does not try to find out.
+    "divided-clock-and-a-test-clock": GATED % "en ? clk : e" + CLK + "e = ~e;" + ON_G,
+    "divider-with-a-bypass": (
+        "reg [3:0] c = 0, r = 0; assign y = {4'd0, r}; wire g = en ? clk : c[b[1:0]];\n"
+        + CLK + "c = c + 1;" + ON_G),
 }
 # No other block reads the value at that edge.
 NO_RACES = {
@@ -1063,10 +1099,35 @@ NO_RACES = {
     "clock-gate-with-a-latch": (
         "reg q = 0, e = 0; reg [3:0] r = 0; assign y = {4'd0, r}; wire g = clk & e;\n"
         "always @* if (!clk) e = q;\n" + CLK + "q = en;\nalways @(posedge g) r <= a;"),
-    "divided-clock-and-a-test-clock": (
-        "reg d = 0; reg [3:0] r = 0; assign y = {3'd0, d, r}; wire g = en ? clk : d;\n"
-        + CLK + "d = ~d;\nalways @(posedge g) r <= a;"),
+    "gate-of-a-clock-set-at-its-falling-edge": (
+        GATED % "clk & e" + "always @(negedge clk) e <= en;" + ON_G),
+    "gate-of-the-inverted-clock": GATED % "clk | e" + CLK + "e <= en;" + ON_G,
+    "divided-clock": GATED % "e" + CLK + "e <= ~e;" + ON_G,
+    "latch-that-closes-at-that-edge": (
+        "reg [3:0] p = 0, l = 0, r = 0; assign y = {4'd0, r};\n" + CLK + "p <= a;\n"
+        "always @* if (!clk) l = p;\n" + CLK + "r <= l;"),
+    "reset-after-the-read": (
+        QR + "always @(posedge clk or posedge rst) if (rst) q = 0; else q = a;\n"
+        "always @(negedge clk) begin r <= q; if (rst) r <= 0; end"),
+    "reset-in-a-casez": (
+        QR + "always @(posedge clk or posedge rst) if (rst) q = 0; else q = a;\n"
+        "always @(negedge clk) casez ({rst, en}) 2'b1?: r <= 0; 2'b01: r <= b; default: r <= q;\n"
+        "endcase"),
+    "temporary-in-a-generate-loop": (
+        "reg [3:0] o = 0; assign y = {4'd0, o}; genvar g; generate for (g = 0; g < 4; g = g + 1)\n"
+        "begin : k reg t = 0; " + CLK + "begin if (en) t = a[g] ^ b[g]; o[g] <= t; end end\n"
+        "endgenerate"),
+    # The time for it once doubled with every bit.
+    "carry-chain": (
+        "reg [23:0] p = 0, s = 0; wire [24:0] c; assign c[0] = 0; reg [3:0] q = 0, r = 0, t = 0;\n"
+        "assign y = {t, r}; genvar i; generate for (i = 0; i < 24; i = i + 1) begin : k\n"
+        "assign c[i+1] = (p[i] & s[i]) | (p[i] & c[i]) | (s[i] & c[i]); end endgenerate\n"
+        "always @(posedge clk or posedge rst) if (rst) q = 0; else q = a;\n"
+        + CLK + "begin p <= {p, a}; s <= {s, b}; end\n"
+        "always @(negedge clk) begin t <= {4{c[24]}}; if (rst) r <= 0; else r <= q; end"),
 }
+# The proof of this one does not close.
+NOT_PASS = {("clock-gate-with-a-latch", "sv"): BOUNDED}
 BOTH = [pytest.param("v", marks=needs_yosys), pytest.param("sv", marks=needs_slang)]
 
 
@@ -1083,10 +1144,38 @@ def test_race_between_clocked_blocks_is_refused(tmp_path, name, lang):
 def test_blocking_assignment_without_a_race_is_proven(tmp_path, name, lang):
     body = NO_RACES[name]
     res = _verdict(tmp_path, _source(body, lang), _source(body, lang), name)
-    if "clock" in name and res.status == SKIP:      # no proof of these, for another reason
-        assert "one meaning" not in str(res.items)
-        return
-    assert res.status in ((PASS, BOUNDED) if re.search("edge|clock", name) else (PASS,)), res.items
+    assert res.status == NOT_PASS.get((name, lang), PASS), res.items
+
+
+@pytest.mark.parametrize("lang", BOTH)
+@pytest.mark.parametrize("name", UNSAFE_CLOCKS)
+def test_clock_made_by_logic_is_refused(tmp_path, name, lang):
+    src = _source(UNSAFE_CLOCKS[name], lang)
+    res = _verdict(tmp_path, src, src, name)
+    assert res.status == SKIP and "is made by logic from" in str(res.items), res.items
+
+
+@needs_yosys
+@needs_ghdl
+def test_gated_clock_in_vhdl_is_not_an_enable(tmp_path):
+    """Simulation gates the edge with the value that `e` had before it."""
+    vhdl = ("library ieee; use ieee.std_logic_1164.all;\nentity m is port(clk, rst, en: in std_logic;"
+            " a, b: in std_logic_vector(3 downto 0);\ny: out std_logic_vector(7 downto 0)); end;\n"
+            "architecture r of m is signal e, g: std_logic := '0';\n"
+            "signal q: std_logic_vector(3 downto 0) := x\"0\"; begin y <= x\"0\" & q; g <= clk and e;\n"
+            "process(clk) begin if rising_edge(clk) then e <= en; end if; end process;\n"
+            "process(g) begin if rising_edge(g) then q <= a; end if; end process; end;\n")
+    enabled = _source("reg [3:0] r = 0; assign y = {4'd0, r}; " + CLK + "if (en) r <= a;", "v")
+    assert _verdict(tmp_path, ("m.vhd", vhdl), enabled, "vhdl").status == SKIP
+
+
+def test_deep_design_is_read():
+    """An `else if` chain is as deep in the parsed text as it is long."""
+    depth = 5000
+    lines = ["AST_MODULE <m.v:1.1-9.9> [0x0]", *(
+        "  " * (1 + at) + "AST_BLOCK <m.v:1.1-1.2> [0x0]" for at in range(depth)),
+        "  " * (1 + depth) + "AST_ALWAYS <m.v:7.1-7.2> [0x0]"]
+    assert [b[0] for b in races._Text("\n".join(lines)).blocks()] == ["m.v:7.1-7.2"]
 
 
 @pytest.mark.parametrize("lang", BOTH)

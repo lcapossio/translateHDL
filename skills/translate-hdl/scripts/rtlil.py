@@ -77,6 +77,7 @@ def modules(text: str) -> list[Module]:
     """The modules of an RTLIL file; names are those of the file."""
     out: list[Module] = []
     mod, attrs, cell, proc = Module(""), {}, None, None
+    known = names(text)
     for line in uncomment(text).splitlines():
         words = line.split()
         if not words or words[0].startswith("#"):
@@ -101,8 +102,8 @@ def modules(text: str) -> list[Module]:
                     mod.ports[name] = way
             if "hdlname" in attrs:
                 mod.source[name] = _unquote(attrs["hdlname"])
-            elif name.startswith("\\"):
-                mod.source[name] = name[1:]
+            elif known.get(name, name).startswith("\\"):
+                mod.source[name] = known.get(name, name)[1:]
         elif line.startswith("  cell "):
             cell = {}
             mod.cells.append((words[1], cell))
