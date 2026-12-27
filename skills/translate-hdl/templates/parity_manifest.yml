@@ -4,7 +4,8 @@
 # Run:  python /path/to/translateHDL/scripts/parity.py this_manifest.yml --strict
 #
 # Sections are optional except `golden` and `candidate`. Omit a layer's section
-# to skip that layer (e.g. no `formal:` -> Layer 2 not run).
+# to skip that layer (e.g. no `formal:` -> Layer 2 not run). A key that no layer
+# reads is an error, except `x-...` at the top, a place for YAML anchors.
 
 version: 1
 name: mydesign_parity
@@ -56,7 +57,8 @@ formal:
                              #     check -> BOUNDED (proof limitation) vs FAIL (real bug)
   modules:
     - name: mymod
-      # Prove every configuration that is actually used (same params both sides):
+      # Prove every configuration that is actually used (same params both sides;
+      # use either `param_sets` or `configs`, see below, in one module):
       param_sets:
         - {}                 # default params
         # - {WIDTH: 16, MODE: 1}
@@ -148,9 +150,11 @@ simulation:
       sources: [bench/mymod_trace_tb.v, rtl/mymod.v]
   waveform:                  # 3b: normalized VCD compare of top-level observables
     start_ps: 25000          # ignore power-on settling before this time
-    # end_ps: 990000         # and what comes after this one. Needed if the benches stop on a
-                             # clock edge: one simulator may stop before it applies the edge
-    # Same cocotb_bench option applies here (a single .py drives both VCDs):
+    # end_ps: 990000         # and what comes after this one. Needed if the benches stop at
+                             # different times, or on a clock edge: one simulator may stop
+                             # before it applies the edge
+    # Same cocotb_bench option applies here (a single .py drives both VCDs). It needs
+    # `fst2vcd` (part of GTKWave and of the OSS CAD Suite) for Icarus:
     # cocotb_bench: bench/mymod_cocotb.py
     golden:
       language: vhdl

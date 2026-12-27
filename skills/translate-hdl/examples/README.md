@@ -81,7 +81,8 @@ catch. See [../tests/fixtures/counter/parity_cocotb.yml](../tests/fixtures/count
 working cross-language example.
 
 **Tooling:** `pip install cocotb cocotb-tools`, plus GHDL with VHPI (OSS CAD
-Suite ships this) and Icarus. Layer 2 (formal SEC) is unchanged by this
+Suite ships this) and Icarus, with `fst2vcd` (in GTKWave and the OSS CAD Suite)
+for its waveforms. Layer 2 (formal SEC) is unchanged by this
 option — it never uses testbenches.
 
 ## spwstream_trace — simulation parity

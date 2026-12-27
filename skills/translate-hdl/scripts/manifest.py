@@ -17,6 +17,7 @@ Two jobs:
 
 from __future__ import annotations
 
+import difflib
 from pathlib import Path
 
 import languages
@@ -34,9 +35,55 @@ from _common import (
 
 REQUIRED_SIDE_KEYS = {"language", "top", "sources"}
 
+# Every key a section may have. One that nothing reads would be believed to do
+# something: `config:` for `configs:` proves the default parameters.
+_ABOUT = "name description"
+_SIDE = f"{_ABOUT} language std top sources include_dirs params"
+_KEYS = {
+    "": f"{_ABOUT} version golden candidate interface formal properties simulation synth",
+    "golden": _SIDE,
+    "candidate": _SIDE,
+    "interface": f"{_ABOUT} top port_map",
+    "formal": f"{_ABOUT} enabled engine clock_model induct_depth bounded_depth modules",
+    # formal.modules: see formal_configs
+    "properties": f"{_ABOUT} enabled engine mode depth timeout_s single_clock sides "
+                  "expect_asserts modules",
+    "properties.modules": f"{_ABOUT} sides expect_asserts golden_expect_asserts "
+                          "candidate_expect_asserts golden_props candidate_props golden_top "
+                          "candidate_top param_sets",
+    "simulation": f"{_ABOUT} trace waveform testbenches",
+    "simulation.trace": f"{_ABOUT} marker cocotb_bench golden candidate",
+    "simulation.waveform": f"{_ABOUT} start_ps end_ps cocotb_bench golden candidate signals",
+    "simulation.testbenches": f"{_ABOUT} class stimulus golden candidate",
+    "synth": f"{_ABOUT} enabled tolerance_pct param_sets",
+}
+for _section in ("trace", "waveform", "testbenches"):
+    for _side in ("golden", "candidate"):
+        _KEYS[f"simulation.{_section}.{_side}"] = _SIDE
+
+
+def unknown_keys(node, where: str = "") -> list[tuple[str, str, str]]:
+    """The keys that no layer reads."""
+    issues: list[tuple[str, str, str]] = []
+    if isinstance(node, list):
+        return [issue for item in node for issue in unknown_keys(item, where)]
+    if where not in _KEYS or not isinstance(node, dict):
+        return issues
+    known = _KEYS[where].split()
+    for key, value in node.items():
+        if not where and str(key).startswith("x-"):
+            continue                    # a place for YAML anchors
+        if key not in known:
+            near = difflib.get_close_matches(str(key), known, 1)
+            issues.append((where or "manifest", FAIL, f"unknown key '{key}'" + (
+                f" (did you mean '{near[0]}'?)" if near else f" (known: {', '.join(sorted(known))})")))
+        else:
+            issues += unknown_keys(value, f"{where}.{key}".lstrip("."))
+    return issues
+
 
 def validate(man: dict, root: Path) -> list[tuple[str, str, str]]:
-    issues: list[tuple[str, str, str]] = []
+    issues = unknown_keys({k: v for k, v in man.items() if k != "properties"})
     for side in ("golden", "candidate"):
         if side not in man:
             issues.append((side, FAIL, "missing required top-level section"))
@@ -104,7 +151,7 @@ def validate_properties(man: dict, root: Path) -> list[tuple[str, str, str]]:
     spec = man.get("properties")
     if not spec or not spec.get("enabled", True):
         return []
-    issues: list[tuple[str, str, str]] = []
+    issues = unknown_keys(spec, "properties")
 
     mode = str(spec.get("mode", "prove")).lower()
     if mode not in ("prove", "bmc"):

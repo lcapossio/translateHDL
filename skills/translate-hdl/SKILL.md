@@ -46,7 +46,7 @@ Triggers: *"translate/port/convert this VHDL to Verilog"* (or the reverse),
 | Layer | Script | Establishes |
 | --- | --- | --- |
 | L0 interface | `iface_check.py` | ports/params agree |
-| L1 lint | `lint.py` | both sides clean; multi-driver nets caught |
+| L1 lint | `lint.py` | both sides clean; multi-driver nets caught (VHDL: analysis only) |
 | **L2 formal SEC** | `formal_equiv.py` | **proof**: golden ≡ candidate (`equiv_induct`) per module/config |
 | L2b properties *(optional)* | `properties.py` | **proof**: stated properties hold on *each side* — a **contract** claim, outside the equivalence verdict |
 | L3a trace | `compare_traces.py` | matched benches emit identical `TRACE` lines |
@@ -56,7 +56,8 @@ Triggers: *"translate/port/convert this VHDL to Verilog"* (or the reverse),
 **Clock model.** L2 defaults to `formal.clock_model: clk2fflogic`: clocks and
 async resets become solver inputs, so a register on the wrong clock, edge or
 reset domain is a divergence. `global` (one implicit clock, `async2sync`) is
-cheaper but does not check clock assignment, and its verdicts say so. Needs a
+cheaper but does not check clock assignment, and its verdicts say so. A clock made
+by logic is compared only if it is divided or safely gated, else L2 SKIPs. Needs a
 Yosys with `rename -unescape` (0.63 tested); without it L2 SKIPs. SystemVerilog
 needs a newer one (0.72 tested): 0.63 misreads some of it, so it SKIPs.
 
@@ -67,14 +68,15 @@ needs a newer one (0.72 tested): 0.63 misreads some of it, so it SKIPs.
 | **PASS** | 0 | every executed layer agrees. A *closed* `equiv_induct` plus its base case (checked from the initial values) is **unbounded** — holds for all time. |
 | **BOUNDED** | 77 | induction did not close, but no counterexample within `formal.bounded_depth` solver steps (2 steps per clock edge under the default `clk2fflogic` clock model). Strong evidence, **not a full proof**. |
 | **FAIL** | 1 | a real divergence, with a concrete counterexample (cycle + input vectors). |
-| **INCOMPLETE** | 77 | a layer SKIPped (missing tool), or nothing was configured to run. Never a false PASS. |
+| **INCOMPLETE** | 77 | a layer SKIPped (missing tool), or no layer that compares behaviour (L2, L3a, L3b) ran. Never a false PASS. |
 | **N/A** | — | an *optional* layer had nothing configured. Carries no evidence, so it can never produce a PASS on its own. |
 
 `--strict` turns BOUNDED and SKIP into FAIL (use in CI). `--expect
 pass|fail|bounded|incomplete` asserts a specific verdict; `--only L0,L2` runs a
-subset; an unknown option or layer is an error (exit 2). A property-only run (`--only L2b`) is INCOMPLETE by construction -
-assert it with `--expect incomplete --strict`, which still fails if L2b itself
-proved nothing.
+subset. An unknown or repeated option, an unknown layer or a manifest that cannot
+be read is an error (exit 2), and a manifest key that no layer reads FAILs. A
+property-only run (`--only L2b`) is INCOMPLETE by construction - assert it with
+`--expect incomplete --strict`, which still fails if L2b itself proved nothing.
 
 ## Before reporting
 

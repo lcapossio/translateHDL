@@ -24,6 +24,8 @@ import argparse
 import sys
 from pathlib import Path
 
+import yaml
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import compare_traces
@@ -34,11 +36,25 @@ import lint
 import manifest as manifest_mod
 import properties
 import synth_compare
-from _common import BOUNDED, EXIT, FAIL, N_A, PASS, SKIP, LayerResult, ToolMissing
+from _common import (
+    BOUNDED,
+    EXIT,
+    FAIL,
+    N_A,
+    PASS,
+    SKIP,
+    LayerResult,
+    ToolMissing,
+    load_manifest,
+)
 
 # Tags whose result is a CONTRACT claim about one side, not an equivalence
 # claim about the pair. Kept out of the equivalence verdict below.
 PROPERTY_TAGS = {"L2b"}
+
+# Layers that compare what the two sides do. The others look at the manifest, the
+# ports, each side by itself, or the number of cells.
+BEHAVIOUR_TAGS = {"L2", "L3a", "L3b"}
 
 LAYERS = [
     ("MAN", "manifest", manifest_mod.run),
@@ -56,8 +72,9 @@ def _run_layer(fn, manifest_path: str, name: str) -> LayerResult:
     try:
         return fn(manifest_path)
     except ToolMissing as exc:
-        r = LayerResult(name, SKIP, str(exc))
-        return r
+        return LayerResult(name, SKIP, str(exc))
+    except RecursionError:
+        return LayerResult(name, SKIP, "the design is nested too deeply for this tool")
     except Exception as exc:  # noqa: BLE001 - a crashing layer is a failure, not a pass
         return LayerResult(name, FAIL, f"layer crashed: {exc}")
 
@@ -71,17 +88,33 @@ def _tags(text: str) -> set[str]:
     return tags
 
 
+class _Once(argparse.Action):
+    """An option that may not be given twice: the first would be lost."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error(f"{option_string} is given twice")
+        setattr(namespace, self.dest, values)
+
+
 def _arguments() -> argparse.Namespace:
     # Nothing is guessed or ignored: `--strct` would silently drop --strict.
     parser = argparse.ArgumentParser(prog="parity.py", allow_abbrev=False)
     parser.add_argument("manifest", metavar="manifest.yml")
-    parser.add_argument("--only", type=_tags, metavar="L0,L2", help="run these layers only")
+    parser.add_argument("--only", type=_tags, action=_Once, metavar="L0,L2",
+                        help="run these layers only")
     parser.add_argument("--strict", action="store_true",
                         help="fail on anything less than a full proof")
-    parser.add_argument("--expect", type=str.lower,
+    parser.add_argument("--expect", type=str.lower, action=_Once,
                         choices=("pass", "fail", "bounded", "incomplete"),
                         help="fail unless this is the verdict")
-    return parser.parse_args()
+    args = parser.parse_args()
+    # Each layer would FAIL on it, and `--expect fail` be content.
+    try:
+        load_manifest(args.manifest)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        parser.error(f"cannot read the manifest {args.manifest}: {exc}")
+    return args
 
 
 def main() -> int:
@@ -114,7 +147,7 @@ def main() -> int:
     any_bounded = any(r.rollup() == BOUNDED for _, r in equiv)
     any_skip = any(r.rollup() == SKIP for _, r in equiv)
     # N_A carries no evidence: a run of nothing but N_A layers is not a pass.
-    any_evidence = any(r.rollup() in (PASS, BOUNDED) for _, r in equiv)
+    any_evidence = any(r.rollup() in (PASS, BOUNDED) for tag, r in equiv if tag in BEHAVIOUR_TAGS)
     for tag, r in results:
         print(f"  {tag:<4} {r.rollup():<7} {r.layer}")
 
@@ -142,15 +175,15 @@ def main() -> int:
         verdict, msg = "incomplete", ("no equivalence layer was run (property layers only). "
                                       "This run makes no equivalence claim.")
     elif not any_evidence:
-        verdict, msg = "incomplete", ("no equivalence layer produced any evidence - "
-                                      "nothing was configured to run. Not a proof.")
+        verdict, msg = "incomplete", ("no layer that compares behaviour (L2, L3a, L3b) ran. "
+                                      "Not a proof.")
     elif formal is None or formal.rollup() == N_A:
         # Every executed layer agrees, but the layer that produces the PROOF
         # never ran. Simulation agreement is evidence, not equivalence - saying
         # "proven equivalent" here would be the claim this project exists to
         # avoid making.
         verdict, msg = "pass", ("all executed layers agree, but NO formal proof ran "
-                                "(L2 not configured) - simulation evidence only.")
+                                "(L2 not run) - simulation evidence only.")
     else:
         verdict, msg = "pass", "all executed parity layers agree; proven modules are equivalent."
 
@@ -168,6 +201,10 @@ def main() -> int:
     # expected verdict of a property-only run is "incomplete" either way, so a
     # later check would let `--expect incomplete` accept a layer that proved
     # nothing - exactly the false pass this project exists to prevent.
+    if props is not None and props.rollup() == N_A and only and "L2b" in only and (
+            strict or expect is not None):
+        print(f"RESULT: FAIL - L2b was asked for by name, but checked nothing: {props.detail}")
+        return EXIT[FAIL]
     if strict and props is not None and props.rollup() in (SKIP, BOUNDED):
         print(f"RESULT: FAIL (--strict) - L2b {props.rollup()}: {props.detail}")
         return EXIT[FAIL]

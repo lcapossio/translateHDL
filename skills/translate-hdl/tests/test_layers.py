@@ -10,16 +10,19 @@ import subprocess
 import sys
 from pathlib import Path
 
+import _cocotb_run
 import compare_traces
 import compare_waveforms
 import formal_equiv
 import languages
+import lint
 import manifest as manifest_mod
 import parity
 import pytest
 import synth_compare
 import yaml
-from _common import FAIL, PASS, SKIP, have, tool
+from _common import FAIL, PASS, SKIP, ToolMissing, have, tool
+from test_parity import needs_slang
 
 needs_yosys = pytest.mark.skipif(not have("yosys"), reason="needs yosys")
 needs_ghdl = pytest.mark.skipif(not have("ghdl"), reason="needs ghdl")
@@ -123,6 +126,30 @@ def test_folder_with_a_space_in_its_path(tmp_path, candidate):
         man = _manifest(work, ADD_VERILOG % 1, candidate % add)
         assert formal_equiv.prove(man).status == want, (add, want)
         assert synth_compare.compare(man).status == PASS
+        assert lint.lint(man).status == PASS
+
+
+@needs_icarus
+def test_waveform_in_a_folder_with_a_space_in_its_path(tmp_path):
+    work = tmp_path / "my dir (x) \u00e9"
+    work.mkdir()
+    bench = BENCH % ("reg e = 0;", "initial begin #50 e = %d; #50 $finish; end")
+    for value, want in ((1, PASS), (0, FAIL)):
+        got, res = _waves(work, bench % 1, bench % value, {"e": ("tb.e", "tb.e")})
+        assert got["e"] == want, res.items
+
+
+@needs_slang
+def test_systemverilog_in_a_folder_with_a_space_is_skipped(tmp_path):
+    """`read_slang` takes no such path below the manifest: that is no difference."""
+    (tmp_path / "my rtl").mkdir()
+    man = Path(_manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 1))
+    (tmp_path / "candidate.v").rename(tmp_path / "my rtl" / "candidate.sv")
+    man.write_text(man.read_text(encoding="utf-8").replace("candidate.v", "my rtl/candidate.sv").replace(
+        "candidate:\n  language: verilog", "candidate:\n  language: systemverilog"), encoding="utf-8")
+    assert "systemverilog" in man.read_text(encoding="utf-8")
+    res = formal_equiv.prove(str(man))
+    assert res.status == SKIP and "path with whitespace" in str(res.items), res.items
 
 
 # --- a design the tool cannot build -------------------------------------------
@@ -140,6 +167,15 @@ def test_vhdl_that_ghdl_cannot_synthesise_is_no_difference(tmp_path):
 def test_vhdl_with_an_error_still_fails(tmp_path):
     man = _manifest(tmp_path, ADD_VERILOG % 1, (ADD_VHDL % 1).replace("unsigned(a)", "nowhere"))
     assert formal_equiv.prove(man).status == FAIL
+
+
+@needs_yosys
+@needs_ghdl
+def test_vhdl_with_a_generic_it_lacks_fails(tmp_path):
+    man = _manifest(tmp_path, ADD_VERILOG % 1, ADD_VHDL % 1,
+                    module={"configs": [{"candidate": {"WIDTH": 4}}]})
+    res = formal_equiv.prove(man)
+    assert res.status == FAIL and 'no generic "width"' in str(res.items), res.items
 
 
 # --- the waveform window ------------------------------------------------------
@@ -191,9 +227,116 @@ def test_waveform_where_the_simulation_stops(tmp_path, golden, candidate, end, w
 
 
 def test_values_as_different_tools_write_them():
-    same = (("bUUUU", "bx"), ("b0011", "b11"), ("b0000", "b0"), ("bxx01", "bx01"), ("b00x", "b0x"))
-    assert all(len({compare_waveforms.canonical(v) for v in pair}) == 1 for pair in same)
-    assert compare_waveforms.canonical("b000x") != compare_waveforms.canonical("bxxxx")
+    def same(one, two):
+        return compare_waveforms.same_value(*(
+            compare_waveforms.read_value(v + (" !" if v[0] in "br" else "!"))[1] for v in (one, two)))
+
+    for one, two in (("bUUUU", "bx"), ("b0011", "b11"), ("b0000", "b0"), ("bxx01", "bx01"),
+                     ("b00x", "b0x"), ("bzz1", "bz1"), ("U", "z"), ("U", "x"), ("H", "1"), ("L", "0"),
+                     ("W", "x"), ("-", "x"), ("bHL", "b10"), ("r1.5", "r1.50"), ("r0.1", "r0.10000000000000001")):
+        assert same(one, two), (one, two)
+    for one, two in (("b000x", "bxxxx"), ("z", "x"), ("U", "0"), ("L", "1"), ("bz1", "b01"),
+                     ("r1.5", "r99"), ("r1", "1")):
+        assert not same(one, two), (one, two)
+
+
+def _waves(work, golden, candidate, signals, **window):
+    """The verdicts per signal for two benches; one with an architecture is VHDL."""
+    sides = {}
+    for side, text in (("golden", golden), ("candidate", candidate)):
+        lang, end = ("vhdl", "vhd") if "architecture" in text else ("verilog", "v")
+        (work / f"wave_{side}.{end}").write_text(text.replace("WAVE=@", "WAVE=%s"), encoding="utf-8")
+        sides[side] = {"language": lang, "top": "tb", "sources": [f"wave_{side}.{end}"]}
+    sides["golden"].update({"std": "08"} if sides["golden"]["language"] == "vhdl" else {})
+    man = _manifest(work, golden, candidate, simulation={"waveform": {
+        **sides, "signals": {name: list(pair) for name, pair in signals.items()}, **window}})
+    res = compare_waveforms.compare(man)
+    return {name: status for name, status, _ in res.items}, res
+
+
+BENCH = """`timescale 1ps/1ps
+module tb; %s reg [4095:0] w; reg t = 0; always #1 t = ~t;
+initial if ($value$plusargs("WAVE=@", w)) begin $dumpfile(w); $dumpvars(0, tb); end
+%s endmodule
+"""
+
+
+@needs_icarus
+def test_waveform_of_a_real(tmp_path):
+    bench = BENCH % ("real r;", "initial begin r = 1.5; #50 r = %s; #50 $finish; end")
+    for value, want in (("2.5", PASS), ("99.0", FAIL)):
+        got, res = _waves(tmp_path, bench % "2.5", bench % value, {"r": ("tb.r", "tb.r")})
+        assert got["r"] == want, res.items
+
+
+@needs_icarus
+def test_waveform_of_z_is_not_x(tmp_path):
+    bench = BENCH % ("reg e = 0;", "initial begin #50 e = 1'b%s; #50 $finish; end")
+    got, res = _waves(tmp_path, bench % "z", bench % "x", {"e": ("tb.e", "tb.e")})
+    assert got["e"] == FAIL, res.items
+
+
+@needs_icarus
+def test_waveform_of_a_net_with_several_names(tmp_path):
+    """The file has one code for them, and each is to be compared."""
+    bench = BENCH % ("reg s = 0; wire x = ~s; wire z = s;",
+                     "always #5 s = ~s; initial #60 $finish;")
+    got, res = _waves(tmp_path, bench, bench, {
+        "a": ("tb.x", "tb.z"), "b": ("tb.x", "tb.x"), "c": ("tb.z", "tb.z")})
+    assert (got["a"], got["b"], got["c"]) == (FAIL, PASS, PASS), res.items
+
+
+@needs_icarus
+@pytest.mark.parametrize("window", ({}, {"end_ps": 190}))
+def test_waveform_of_a_simulation_that_stops_early(tmp_path, window):
+    bench = BENCH % ("reg e = 0;", "initial begin %s $finish; end")
+    got, res = _waves(tmp_path, bench % "#50 e = 1; #150", bench % "#30", {"e": ("tb.e", "tb.e")},
+                      **window)
+    assert res.rollup() == SKIP and got["window"] == SKIP, res.items
+    # Up to where both run, they are equal.
+    got, res = _waves(tmp_path, bench % "#50 e = 1; #150", bench % "#30", {"e": ("tb.e", "tb.e")},
+                      end_ps=29)
+    assert res.rollup() == PASS, res.items
+
+
+@needs_icarus
+def test_waveform_change_that_stops_only_its_own_side(tmp_path):
+    """The other one goes on, so that it did not change there is certain."""
+    bench = BENCH % ("reg e = 0;", "initial #%d e = 1; always @(posedge e) $finish;")
+    got, res = _waves(tmp_path, bench % 50, bench % 60, {"e": ("tb.e", "tb.e")})
+    assert got["e"] == FAIL, res.items
+
+
+@needs_ghdl
+@needs_icarus
+def test_waveform_of_a_pull_up(tmp_path):
+    golden = """library ieee; use ieee.std_logic_1164.all; entity tb is end;
+architecture r of tb is signal sda: std_logic; begin sda <= 'H';
+process begin sda <= '0'; wait for 50 ps; sda <= 'Z'; wait for 50 ps; std.env.stop; wait; end process;
+end;
+"""
+    bench = BENCH % ("reg o = 0; tri1 sda; assign sda = o ? 1'bz : 1'b0;",
+                     "initial begin #50 o = %d; #50 $finish; end")
+    for released, want in ((1, PASS), (0, FAIL)):
+        got, res = _waves(tmp_path, golden, bench % released, {"sda": ("tb.sda", "tb.sda")}, end_ps=99)
+        assert got["sda"] == want, res.items
+
+
+def test_waveform_value_of_an_unknown_kind_is_not_skipped_over(tmp_path):
+    vcd = tmp_path / "w.vcd"
+    vcd.write_text("$timescale 1 ps $end\n$scope module tb $end\n$var string 1 ! s $end\n"
+                   "$upscope $end\n$enddefinitions $end\n#0\nsabc !\n#5\n", encoding="utf-8")
+    with pytest.raises(ToolMissing, match="of a kind this reads"):
+        compare_waveforms.parse_vcd(vcd, {"s": "tb.s"})
+
+
+@pytest.mark.parametrize("results", (None, "<testsuites/>", "<testsuites><testsuite/></testsuites>"))
+def test_cocotb_run_without_a_test_is_no_success(tmp_path, results):
+    path = tmp_path / "results.xml"
+    if results:
+        path.write_text(results, encoding="utf-8")
+    with pytest.raises((OSError, ValueError)):
+        _cocotb_run._has_failures(path)
 
 
 @needs_icarus
@@ -224,6 +367,58 @@ def test_configs_must_name_the_sides(tmp_path):
                                    ["--only", "L2,L9"], ["--expect", "maybe"], ["another.yml"]))
 def test_unknown_options_are_refused(monkeypatch, wrong):
     monkeypatch.setattr(sys, "argv", ["parity.py", "m.yml", *wrong])
+    with pytest.raises(SystemExit) as stop:
+        parity.main()
+    assert stop.value.code == 2
+
+
+@pytest.mark.parametrize("module", (
+    {"config": [{"golden": {"W": 8}, "candidate": {"W": 8}}]},
+    {"configs": [{"golden": {"W": 4}, "candidate": {"W": 4}}], "param_sets": [{"W": 8}]},
+), ids=("misspelt", "two-kinds"))
+def test_parameters_that_would_be_ignored_are_refused(tmp_path, module):
+    """The two differ for W = 8 only, which neither manifest gets proven."""
+    man = _manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % "(W == 8 ? 2 : 1)", module=module)
+    assert manifest_mod.run(man).status == FAIL
+    with pytest.raises(ValueError, match="unknown key 'config'|exclude each other"):
+        formal_equiv.prove(man)
+
+
+def test_keys_that_nothing_reads_are_named(tmp_path):
+    man = _manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 1, sinth={}, **{"x-common": {"any": 1}},
+                    simulation={"trace": {"markr": "T"}})
+    res = manifest_mod.run(man)
+    unknown = [detail for _, status, detail in res.items if status == FAIL and "unknown key" in detail]
+    assert len(unknown) == 2 and "'synth'" in str(unknown) and "'marker'" in str(unknown), res.items
+
+
+def _parity(monkeypatch, capsys, *args) -> tuple[int, str]:
+    monkeypatch.setattr(sys, "argv", ["parity.py", *args])
+    code = parity.main()
+    return code, capsys.readouterr().out
+
+
+def test_layers_that_compare_no_behaviour_are_no_evidence(tmp_path, monkeypatch, capsys):
+    man = _manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 2)
+    code, out = _parity(monkeypatch, capsys, man, "--only", "MAN,L0", "--strict")
+    assert code != 0 and "RESULT: INCOMPLETE" in out, out
+
+
+@pytest.mark.parametrize("how", (["--strict"], ["--expect", "incomplete"]))
+def test_properties_asked_for_by_name_must_exist(tmp_path, monkeypatch, capsys, how):
+    man = _manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 1)
+    code, out = _parity(monkeypatch, capsys, man, "--only", "L2b", *how)
+    assert code != 0 and "checked nothing" in out, out
+
+
+@pytest.mark.parametrize("args", (
+    ["none.yml", "--expect", "fail"], ["list.yml", "--expect", "fail"],
+    ["m.yml", "--only", "L2", "--only", "L0"],
+    ["m.yml", "--expect", "fail", "--expect", "pass"]))
+def test_run_that_was_not_asked_for_does_not_start(tmp_path, monkeypatch, args):
+    _manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 1)
+    (tmp_path / "list.yml").write_text("[1, 2", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["parity.py", str(tmp_path / args[0]), *args[1:]])
     with pytest.raises(SystemExit) as stop:
         parity.main()
     assert stop.value.code == 2

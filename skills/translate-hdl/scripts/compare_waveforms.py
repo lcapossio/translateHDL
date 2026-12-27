@@ -22,6 +22,7 @@ manifest:
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
@@ -65,18 +66,36 @@ def timescale_to_ps(text: str) -> float:
     return value * factors[unit]
 
 
-def canonical(value: str) -> str:
-    value = value.lower()
-    if value in {"x", "z", "u", "w", "-"}:
-        return "x"
-    if value.startswith("b"):
-        bits = "".join("x" if b not in "01" else b for b in value[1:])
-        # Leading bits may be left out: 0 stands before a 0 or 1, x before an x.
-        return re.sub(r"^(?:0+(?=[01])|x+(?=x))", "", bits)
-    return value
+Value = str | float         # bits, the highest first, each one of 0 1 x z u; or a real
 
 
-def parse_vcd(path: Path, wanted: dict[str, str]) -> dict[str, list[tuple[int, str]]]:
+# GHDL writes the nine values of std_logic. A weak 0 or 1 is one to every reader.
+_BITS = str.maketrans("HLXWZUhlw-", "10xxzu10xx")
+
+
+def read_value(line: str) -> tuple[str, Value] | None:
+    """(code, value) of a value change; None if this is no such line."""
+    if line[0] in "01xXzZuUwWhHlL-":
+        return line[1:].strip(), line[0].translate(_BITS)
+    if line[0] in "bBrR" and len(line.split()) == 2:
+        value, code = line.split()
+        return code, float(value[1:]) if value[0] in "rR" else value[1:].translate(_BITS)
+    return None
+
+
+def same_value(one: Value, two: Value) -> bool:
+    """Reals to 9 digits, which every simulator writes. `u` was never driven: VHDL
+    says so where Verilog has x or z."""
+    if isinstance(one, float) or isinstance(two, float):
+        return isinstance(one, float) and isinstance(two, float) and (
+            one == two or math.isclose(one, two, rel_tol=1e-9, abs_tol=1e-15))
+    # Leading bits may be left out: 0 stands before a 0 or 1, else the same as the first.
+    width = max(len(one), len(two))
+    one, two = (v.rjust(width, "0" if v[0] in "01" else v[0]) for v in (one, two))
+    return all(a == b or (a + b).strip("u") in ("x", "z") for a, b in zip(one, two, strict=True))
+
+
+def parse_vcd(path: Path, wanted: dict[str, str]) -> dict[str, list[tuple[int, Value]]]:
     lines = path.read_text().splitlines()
     scale_ps = None
     scopes: list[str] = []
@@ -124,31 +143,26 @@ def parse_vcd(path: Path, wanted: dict[str, str]) -> dict[str, list[tuple[int, s
             avail = "\n  ".join(sorted(n for ns in code_to_names.values() for n in ns))
             raise ValueError(f"{path}: missing signal {full}\nAvailable:\n  {avail}")
 
-    target = {code: name for name, code in codes.items()}
-    state = {name: "x" for name in wanted}
-    samples: dict[str, list[tuple[int, str]]] = {name: [] for name in wanted}
+    # Several names may be one net, which the file has once.
+    changes: dict[str, list[tuple[int, Value]]] = {code: [] for code in codes.values()}
     now = 0
-
-    def emit(name: str, value: str) -> None:
-        v = canonical(value)
-        if state[name] != v:
-            state[name] = v
-            samples[name].append((now, v))
-
+    comment = False
     for line in lines[start_idx:]:
         s = line.strip()
-        if not s:
-            continue
-        if s.startswith("#"):
+        comment = comment or s.startswith("$comment")
+        if not s or comment:
+            comment = comment and not s.endswith("$end")
+        elif re.fullmatch(r"#\d+", s):
             now = round(int(s[1:]) * scale_ps)
-        elif s[0] in "01xzXZ":
-            if s[1:] in target:
-                emit(target[s[1:]], s[0])
-        elif s[0] == "b":
-            value, code = s.split(None, 1)
-            if code in target:
-                emit(target[code], value)
-    return samples
+        elif change := read_value(s):
+            code, value = change
+            if code in changes:
+                changes[code].append((now, value))
+        elif s.split()[-1] in changes and not s.startswith("$"):
+            raise ToolMissing([f"a value of a kind this reads, not `{s[:60]}`, for "
+                               + ", ".join(sorted(n for n, c in codes.items()
+                                                  if c == s.split()[-1]))])
+    return {name: changes[code] for name, code in codes.items()}
 
 
 def end_of_vcd(path: Path) -> int:
@@ -159,8 +173,8 @@ def end_of_vcd(path: Path) -> int:
     return round(int(times[-1]) * timescale_to_ps(scale.group(0))) if scale and times else 0
 
 
-def value_at(changes: list[tuple[int, str]], t: int) -> str:
-    value = "x"
+def value_at(changes: list[tuple[int, Value]], t: int) -> Value:
+    value: Value = "x"
     for ct, cv in changes:
         if ct > t:
             break
@@ -194,7 +208,7 @@ def _build(root: Path, side: dict, vcd: Path,
         print("+ " + " ".join(cmd), flush=True)
         proc = subprocess.run(cmd, cwd=str(root), check=False)
         if proc.returncode == 77:
-            raise ToolMissing("cocotb")
+            raise ToolMissing(["cocotb and its simulator (see the message above)"])
         if proc.returncode != 0:
             raise RuntimeError(f"cocotb {side_label} side exited {proc.returncode}")
         return
@@ -240,22 +254,34 @@ def compare(manifest_path: str) -> LayerResult:
         golden = parse_vcd(gvcd, {n: p[0] for n, p in signals.items()})
         candidate = parse_vcd(cvcd, {n: p[1] for n, p in signals.items()})
 
-        stop_ps = min(end_of_vcd(gvcd), end_of_vcd(cvcd))
-        end_ps = min(stop_ps, int(spec.get("end_ps", stop_ps)))
+        stops = {"golden": end_of_vcd(gvcd), "candidate": end_of_vcd(cvcd)}
+        want_ps = int(spec.get("end_ps", max(stops.values())))
+        end_ps = min(want_ps, *stops.values())
         if start_ps > end_ps:
             raise ValueError(f"waveform: nothing to compare, start_ps {start_ps} is after "
                              f"the end ({end_ps} ps)")
+        for side, stop in stops.items():
+            if stop < want_ps:
+                res.add("window", SKIP, f"the {side} simulation stops at {stop} ps, before {want_ps} "
+                                        "ps: what comes after is not compared (run it longer, or "
+                                        "set end_ps to where both still run)")
         for name in signals:
+            silent = [side for side, ch in (("golden", golden[name]), ("candidate", candidate[name]))
+                      if not ch]
+            if silent:
+                res.add(name, SKIP, f"no value in the waveform of the {' and '.join(silent)}")
+                continue
             times = sorted({t for ch in (golden[name], candidate[name])
                             for t, _ in ch if start_ps < t <= end_ps} | {start_ps})
-            diff = next((t for t in times
-                         if value_at(golden[name], t) != value_at(candidate[name], t)), None)
+            diff = next((t for t in times if not same_value(
+                value_at(golden[name], t), value_at(candidate[name], t))), None)
             if diff is None:
                 res.add(name, PASS)
-            elif diff == stop_ps > start_ps and not all(
-                    any(t == diff for t, _ in ch) for ch in (golden[name], candidate[name])):
+            elif diff > start_ps and any(
+                    stop == diff and all(t != diff for t, _ in ch) for stop, ch in
+                    ((stops["golden"], golden[name]), (stops["candidate"], candidate[name]))):
                 # A simulator that stops in an instant may not have finished it.
-                res.add(name, SKIP, f"only one side changes @{diff}ps, where a simulation stops; "
+                res.add(name, SKIP, f"only one side changes @{diff}ps, where the other stops; "
                                     "set end_ps to end before it")
             else:
                 res.add(name, FAIL, f"@{diff}ps golden={value_at(golden[name], diff)} "

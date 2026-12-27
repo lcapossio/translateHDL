@@ -252,11 +252,11 @@ def test_disabled_formal_does_not_produce_a_proof_verdict(stripped_manifest):
     # The user-facing consequence: switching the proof off (because it is too
     # expensive) must not hand back a verdict that says "equivalent".
     # L0 + L2 only: L0 needs no external tool, so the verdict is the same on a
-    # bare machine as in CI and this test asserts on wording, not toolchain.
+    # bare machine as in CI. L0 compares ports, which is no evidence either.
     out = _parity_out(stripped_manifest, "--only", "L0,L2")
     assert "L2   N/A" in out, out
     assert "proven modules are equivalent" not in out, out
-    assert "NO formal proof ran" in out, out
+    assert "RESULT: INCOMPLETE" in out and "Not a proof" in out, out
 
 
 def test_simulation_only_run_is_not_called_a_proof():

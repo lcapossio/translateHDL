@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import shutil
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -37,10 +38,12 @@ from pathlib import Path
 def _has_failures(results_xml: Path) -> tuple[int, int]:
     """Return (failures, errors) from a cocotb JUnit results file."""
     if not results_xml.exists():
-        return (0, 0)
+        raise FileNotFoundError(f"cocotb wrote no {results_xml}: its tests did not run to the end")
     root = ET.parse(results_xml).getroot()
     # cocotb emits <testsuites><testsuite ...><testcase ...>...
     fails = errs = 0
+    if not any(True for _ in root.iter("testcase")):
+        raise ValueError(f"no cocotb test ran ({results_xml})")
     for tc in root.iter("testcase"):
         if tc.find("failure") is not None:
             fails += 1
@@ -75,9 +78,8 @@ def main(argv: list[str] | None = None) -> int:
 
     # Pre-check the simulator binary so its absence becomes a clean SKIP (77),
     # not a confusing CalledProcessError out of cocotb's runner._execute.
-    import shutil as _shutil  # noqa: PLC0415
     sim_binary = {"ghdl": "ghdl", "icarus": "iverilog"}[args.sim]
-    if not _shutil.which(sim_binary):
+    if not shutil.which(sim_binary):
         print(f"SIMULATOR-MISSING: {sim_binary} not on PATH (needed for cocotb --sim {args.sim})",
               file=sys.stderr)
         return 77
@@ -147,27 +149,35 @@ def main(argv: list[str] | None = None) -> int:
         "build_dir": str(build_dir),
         "waves": True,
     }
+    vcd = build_dir / "translatehdl.vcd"        # cocotb itself writes .ghw or .fst
     if args.lang == "vhdl":
         test_kwargs["test_args"] = ghdl_args
+        if args.vcd:
+            test_kwargs["plusargs"] = [f"--vcd={vcd.name}"]
+    elif args.vcd and not shutil.which("fst2vcd"):
+        print("fst2vcd (part of GTKWave) not on PATH, needed for the waveforms of cocotb with "
+              "Icarus", file=sys.stderr)
+        return 77
     runner.test(**test_kwargs)
 
     # Surface test failures even if cocotb itself returned 0 (it sometimes does).
     results = build_dir / "results.xml"
-    fails, errs = _has_failures(results)
+    try:
+        fails, errs = _has_failures(results)
+    except (OSError, ValueError, ET.ParseError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 3
     if fails or errs:
         print(f"COCOTB-FAIL: {fails} failure(s), {errs} error(s) in {results}", file=sys.stderr)
         return 1
 
     if args.vcd:
-        # cocotb dumps to <build>/<top>.vcd or <build>/dump.vcd depending on backend
-        candidates = sorted(build_dir.glob("*.vcd"))
-        if not candidates:
-            # Some backends nest under sim_build/<top>/
-            candidates = sorted(build_dir.rglob("*.vcd"))
-        if not candidates:
-            print(f"ERROR: cocotb produced no VCD under {build_dir}", file=sys.stderr)
+        for fst in [] if vcd.exists() else sorted(build_dir.rglob("*.fst")):
+            subprocess.run(["fst2vcd", "-f", str(fst), "-o", str(vcd)], check=False)
+        if not vcd.exists():
+            print(f"ERROR: cocotb produced no waveforms under {build_dir}", file=sys.stderr)
             return 3
-        shutil.copy(candidates[0], args.vcd)
+        shutil.copy(vcd, args.vcd)
 
     return 0
 

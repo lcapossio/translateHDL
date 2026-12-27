@@ -86,7 +86,7 @@ def _run_cocotb(root: Path, side: dict, bench: Path, build_dir: Path,
     sys.stdout.write(proc.stdout)
     sys.stderr.write(proc.stderr)
     if proc.returncode == 77:
-        raise ToolMissing("cocotb")
+        raise ToolMissing(["cocotb and its simulator (see the message above)"])
     if proc.returncode != 0:
         raise RuntimeError(f"cocotb {side_label} side exited {proc.returncode}")
     return proc.stdout
