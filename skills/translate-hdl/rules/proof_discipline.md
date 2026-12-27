@@ -115,11 +115,14 @@ divergence into a silent one. Identify and match across sides:
   copy, or write it whole.
 - `x` in a Verilog `case` item SKIPs on Yosys 0.63, which takes it as a wildcard.
 - Some `for` loops in an `initial` SKIP on Yosys 0.63, which crashes reading them.
-- A memory that two clocked blocks write SKIPs, also with `<=`, if both may do so at the
-  same instant: nothing says which write is last. So does a clock or a reset that a block
-  gives two values in one run (`begin g = 0; if (en) g = clk; end`): simulation may see
-  both, the netlist has the last one only. A loop counter that several clocked blocks
-  share SKIPs as well: give each block its own.
+- A memory that two clocked blocks write SKIPs, also with `<=`: if both write one word at
+  the same instant, nothing says which write is last. L2 does not look at the enables, so
+  this also holds if they are never on together; only addresses that differ in a constant
+  bit are accepted. Write it in one block.
+- A clock or a reset that a block gives two values in one run
+  (`begin g = 0; if (en) g = clk; end`) SKIPs: simulation may see both, the netlist has
+  the last one only.
+- A loop counter that several clocked blocks share SKIPs: give each block its own.
 - A register written with `=` in one clocked block and read in another that may run at the
   same instant SKIPs, in Verilog and SystemVerilog, also if the value gets there through an
   `assign`, a port or a memory. It is a race: the reader sees the old value or the new one,

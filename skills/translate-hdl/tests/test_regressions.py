@@ -1037,10 +1037,10 @@ RACES = {
     "escaped-names-that-differ-in-an-index": (
         "reg [3:0] \\q[0] = 0; reg [3:0] \\q[1] = 0; assign y = {\\q[0] , \\q[1] };\n"
         + CLK + "\\q[0] = a;\n" + CLK + "\\q[1] <= \\q[0] ;", "q[0]"),
-    **{f"two-blocks-write-one-memory-with-{op}": (
+    **{f"two-blocks-write-one-memory-{how}": (
         "reg [3:0] m [0:3]; integer i; initial for (i = 0; i < 4; i = i + 1) m[i] = 0;\n"
         "assign y = {4'd0, m[a[3:2]]};\n" + CLK + f"if (a[2]) m[b[1:0]] {op} a;\n"
-        + CLK + f"if (en) m[a[1:0]] {op} b;", "m") for op in ("=", "<=")},
+        + CLK + f"if (en) m[a[1:0]] {op} b;", "m") for how, op in (("blocking", "="), ("nonblocking", "<="))},
     "clock-that-a-block-sets-twice": (
         "reg [3:0] r = 0; assign y = {4'd0, r}; reg g;\n"
         "always @* begin g = 0; if (en) g = clk; end\nalways @(posedge g) r <= a;", "g"),
@@ -1109,6 +1109,9 @@ NO_RACES = {
     "reset-after-the-read": (
         QR + "always @(posedge clk or posedge rst) if (rst) q = 0; else q = a;\n"
         "always @(negedge clk) begin r <= q; if (rst) r <= 0; end"),
+    "register-that-its-block-displays": (
+        "reg [3:0] r = 0; assign y = {4'd0, r};\n" + CLK
+        + "begin r <= r + b; if (en && r[0]) $display(\"%d\", r); end"),
     "reset-in-a-casez": (
         QR + "always @(posedge clk or posedge rst) if (rst) q = 0; else q = a;\n"
         "always @(negedge clk) casez ({rst, en}) 2'b1?: r <= 0; 2'b01: r <= b; default: r <= q;\n"
