@@ -422,9 +422,9 @@ class _Text:
         out = [s for child in node.children for s in self.statements(child, local)]
         if kind in ("AST_FOR", "AST_WHILE", "AST_REPEAT"):
             return out + out
-        # `$display` and the like, which have no backslash here, set nothing.
-        if kind in ("AST_TCALL", "AST_FCALL") and node.name.startswith("\\"):
-            name = _plain(node.name)
+        name = _plain(node.name) if kind in ("AST_TCALL", "AST_FCALL") else ""
+        # Of the system calls that set something, Yosys only accepts `$readmemh` and `$readmemb`.
+        if name and (name in self.subs or not re.match(r"\\?\$(?!readmem)", node.name)):
             out += self.body(name)
             into = {at for sub in self.subs[name] for at, port in enumerate(
                 c for c in sub.children if c.kind == "AST_WIRE" and " port=" in c.rest)

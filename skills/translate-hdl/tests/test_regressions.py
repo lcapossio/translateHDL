@@ -1112,6 +1112,9 @@ NO_RACES = {
     "register-that-its-block-displays": (
         "reg [3:0] r = 0; assign y = {4'd0, r};\n" + CLK
         + "begin r <= r + b; if (en && r[0]) $display(\"%d\", r); end"),
+    "register-whose-size-is-asked": (
+        "reg [3:0] q = 0, r = 0; assign y = {q, r};\n" + CLK + "r <= a + $bits(r);\n" + CLK
+        + "q <= r;"),
     "reset-in-a-casez": (
         QR + "always @(posedge clk or posedge rst) if (rst) q = 0; else q = a;\n"
         "always @(negedge clk) casez ({rst, en}) 2'b1?: r <= 0; 2'b01: r <= b; default: r <= q;\n"

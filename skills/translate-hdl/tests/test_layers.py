@@ -372,6 +372,7 @@ def test_unknown_options_are_refused(monkeypatch, wrong):
     assert stop.value.code == 2
 
 
+@needs_yosys
 @pytest.mark.parametrize("module", (
     {"config": [{"golden": {"W": 8}, "candidate": {"W": 8}}]},
     {"configs": [{"golden": {"W": 4}, "candidate": {"W": 4}}], "param_sets": [{"W": 8}]},
