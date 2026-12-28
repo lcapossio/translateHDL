@@ -514,10 +514,11 @@ class Netlist:
         if source is None or isinstance(source, str) or not name \
                 or re.fullmatch(r"n\d+(?:_q)?", name.rpartition(".")[2]):
             return False
-        return self._unit(bit[0]) == self._unit(source[0])
+        return self.unit(bit[0]) == self.unit(source[0])
 
-    def _unit(self, wire: str) -> str:
-        name = self.mod.source.get(wire, wire.lstrip("\\$"))
+    def unit(self, wire: str) -> str:
+        """The instance that a net is in, by its name."""
+        name = self.mod.source.get(wire, wire.lstrip("\\$")).replace(" ", ".")
         while name and name not in self.units:
             name = name.rpartition(".")[0]
         return name

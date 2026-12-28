@@ -423,6 +423,7 @@ class Writes:
     at_once: set[int] = field(default_factory=set)              # set with `=` by one of these
     bodies: list[list[tuple]] = field(default_factory=list)     # of all blocks, see races.Statement
     delayed: set[str] = field(default_factory=set)      # set after a delay, or see races.Source
+    instances: set[str] = field(default_factory=set)    # u.v, without indexes
 
 
 class _Checker:
@@ -933,6 +934,8 @@ class _Checker:
             if node.get("kind") in ("Instance", "InstanceArray", "GenerateBlock",
                                     "GenerateBlockArray", "Subroutine") and node.get("name"):
                 path = (*path, node["name"])
+                if node["kind"] == "Instance":
+                    out.instances.add(without_indexes(".".join(path[1:])))
             elif node.get("branchKind") == "LoopIteration" and path:
                 # The one constant every iteration starts with is its genvar.
                 index = next((n.get("value") for n in node.get("members") or ()

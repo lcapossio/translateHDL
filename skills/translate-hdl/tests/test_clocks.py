@@ -121,6 +121,11 @@ ORDINARY = {
         LATCHED % "always @* if (a[3]) q = a[1:0];", "a[3]", "a[2]"),
     "latch-with-an-enable-from-a-decoder": (
         LATCHED % "always @* if (a[3:2] == 2) q = a[1:0];", "== 2", "== 1"),
+    "latch-of-its-own-module": (
+        "module m(input clk, input [3:0] x, output [1:0] q, output e); reg [3:0] a = 0;\n"
+        "always @(posedge clk) a <= x; assign e = a[3]; hold u(a[3], a[1:0], q); endmodule\n"
+        "module hold(input g, input [1:0] d, output reg [1:0] q);\n"
+        "always @* if (g) q = d; endmodule\n", "a[3], a", "a[2], a"),
     "master-and-slave-latch": (
         "module m(input clk, d, output reg q); reg t;\n"
         "always @* if (!clk) t = d; always @* if (clk) q = t; endmodule\n", "q = t", "q = ~t"),
@@ -133,7 +138,8 @@ ORDINARY = {
 
 def _in(lang: str, text: str) -> str:
     """slang wants a latch to say that it is one."""
-    return text.replace("always @* if", "always_latch if") if lang == "sv" else text
+    return text if lang == "v" else text.replace("always @* if", "always_latch if") \
+        .replace("always @* s =", "always_comb s =")
 
 
 # slang gives a latch an x while it is closed; without a start value that remains.
@@ -186,6 +192,15 @@ REFUSED = {
     "latch-enable-from-a-comparison-over-a-wire": (
         LATCHED, "wire s = a[3:2] == 2; always @* if (s) q = a[1:0];",
         "always @* if (a[3:2] == 2) q = a[1:0];", LATCH),
+    "latch-enable-with-another-name": (
+        LATCHED, "wire s; assign s = a[3]; always @* if (s) q = a[1:0];",
+        "always @* if (a[3]) q = a[1:0];", EARLY),
+    "latch-enable-from-another-block": (
+        LATCHED, "reg s; always @* s = a[3]; always @* if (s) q = a[1:0];",
+        "always @* if (a[3]) q = a[1:0];", EARLY),
+    "latch-that-an-input-closes-and-changes": (
+        LATCHED, "wire s; assign s = x[0] & x[0]; always @* if (clk & ~s) q = {a[0], x[0]};",
+        "always @* if (clk & ~x[0]) q = {a[0], x[0]};", EARLY),
     "latch-enable-over-a-wire-after-its-data": (
         LATCHED, "wire s = ~a[3]; always @* if (s) q = a[1:0];",
         "always @* if (~a[3]) q = a[1:0];", EARLY),

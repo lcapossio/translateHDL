@@ -97,6 +97,7 @@ class Source:
     late: Callable[[str, int], bool] | None = None  # whether the enable of a latch is a wire
     delayed: frozenset[str] = frozenset()   # nets set with `<=` in a block without a clock,
                                             # or after a delay (names without scopes)
+    instances: frozenset[str] = frozenset()     # without indexes, if the netlist lacks them
 
 
 class _Races:
@@ -108,6 +109,7 @@ class _Races:
         for wire in mod.source:
             for at in range(mod.widths[wire]):
                 self.named[self.net.root((wire, at))].append((wire, at))
+        self._made_by: dict[Bit, Bit | str | int | None] | None = None
         self.memories: dict[str, list[int]] = defaultdict(list)     # name -> its read ports
         for i, kind in enumerate(self.net.kinds):
             if kind.startswith("$memrd"):
@@ -117,6 +119,15 @@ class _Races:
         """Name with its scopes, as in the source if it is from there."""
         return self.net.mod.source.get(
             wire, self.known.get(wire, wire).lstrip("\\")).replace(" ", ".")
+
+    def unit(self, wire: str) -> str:
+        """The instance that a net is in."""
+        if not self.source or not self.source.instances:
+            return self.net.unit(wire)
+        name = self.name(wire)
+        while name and sv_ast.without_indexes(name) not in self.source.instances:
+            name = name.rpartition(".")[0]
+        return name
 
     def written(self, i: int) -> list[Bit]:
         """The bits that a register, a latch or a memory port changes."""
@@ -228,10 +239,57 @@ class _Races:
             i = net.driver.get(bit)
             if i is None or i in net.flops or LATCH.match(net.kinds[i]):
                 return False
-            return net.kinds[i] != "$buf" or computed(net.pins[i]["A"][-1 - net.place[bit]])
+            if net.kinds[i] != "$buf":
+                return True
+            source = net.pins[i]["A"][-1 - net.place[bit]]      # slang's `assign w = e;`
+            return bool(units(bit) & units(source)) or computed(source)
 
-        return any(bit in self.named and computed(bit)
+        def units(bit) -> set[str]:
+            return {self.unit(wire) for wire, _ in self.named.get(bit, ())}
+
+        def renamed(bit) -> bool:
+            """Whether a module has two names for it: one is a wire, set a little later."""
+            return len(self.named.get(bit, ())) > len(units(bit))
+
+        return any(renamed(bit) or bit in self.named and computed(bit)
                    for bit in net.cone(enable, through_latches=False))
+
+    def read_over_a_wire(self, start: Iterable, own: set[Bit]) -> bool:
+        """The same in a netlist from before `proc`, for a block that decides on `start`
+        and sets `own`: does it read a net that an `assign` or another block computes?
+        The connection of a port does not count: simulators make one net of it."""
+        if self._made_by is None:
+            mod, self._made_by = self.net.mod, {}
+            for n, (_, ports) in enumerate(mod.cells):
+                for port in self.net._out_ports(n):
+                    self._made_by.update((b, n) for b in mod.bits(ports.get(port, "")))
+            for left, right in mod.connects:
+                self._made_by.update(zip(mod.bits(left), mod.bits(right), strict=False))
+            for lines in mod.processes:
+                always = False
+                for line in lines[sv_feedback.parse_process(lines)[1]:]:
+                    if line.split()[:1] == ["sync"]:
+                        always = line.split()[1:] == ["always"]     # not an `initial`
+                    elif always and (pair := rtlil.assignment(line)):
+                        self._made_by.update((b, None) for b in mod.bits(pair[0]))
+        mod, seen, todo = self.net.mod, set(), list(start)
+        while todo:
+            bit = todo.pop()
+            if bit in seen or isinstance(bit, str) or bit not in self._made_by:
+                continue
+            seen.add(bit)
+            by, public = self._made_by[bit], bit[0] in mod.source
+            if isinstance(by, tuple):
+                if public and (by[0] not in mod.source or self.net.unit(bit[0]) == self.net.unit(by[0])):
+                    return True
+                todo.append(by)
+            elif by is None or public and isinstance(by, int):
+                if bit not in own:
+                    return True
+            elif isinstance(by, int):
+                todo += [b for port, sig in mod.cells[by][1].items()
+                         if port not in self.net._out_ports(by) for b in mod.bits(sig)]
+        return False
 
     # --- the check ---------------------------------------------------------------
     def find(self) -> tuple[str, str]:
@@ -401,8 +459,8 @@ class _Races:
                 continue
             late, cone = self.late(i), set()
             for bit in controls:        # an accepted gate only closes it with its clock
-                gate = net.event(bit, True)
-                cone |= {gate[0]} if gate else net.cone([bit], through_latches=False)
+                gate, behind = net.event(bit, True), net.cone([bit], through_latches=False)
+                cone |= {gate[0], *(behind - set(net.driver))} if gate else behind
             by = {net.driver[b] for b in cone if net.driver.get(b) in net.flops}
             # What changes before a register of the enable does.
             above, own = set(), set().union(*(events[f] for f in by))
@@ -604,7 +662,7 @@ def in_verilog(before: str, after: str, parsed: str) -> str:
     places, late = [], set()
     for n, lines in enumerate(flat.net.mod.processes):
         body, at = sv_feedback.parse_process(lines)
-        clocked = any(re.match(r" *sync (?:posedge|negedge|edge) ", line) for line in lines)
+        clocked = _is_clocked(lines)
         places.append(flat.net.mod.places[n])
         written = set()
         for line in lines[at:]:
@@ -616,8 +674,8 @@ def in_verilog(before: str, after: str, parsed: str) -> str:
         if clocked:
             for bit in named:
                 owners[bit].add(n)
-        elif flat.over_a_wire({flat.net.root(b) for sig in _switches(body)
-                               for b in flat.net.mod.bits(sig)}):
+        elif flat.read_over_a_wire([b for sig in _switches(body) for b in flat.net.mod.bits(sig)],
+                                   written):
             late |= named
 
     def set_with_equals(name: str, at: int) -> bool:
@@ -630,6 +688,10 @@ def in_verilog(before: str, after: str, parsed: str) -> str:
         at_once=set_with_equals, passing=passing,
         writers=lambda name: len(owners.get((name, 0), ())),
         late=lambda *bit: bit in late, delayed=frozenset(delayed)))
+
+
+def _is_clocked(process: list[str]) -> bool:
+    return any(re.match(r" *sync (?:posedge|negedge|edge) ", line) for line in process)
 
 
 def _switches(body: list) -> Iterator[str]:
@@ -674,4 +736,5 @@ def in_systemverilog(netlist: str, writes: sv_ast.Writes) -> str:
             passing[name] |= values
     return _check(netlist, Source(
         owner=owner, at_once=at_once, passing=passing, delayed=frozenset(writes.delayed),
+        instances=frozenset(writes.instances - {""}),
         writers=lambda name: max((len(writes.blocks.get(s, ())) for s in signals(name)), default=0)))

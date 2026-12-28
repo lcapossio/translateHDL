@@ -52,9 +52,10 @@ divergence into a silent one. Identify and match across sides:
   clock is held. Inputs that together make a reset, a clock or the enable of a latch are
   taken to change one at a time, and an input that a latch holds not to change in the
   instant the latch closes.
-- **Time 0** is not modelled: a power-on reset that starts active, or `initial` blocks that
-  give a ripple counter its start values, may cause an edge in simulation before anything
-  else happens. The proof starts from the declared values, without that edge.
+- **Time 0** is not modelled as simulation does it. In the proof, a reset that is active or a
+  latch that is open from the start acts at once; a simulator may wait for a first edge or
+  change. The other way round, `initial` blocks that give a ripple counter its start values
+  may cause an edge in simulation that the proof does not have.
 - **Asynchronous loads**: a register that loads a changing value in its reset branch, or
   has both a set and a reset, SKIPs. The netlist follows the value while the reset is
   active; simulation only loads at the edges in the sensitivity list.
