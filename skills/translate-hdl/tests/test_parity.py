@@ -1835,8 +1835,8 @@ def test_verilog_latch_yosys_gets_wrong_is_never_compared(tmp_path, name):
 LATCH_RESET = {     # Yosys makes the constant an asynchronous reset of the latch
     "mux": ("assign y = s ? 1'b0 : a[0]; always @* if (en) z = y;",
             "assign y = a[0]; always @* if (en) z = s ? 1'b0 : a[0];"),
-    "nested": ("assign y = a == 0 ? 1'b0 : a == 1 ? 1'b1 : s; always @* if (en) z = y;",
-               "assign y = s; always @* if (en) z = a == 0 ? 1'b0 : a == 1 ? 1'b1 : s;"),
+    "nested": ("assign y = a == 0 ? 1'b1 : a == 1 ? 1'b1 : s; always @* if (en) z = y;",
+               "assign y = s; always @* if (en) z = a == 0 ? 1'b1 : a == 1 ? 1'b1 : s;"),
 }
 
 
@@ -1850,6 +1850,14 @@ def test_verilog_logic_shared_with_a_latch_keeps_its_constants(tmp_path, name):
         res = formal_equiv.prove(man)
         assert res.status == SKIP, res.items
         assert "a latch whose multiplexers something else reads" in res.items[0][2]
+
+
+@pytest.mark.skipif(not have("yosys"), reason="needs yosys")
+def test_verilog_register_that_yosys_cannot_start_is_skipped(tmp_path):
+    text = ("module m(input clk, d, output y); reg a = 0, b = 1; always @(posedge clk) begin a <= d;\n"
+            "b <= d; end wire w; assign w = a; assign w = b; assign y = w; endmodule\n")
+    res = formal_equiv.prove(_sv_manifest(tmp_path, ("g.v", text), ("c.v", text)))
+    assert res.status == SKIP and "Conflicting init" in res.items[0][2], res.items
 
 
 @pytest.mark.skipif(not have("yosys"), reason="needs yosys")

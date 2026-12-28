@@ -302,7 +302,13 @@ class Netlist:
                 edge = found[0]
                 # The gate holds its output while the clock is on this level.
                 holds = edge if rising != low else (edge[0], not edge[1])
-                if self._changes_only_at(enable, holds, way | nets):
+                # An input that gates it in two places may give a pulse in between.
+                twice = self.cone([net], self.fixed, through_latches=False) \
+                    & self.cone(enable, self.fixed, through_latches=False) - set(self.driver)
+                # `~clk | x` is not low whenever the clock is high.
+                held = self.level(net, self.settled(dict([holds])))
+                if not twice and held == (inverted == low) \
+                        and self._changes_only_at(enable, holds, way | nets, net):
                     return edge, nets | found[1]
         return None
 
@@ -327,10 +333,10 @@ class Netlist:
         return [((clock[0], False), enable, low) for clock, enable in ((one, two), (two, one))
                 if len(clock) == 1]
 
-    def _changes_only_at(self, bits: Iterable, edge: Event, way: frozenset) -> bool:
+    def _changes_only_at(self, bits: Iterable, edge: Event, way: frozenset, clock) -> bool:
         """Whether registers and latches change these bits at this edge only. An
         input that is no clock itself is taken to change while the clock is held, and
-        it must be read once: `a & ~a` may give a pulse whenever it changes."""
+        it must be read once: `a & ~a` may give a pulse whenever it changes. `clock`: what the gate reads."""
         cone = self.cone(bits, self.fixed, through_latches=False)
         reads = Counter(source for bit in cone if self.driver.get(bit) not in self._state()
                         and bit in self.driver
@@ -346,8 +352,11 @@ class Netlist:
             elif self.kinds[i] == "$dlatch" or i in self.flops:
                 port = "EN" if self.kinds[i] == "$dlatch" else "CLK"
                 level = is_on(self.mod.params[i].get(f"{port}_POLARITY"))
-                own = self.event(self.pins[i][port][0], level, way)
-                if own != edge or any(p in self.pins[i] for p in RESETS):
+                own = self.behind(self.pins[i][port][0], level, way)
+                if not own or own[0] != edge or any(p in self.pins[i] for p in RESETS):
+                    return False
+                # A latch that does not wait for the gate's own clock may open before it.
+                if port == "EN" and clock not in own[1]:
                     return False
                 # `clk & x` low does not say that clk is.
                 if port == "EN" and edge not in self._implied(self.pins[i][port][0], level):
@@ -614,9 +623,11 @@ class Netlist:
                              and (self.kinds[i] not in _BITWISE or bit in self.sources(i, b))]
         return out
 
-    def passed_on(self, latch: int, by_wire: bool = False) -> set[Bit]:
-        """All that the data of a latch depends on while it is open. `by_wire`: the
-        data may still see another level of the enable than the latch does."""
+    def passed_on(self, latch: int, by_wire: bool = False,
+                  renamed: Callable[[Bit], bool] = lambda _: False) -> set[Bit]:
+        """All that the data of a latch depends on while it is open. `by_wire`: the data
+        may still see another level of the enable than the latch does, also by another
+        name of the same net (`renamed`)."""
         if (latch, by_wire) not in self._passed:
             pins = self.pins[latch]
             on = pins["EN"][0] if "EN" in pins else "1", is_on(self.mod.params[latch].get("EN_POLARITY", "1"))
@@ -628,6 +639,10 @@ class Netlist:
                     and (behind := self._passed_by(on[0])) and behind[0] not in levels:
                 on = behind[0], on[1] != behind[1]
                 levels[on[0]] = on[1]
+            if by_wire:
+                # An input or a register is what is behind the wire.
+                levels = {b: v for b, v in levels.items() if b in self.driver
+                          and self.combinational(self.driver[b]) and not renamed(b)}
             known = {} if isinstance(on[0], str) else self.settled(levels)
             self._passed[latch, by_wire] = self.cone(pins.get("D", ()), known)
         return self._passed[latch, by_wire]

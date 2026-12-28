@@ -250,9 +250,25 @@ REFUSED = {
         FOLDED + "always @(posedge c) q <= x; endmodule\n", "clk | (e & n)", "clk", MADE_BY_LOGIC),
     "clock-with-a-pulse-from-an-input": (
         ONLY, "wire n, p; assign n = ~en; assign p = clk & ~(en & n);", "wire p = clk;", MADE_BY_LOGIC),
+    "clock-gated-by-one-input-in-two-places": (
+        ONLY, "wire a, p; assign a = en | ~clk; assign p = a | clk;", "wire p = 1;", MADE_BY_LOGIC),
+    "clock-gated-twice-by-one-input": (
+        ONLY, "wire a, p; assign a = clk | en; assign p = a & ~en;", "wire p = clk & ~en;",
+        MADE_BY_LOGIC),
     "reset-with-a-pulse-that-yosys-removes": (
         FOLDED + "always @(posedge clk or posedge c) if (c) q <= 0; else q <= x; endmodule\n",
         "r | (e & n)", "r", MADE_BY_LOGIC),
+    "latch-enable-from-a-clock-that-an-input-stops": (
+        "module m(input clk, en, x, output reg q); reg a; initial begin a = 0; q = 0; end\n"
+        "always @(posedge clk) a <= x; wire w, p; assign w = ~clk | en; assign p = w & ~a;\n"
+        "always @* if (%s) q = a; endmodule\n", "p", "(~clk | en) & ~a", LATCH),
+    "latch-that-its-only-input-closes": (
+        "module m(input x, output reg q); initial q = 1; wire s; assign s = ~x;\n"
+        "always @* if (%s) q = x; endmodule\n", "s", "~x", EARLY),
+    "latch-that-opens-before-its-gate-closes": (
+        "module m(input clk, en, x, output reg q); reg l; initial begin l = 0; q = 0; end\n"
+        "always @* if (%s) l = x; wire g, p; assign g = clk & en; assign p = g & l;\n"
+        "always @(posedge p) q <= x; endmodule\n", "~clk", "!clk", MADE_BY_LOGIC),
     "latch-enable-with-a-pulse-that-yosys-removes": (
         FOLDED + "always @* if (c) q = x; endmodule\n", "r | (e & n)", "r", LATCH),
     "latch-enable-with-a-pulse-from-an-input": (

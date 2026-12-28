@@ -250,12 +250,13 @@ class _Races:
         def units(bit) -> set[str]:
             return {self.unit(wire) for wire, _ in self.named.get(bit, ())}
 
-        def renamed(bit) -> bool:
-            """Whether a module has two names for it: one is a wire, set a little later."""
-            return len(self.named.get(bit, ())) > len(units(bit))
-
-        return any(renamed(bit) or bit in self.named and computed(bit)
+        return any(self.renamed(bit) or bit in self.named and computed(bit)
                    for bit in net.cone(enable, through_latches=False))
+
+    def renamed(self, bit: Bit) -> bool:
+        """Whether a module has two names for it: one is a wire, set a little later."""
+        names = self.named.get(bit, ())
+        return len(names) > len({self.unit(wire) for wire, _ in names})
 
     def read_over_a_wire(self, start: Iterable, own: set[Bit]) -> bool:
         """The same in a netlist from before `proc`, for a block that decides on `start`
@@ -475,7 +476,7 @@ class _Races:
                 event[0] in above and (late or event not in own)
                 and (event[0], not event[1]) not in clocks for event in events[s])]
             start = above | ({b for b in cone if b not in net.driver} if late else set())
-            if net.passed_on(i, late) & (start | set(net.changed_by(early))):
+            if net.passed_on(i, late, self.renamed) & (start | set(net.changed_by(early))):
                 return self._latch_name(i)
         return ""
 

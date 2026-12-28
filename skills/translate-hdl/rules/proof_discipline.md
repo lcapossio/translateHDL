@@ -29,8 +29,8 @@ divergence into a silent one. Identify and match across sides:
   samples the original clock. A synchronous reset is fine.
 - **Clocks that are compared**: an input clock, also inverted; a register as the clock (a
   divider, a ripple counter); and a clock gated by an AND or OR whose enable changes while
-  the clock is held (set at the other edge, or through a latch) and that reads each input
-  once. Logic counts as written, also where Yosys takes it out: `clk | (e & ~e)` is not
+  the clock is held (set at the other edge, or through a latch that opens on the very net
+  the gate reads), and that reads each input once, over all gates. Logic counts as written, also where Yosys takes it out: `clk | (e & ~e)` is not
   `clk`, as it may pulse. Constants and parameters are followed. Any other clock made by
   logic SKIPs, with "is made by logic": simulation may see an edge there that the netlist
   lacks, or the reverse. Some of those are correct designs, such as a clock multiplexer or

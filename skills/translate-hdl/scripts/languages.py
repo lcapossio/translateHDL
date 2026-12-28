@@ -249,7 +249,10 @@ def _check_latches(root: Path, cmds: list[str], top: str, *then: str) -> str:
              f"write_rtlil {muxed}", "proc_dlatch", f"write_rtlil {latched}", *then]) + "\n")
         if not re.search(rf"(?m)^{_REDUCED}$", out):
             return out      # the design has an error: the caller's own run reports it
-        if not all(f.exists() for f in dumps):
+        if dumps[0].exists() and not dumps[1].exists():
+            why = re.findall(r"(?m)^ERROR: .*", out)
+            raise ToolMissing([f"a Yosys that can build '{top}': {why[-1] if why else out[-300:]}"])
+        if not dumps[0].exists():
             raise RuntimeError(f"yosys wrote no netlist for '{top}': {out[-300:]}")
         try:
             found = latch_check.misread_latches(*(f.read_text(encoding="utf-8", errors="replace")
@@ -389,6 +392,8 @@ def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | No
             raise ToolMissing([f"a Yosys that {_ARRAY_INDEX[wrong].format(array)}; see "
                                "rules/proof_discipline.md)"])
         if not all(f.exists() for f in names[2:]):
+            if refused:
+                raise refused
             why = re.findall(r"(?m)^ERROR: .*", parsed)
             raise ToolMissing([f"a Yosys that can build '{top}': "
                                f"{why[-1] if why else parsed[-300:]}"])
