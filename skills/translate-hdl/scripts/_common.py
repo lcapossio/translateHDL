@@ -74,6 +74,9 @@ class ToolMissing(Exception):
         super().__init__("missing required tool(s): " + ", ".join(tools))
 
 
+COULD_NOT_RUN = "could not run: "       # how the detail of such a FAIL begins
+
+
 @dataclass
 class LayerResult:
     layer: str
@@ -110,6 +113,11 @@ class LayerResult:
             # any skip -> partial; never mistaken for a full proof.
             return SKIP
         return PASS
+
+    def is_error(self) -> bool:
+        """Whether it FAILs without having found anything wrong with a design."""
+        details = [d for _, status, d in self.items if status == FAIL] or [self.detail]
+        return self.rollup() == FAIL and all(d.startswith(COULD_NOT_RUN) for d in details)
 
 
 def have(name: str) -> bool:
@@ -213,8 +221,25 @@ def scratch_script(script: str, root: Path) -> str:
     return script.replace(f" {root.as_posix()}/.", " .")
 
 
+class _Loader(yaml.SafeLoader):
+    """A key given twice is an error: YAML would drop the first without a word,
+    and with it a configuration that may be the one that fails."""
+
+    def compose_mapping_node(self, anchor):
+        node = super().compose_mapping_node(anchor)
+        seen = set()
+        for key, _ in node.value:       # before `<<` brings in the keys of others
+            if key.tag != "tag:yaml.org,2002:merge" and isinstance(key, yaml.ScalarNode):
+                if key.value in seen:
+                    raise yaml.constructor.ConstructorError(
+                        "in a mapping", node.start_mark, f"the key '{key.value}' is given twice",
+                        key.start_mark)
+                seen.add(key.value)
+        return node
+
+
 def load_manifest(path: str | Path) -> dict:
-    data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    data = yaml.load(Path(path).read_text(encoding="utf-8"), _Loader)
     if not isinstance(data, dict):
         # A malformed manifest is bad user input, not a caller type error, so
         # ValueError (what the rest of the ladder catches) stands; TRY004 muted.
@@ -273,12 +298,33 @@ FORMAL_MODULE_KEYS = {"name", "description", "golden_top", "candidate_top", "wra
                       "param_sets", "configs"}
 
 
-def formal_configs(mod: dict) -> list[tuple[dict, dict]]:
+def top_params(man: dict, side: str, top: str | None) -> dict:
+    """The side's own `params`, if this module is its top."""
+    spec = man.get(side) or {}
+    return (spec.get("params") or {}) if top == spec.get("top") else {}
+
+
+def formal_configs(mod: dict, man: dict | None = None) -> list[tuple[dict, dict]]:
     """The golden and candidate parameters of each proof of a `formal` module.
 
     `configs: [{W: 8}]`, without the sides, would prove the defaults and pass
-    for a proof of W=8.
+    for a proof of W=8. So would `params` of a side, if nothing here used them.
     """
+    configs = _formal_configs(mod)
+    own = tuple(top_params(man or {}, side, mod.get(f"{side}_top", mod.get("name")))
+                for side in ("golden", "candidate"))
+    if not any(own):
+        return configs
+    if not (mod.get("configs") or mod.get("param_sets")):
+        return [own]
+    if not any(all(set(o.items()) <= set(c.items()) for o, c in zip(own, config, strict=True))
+               for config in configs):
+        raise ValueError(f"module '{mod.get('name')}': no configuration has the `params` of the "
+                         f"sides ({own[0] or own[1]}), so they would not be proven")
+    return configs
+
+
+def _formal_configs(mod: dict) -> list[tuple[dict, dict]]:
     if "configs" in mod and "param_sets" in mod:
         raise ValueError(f"module '{mod.get('name')}': `configs` and `param_sets` exclude each "
                          "other (`param_sets` sets both sides)")

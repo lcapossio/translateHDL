@@ -28,6 +28,7 @@ test FAIL (xml report scanned for failures), nonzero on infrastructure error.
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import subprocess
 import sys
@@ -149,6 +150,10 @@ def main(argv: list[str] | None = None) -> int:
         "build_dir": str(build_dir),
         "waves": True,
     }
+    # cocotb takes the seed of `random` from the clock: the two sides would not
+    # get the same stimulus. The user may still set one, for both.
+    if not any(os.environ.get(name) for name in ("COCOTB_RANDOM_SEED", "RANDOM_SEED")):
+        test_kwargs["seed"] = 1
     vcd = build_dir / "translatehdl.vcd"        # cocotb itself writes .ghw or .fst
     if args.lang == "vhdl":
         test_kwargs["test_args"] = ghdl_args

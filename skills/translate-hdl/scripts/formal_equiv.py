@@ -109,6 +109,7 @@ import languages
 import netlist_check
 from _common import (
     BOUNDED,
+    COULD_NOT_RUN,
     FAIL,
     N_A,
     PASS,
@@ -1139,7 +1140,7 @@ def _prove_views(root: Path, man: dict, gold_top: str, gate_top: str, gparams: d
         except ToolMissing as exc:
             status, detail = SKIP, str(exc)
         except (RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
-            status, detail = FAIL, f"could not run: {exc}"
+            status, detail = FAIL, f"{COULD_NOT_RUN}{exc}"
         if len(views) > 1:
             detail = f"with{'' if synthesis else 'out'} SYNTHESIS defined: {detail}"
         found.append((status, detail))
@@ -1198,7 +1199,7 @@ def prove(manifest_path: str) -> LayerResult:
             wrapper = mod.get("wrapper")
             # Symmetric param_sets (same on both sides) or per-side configs
             # (e.g. VHDL generic `reset_time` vs Verilog param `RESET_TIME`).
-            for gparams, cparams in formal_configs(mod):
+            for gparams, cparams in formal_configs(mod, man):
                 merged = {**gparams, **cparams}
                 tag = name + ("[" + ",".join(f"{k}={v}" for k, v in merged.items()) + "]"
                               if merged else "")
@@ -1217,7 +1218,7 @@ def prove(manifest_path: str) -> LayerResult:
                     except ToolMissing as exc:
                         status, detail = SKIP, str(exc)
                     except (RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
-                        status, detail = FAIL, f"could not run: {exc}"
+                        status, detail = FAIL, f"{COULD_NOT_RUN}{exc}"
                 if clock_model == "global":
                     detail += " [clock model: global - clock-domain/edge NOT checked]"
                 res.add(tag, status, detail)

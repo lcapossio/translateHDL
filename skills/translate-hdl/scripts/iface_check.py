@@ -164,8 +164,8 @@ def check(manifest_path: str) -> LayerResult:
     cp, cpar, clang = _read_top(root, man["candidate"],
                                 elaboration_params(man, "candidate"))
 
-    iface = man.get("interface", {})
-    port_map: dict[str, str] = iface.get("port_map", {})  # golden -> candidate
+    iface = man.get("interface") or {}
+    port_map: dict[str, str] = iface.get("port_map") or {}  # golden -> candidate
 
     if glang == clang or not port_map:
         # Direct name-based comparison.

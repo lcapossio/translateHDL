@@ -68,6 +68,7 @@ import manifest as manifest_mod
 import netlist_check
 from _common import (
     BOUNDED,
+    COULD_NOT_RUN,
     FAIL,
     N_A,
     PASS,
@@ -83,6 +84,7 @@ from _common import (
     run_output,
     scratch_script,
     tool,
+    top_params,
 )
 
 _DEFAULT_DEPTH = 20
@@ -287,7 +289,7 @@ def _check_module(root: Path, script: str, mode: str, depth: int, timeout: float
             return SKIP, f"yosys cannot elaborate VHDL in this build: {report}"
         # Any other read/elaborate error is reported as such; it must never be
         # mistaken for "this design has no properties".
-        return FAIL, f"yosys error: {report}"
+        return FAIL, f"{COULD_NOT_RUN}yosys error: {report}"
 
     # --- vacuity gate: did the properties we declared actually get in? -------
     found = _count_asserts(stat_json)
@@ -416,7 +418,6 @@ def check(manifest_path: str) -> LayerResult:
         for mod in spec["modules"]:
             name = mod["name"]
             sides = mod.get("sides") or default_sides
-            param_sets = mod.get("param_sets") or [{}]
             for side in sides:
                 side_spec = man[side]
                 lang = languages.get(side_spec["language"])
@@ -427,7 +428,7 @@ def check(manifest_path: str) -> LayerResult:
                 std = languages.side_std(side_spec)
                 expect = _expect_asserts(spec, mod, side)
                 reason, yosys_args = _side_ready(side_spec, root)
-                for i, params in enumerate(param_sets):
+                for i, params in enumerate(mod.get("param_sets") or [top_params(man, side, top)]):
                     tag = f"{name}[{side}" + (
                         "," + ",".join(f"{k}={v}" for k, v in params.items())
                         if params else "") + "]"
@@ -441,7 +442,8 @@ def check(manifest_path: str) -> LayerResult:
                                                       include_dirs=incdirs)
                     except (ToolMissing, RuntimeError) as exc:
                         # This side only: the other one's evidence still counts.
-                        res.add(tag, SKIP if isinstance(exc, ToolMissing) else FAIL, str(exc))
+                        res.add(tag, *((SKIP, str(exc)) if isinstance(exc, ToolMissing)
+                                       else (FAIL, f"{COULD_NOT_RUN}{exc}")))
                         continue
                     script = "\n".join([*_prep(cmds, top, stat_json),
                                         _sat_cmd(mode, depth, _sat_log(stat_json))]) + "\n"

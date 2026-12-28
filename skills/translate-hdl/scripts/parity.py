@@ -38,6 +38,7 @@ import properties
 import synth_compare
 from _common import (
     BOUNDED,
+    COULD_NOT_RUN,
     EXIT,
     FAIL,
     N_A,
@@ -76,7 +77,8 @@ def _run_layer(fn, manifest_path: str, name: str) -> LayerResult:
     except RecursionError:
         return LayerResult(name, SKIP, "the design is nested too deeply for this tool")
     except Exception as exc:  # noqa: BLE001 - a crashing layer is a failure, not a pass
-        return LayerResult(name, FAIL, f"layer crashed: {exc}")
+        # But no evidence against the translation either.
+        return LayerResult(name, FAIL, f"{COULD_NOT_RUN}{type(exc).__name__}: {exc}")
 
 
 def _tags(text: str) -> set[str]:
@@ -111,9 +113,12 @@ def _arguments() -> argparse.Namespace:
     args = parser.parse_args()
     # Each layer would FAIL on it, and `--expect fail` be content.
     try:
-        load_manifest(args.manifest)
+        man = load_manifest(args.manifest)
     except (OSError, ValueError, yaml.YAMLError) as exc:
         parser.error(f"cannot read the manifest {args.manifest}: {exc}")
+    # A misspelt key does nothing, which only the manifest layer would say.
+    if args.only and "MAN" not in args.only and (wrong := manifest_mod.unknown_keys(man)):
+        parser.error("; ".join(f"{where}: {what}" for where, _, what in wrong))
     return args
 
 
@@ -143,7 +148,9 @@ def main() -> int:
     equiv = [(tag, r) for tag, r in results if tag not in PROPERTY_TAGS]
     props = next((r for tag, r in results if tag == "L2b"), None)
 
-    any_fail = any(r.rollup() == FAIL for _, r in equiv)
+    errors = [tag for tag, r in equiv if r.is_error() or (
+        r.rollup() == FAIL and tag in ("MAN", "L1"))]       # these two compare nothing
+    any_fail = any(r.rollup() == FAIL for tag, r in equiv if tag not in errors)
     any_bounded = any(r.rollup() == BOUNDED for _, r in equiv)
     any_skip = any(r.rollup() == SKIP for _, r in equiv)
     # N_A carries no evidence: a run of nothing but N_A layers is not a pass.
@@ -162,6 +169,10 @@ def main() -> int:
     # Natural verdict (independent of --strict / --expect).
     if any_fail:
         verdict, msg = "fail", "a divergence was found. Translation is NOT equivalent."
+    elif errors:
+        # Its own verdict, so that `--expect fail` is not content with it.
+        verdict, msg = "error", (f"{', '.join(errors)} failed without comparing the designs (see "
+                                 "the layer detail). This says nothing about equivalence.")
     elif any_bounded:
         verdict, msg = "bounded", ("no divergence found and bounded-equivalent, but a module "
                                    "is not fully proven (see L2 detail). Stronger engine needed.")
@@ -191,9 +202,12 @@ def main() -> int:
     # equivalence sentence above into "translation is NOT equivalent".
     if props is not None and props.rollup() == FAIL:
         print(f"\n  EQUIVALENCE: {verdict.upper()} - {msg}")
-        verdict, msg = "fail", ("a stated property was violated (see L2b). That localizes "
-                                "a broken contract to one side; it is not by itself an "
-                                "equivalence divergence.")
+        if props.is_error():
+            verdict, msg = "error", "L2b could not run (see the layer detail)."
+        else:
+            verdict, msg = "fail", ("a stated property was violated (see L2b). That localizes "
+                                    "a broken contract to one side; it is not by itself an "
+                                    "equivalence divergence.")
     print(f"\nRESULT: {verdict.upper()} - {msg}")
 
     # --strict refuses a properties layer that was configured but could not run,
@@ -217,11 +231,14 @@ def main() -> int:
         print(f"EXPECT {expect.upper()}: {'OK' if ok else 'MISMATCH (got ' + verdict.upper() + ')'}")
         return EXIT[PASS] if ok else EXIT[FAIL]
 
-    # --strict turns BOUNDED / INCOMPLETE into failures.
-    if strict and verdict in ("bounded", "incomplete"):
+    # --strict turns BOUNDED / INCOMPLETE into failures, and a `formal` section
+    # that proves nothing (switched off, or without a module).
+    if strict and (verdict in ("bounded", "incomplete") or (
+            verdict == "pass" and formal is not None and formal.rollup() == N_A
+            and "formal" in load_manifest(manifest_path))):
         print("RESULT: FAIL (--strict) - not a full proof.")
         return EXIT[FAIL]
-    return {"fail": EXIT[FAIL], "bounded": EXIT[BOUNDED],
+    return {"fail": EXIT[FAIL], "error": EXIT[FAIL], "bounded": EXIT[BOUNDED],
             "incomplete": EXIT[SKIP], "pass": EXIT[PASS]}[verdict]
 
 

@@ -66,7 +66,9 @@ def timescale_to_ps(text: str) -> float:
     return value * factors[unit]
 
 
-Value = str | float         # bits, the highest first, each one of 0 1 x z u; or a real
+# Bits, the highest first, each one of 0 1 x z u; or a real; or, of an event, the
+# time in ps when it was last triggered.
+Value = str | float | int
 
 
 # GHDL writes the nine values of std_logic. A weak 0 or 1 is one to every reader.
@@ -86,6 +88,8 @@ def read_value(line: str) -> tuple[str, Value] | None:
 def same_value(one: Value, two: Value) -> bool:
     """Reals to 9 digits, which every simulator writes. `u` was never driven: VHDL
     says so where Verilog has x or z."""
+    if isinstance(one, int) or isinstance(two, int):
+        return one == two
     if isinstance(one, float) or isinstance(two, float):
         return isinstance(one, float) and isinstance(two, float) and (
             one == two or math.isclose(one, two, rel_tol=1e-9, abs_tol=1e-15))
@@ -100,6 +104,7 @@ def parse_vcd(path: Path, wanted: dict[str, str]) -> dict[str, list[tuple[int, V
     scale_ps = None
     scopes: list[str] = []
     code_to_names: dict[str, list[str]] = {}
+    events: set[str] = set()
     start_idx = 0
     in_defs = True
 
@@ -119,6 +124,8 @@ def parse_vcd(path: Path, wanted: dict[str, str]) -> dict[str, list[tuple[int, V
         elif s.startswith("$var"):
             parts = s.split()
             code = parts[3]
+            if parts[1] == "event":
+                events.add(code)
             ref = " ".join(parts[4:-1])
             code_to_names.setdefault(code, []).append(".".join([*scopes, ref]))
         elif s.startswith("$enddefinitions"):
@@ -145,7 +152,8 @@ def parse_vcd(path: Path, wanted: dict[str, str]) -> dict[str, list[tuple[int, V
 
     # Several names may be one net, which the file has once.
     changes: dict[str, list[tuple[int, Value]]] = {code: [] for code in codes.values()}
-    now = 0
+    now, exact = 0, 0
+    last: dict[str, tuple[int, int]] = {}       # code -> the time of its last change, in ps and as it is
     comment = False
     for line in lines[start_idx:]:
         s = line.strip()
@@ -153,11 +161,17 @@ def parse_vcd(path: Path, wanted: dict[str, str]) -> dict[str, list[tuple[int, V
         if not s or comment:
             comment = comment and not s.endswith("$end")
         elif re.fullmatch(r"#\d+", s):
-            now = round(int(s[1:]) * scale_ps)
+            exact = int(s[1:])
+            now = round(exact * scale_ps)
         elif change := read_value(s):
             code, value = change
             if code in changes:
-                changes[code].append((now, value))
+                before, last[code] = last.get(code), (now, exact)
+                if before and before[0] == now and before[1] != exact:
+                    raise ToolMissing(["a comparison finer than 1 ps, for "
+                                       + ", ".join(sorted(n for n, c in codes.items() if c == code))
+                                       + f", which changes twice within {now} ps"])
+                changes[code].append((now, now if code in events else value))
         elif s.split()[-1] in changes and not s.startswith("$"):
             raise ToolMissing([f"a value of a kind this reads, not `{s[:60]}`, for "
                                + ", ".join(sorted(n for n, c in codes.items()
@@ -230,7 +244,9 @@ def compare(manifest_path: str) -> LayerResult:
         res.detail = "no simulation.waveform section - layer not configured"
         return res
 
-    signals: dict[str, list[str]] = spec["signals"]
+    signals: dict[str, list[str]] = spec.get("signals") or {}
+    if not signals:
+        raise ValueError("waveform: `signals` names nothing to compare")
     start_ps = int(spec.get("start_ps", 0))
 
     cocotb_bench: Path | None = None
@@ -257,8 +273,8 @@ def compare(manifest_path: str) -> LayerResult:
         stops = {"golden": end_of_vcd(gvcd), "candidate": end_of_vcd(cvcd)}
         want_ps = int(spec.get("end_ps", max(stops.values())))
         end_ps = min(want_ps, *stops.values())
-        if start_ps > end_ps:
-            raise ValueError(f"waveform: nothing to compare, start_ps {start_ps} is after "
+        if start_ps >= end_ps:
+            raise ValueError(f"waveform: nothing to compare, start_ps {start_ps} is not before "
                              f"the end ({end_ps} ps)")
         for side, stop in stops.items():
             if stop < want_ps:
@@ -271,6 +287,14 @@ def compare(manifest_path: str) -> LayerResult:
             if silent:
                 res.add(name, SKIP, f"no value in the waveform of the {' and '.join(silent)}")
                 continue
+            events = [bool(ch) and isinstance(ch[0][1], int) for ch in (golden[name], candidate[name])]
+            if any(events):
+                if not all(events):
+                    res.add(name, SKIP, "an event on one side only")
+                    continue
+                # What it did before the window is not compared.
+                for side in (golden, candidate):
+                    side[name] = [(t, v) for t, v in side[name] if t >= start_ps]
             times = sorted({t for ch in (golden[name], candidate[name])
                             for t, _ in ch if start_ps < t <= end_ps} | {start_ps})
             diff = next((t for t in times if not same_value(

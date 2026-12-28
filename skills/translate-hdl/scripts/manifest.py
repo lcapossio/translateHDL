@@ -38,7 +38,8 @@ REQUIRED_SIDE_KEYS = {"language", "top", "sources"}
 # Every key a section may have. One that nothing reads would be believed to do
 # something: `config:` for `configs:` proves the default parameters.
 _ABOUT = "name description"
-_SIDE = f"{_ABOUT} language std top sources include_dirs params"
+_SIM_SIDE = f"{_ABOUT} language std top sources include_dirs"      # a bench sets its parameters
+_SIDE = f"{_SIM_SIDE} params"
 _KEYS = {
     "": f"{_ABOUT} version golden candidate interface formal properties simulation synth",
     "golden": _SIDE,
@@ -59,7 +60,7 @@ _KEYS = {
 }
 for _section in ("trace", "waveform", "testbenches"):
     for _side in ("golden", "candidate"):
-        _KEYS[f"simulation.{_section}.{_side}"] = _SIDE
+        _KEYS[f"simulation.{_section}.{_side}"] = _SIM_SIDE
 
 
 def unknown_keys(node, where: str = "") -> list[tuple[str, str, str]]:
@@ -123,7 +124,7 @@ def validate(man: dict, root: Path) -> list[tuple[str, str, str]]:
                                                   f"simulation.{sect}.{side}"))
     for mod in (man.get("formal") or {}).get("modules") or []:
         try:
-            formal_configs(mod)
+            formal_configs(mod, man)
         except ValueError as exc:
             issues.append(("formal.modules", FAIL, str(exc)))
     issues += validate_properties(man, root)

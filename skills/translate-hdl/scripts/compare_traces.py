@@ -23,6 +23,7 @@ from pathlib import Path
 
 import languages
 from _common import (
+    COULD_NOT_RUN,
     FAIL,
     N_A,
     PASS,
@@ -145,7 +146,7 @@ def compare(manifest_path: str) -> LayerResult:
     print("\n-- candidate trace --\n" + "\n".join(candidate))
 
     if not golden:
-        res.add("trace", FAIL, f"golden produced no '{marker.strip()}' lines")
+        res.add("trace", FAIL, f"{COULD_NOT_RUN}golden produced no '{marker.strip()}' lines")
     elif golden == candidate:
         res.add("trace", PASS, f"{len(golden)} marker lines identical")
     else:

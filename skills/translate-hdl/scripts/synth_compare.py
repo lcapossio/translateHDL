@@ -20,6 +20,7 @@ from pathlib import Path
 
 import languages
 from _common import (
+    COULD_NOT_RUN,
     FAIL,
     N_A,
     PASS,
@@ -117,21 +118,22 @@ def compare(manifest_path: str) -> LayerResult:
         raise ToolMissing(["yosys"])
 
     tol = float(spec.get("tolerance_pct", 5.0))
-    param_sets = spec.get("param_sets") or [{}]
+    sets = [(p, p) for p in spec.get("param_sets") or ()] or [
+        tuple(man[side].get("params") or {} for side in ("golden", "candidate"))]
     with tempfile.TemporaryDirectory(prefix=".synthcmp_", dir=root) as tmpname:
         tmp = Path(tmpname)
         rows = []
-        for i, params in enumerate(param_sets):
-            label = ",".join(f"{k}={v}" for k, v in params.items()) or "default"
+        for i, (gparams, cparams) in enumerate(sets):
+            label = ",".join(f"{k}={v}" for k, v in {**gparams, **cparams}.items()) or "default"
             # Per config: one that cannot run must not hide what the others found.
             try:
-                g = _stats(root, man["golden"], params, tmp, f"g{i}")
-                c = _stats(root, man["candidate"], params, tmp, f"c{i}")
+                g = _stats(root, man["golden"], gparams, tmp, f"g{i}")
+                c = _stats(root, man["candidate"], cparams, tmp, f"c{i}")
             except ToolMissing as exc:
                 res.add(label, SKIP, str(exc))
                 continue
             except (RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
-                res.add(label, FAIL, f"could not run: {exc}")
+                res.add(label, FAIL, f"{COULD_NOT_RUN}{exc}")
                 continue
             ref = g["cells"] or 1
             delta = 100.0 * (c["cells"] - g["cells"]) / ref

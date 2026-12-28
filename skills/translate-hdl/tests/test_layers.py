@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import _cocotb_run
 import compare_traces
 import compare_waveforms
 import formal_equiv
+import iface_check
 import languages
 import lint
 import manifest as manifest_mod
@@ -21,7 +23,7 @@ import parity
 import pytest
 import synth_compare
 import yaml
-from _common import FAIL, PASS, SKIP, ToolMissing, have, tool
+from _common import FAIL, PASS, SKIP, ToolMissing, have, load_manifest, tool
 from test_parity import needs_slang
 
 needs_yosys = pytest.mark.skipif(not have("yosys"), reason="needs yosys")
@@ -322,6 +324,34 @@ end;
         assert got["sda"] == want, res.items
 
 
+@needs_icarus
+def test_waveform_of_an_event(tmp_path):
+    """It is not a level: what counts is when it was triggered."""
+    bench = BENCH % ("event e;", "initial begin %s #20 -> e; #20 $finish; end")
+    for golden, want in (("#20", PASS), ("#30", FAIL)):
+        got, res = _waves(tmp_path, bench % golden, bench % "#20", {"e": ("tb.e", "tb.e")}, end_ps=59)
+        assert got["e"] == want, res.items
+
+
+@needs_icarus
+def test_waveform_that_compares_nothing_is_no_pass(tmp_path):
+    bench = BENCH % ("reg e = 0;", "initial begin #%d e = 1; #50 $finish; end")
+    for window in ({"start_ps": 5, "end_ps": 5}, {"end_ps": 0}):
+        with pytest.raises(ValueError, match="nothing to compare"):
+            _waves(tmp_path, bench % 10, bench % 20, {"e": ("tb.e", "tb.e")}, **window)
+    with pytest.raises(ValueError, match="names nothing"):
+        _waves(tmp_path, bench % 10, bench % 20, {})
+
+
+def test_waveform_with_changes_closer_than_a_picosecond_is_not_compared(tmp_path):
+    vcd = tmp_path / "w.vcd"
+    vcd.write_text("$timescale 1 fs $end\n$scope module tb $end\n$var reg 1 ! s $end\n"
+                   "$upscope $end\n$enddefinitions $end\n#0\n0!\n#5100\n1!\n#5200\n0!\n#9000\n",
+                   encoding="utf-8")
+    with pytest.raises(ToolMissing, match="finer than 1 ps, for s"):
+        compare_waveforms.parse_vcd(vcd, {"s": "tb.s"})
+
+
 def test_waveform_value_of_an_unknown_kind_is_not_skipped_over(tmp_path):
     vcd = tmp_path / "w.vcd"
     vcd.write_text("$timescale 1 ps $end\n$scope module tb $end\n$var string 1 ! s $end\n"
@@ -427,3 +457,129 @@ def test_run_that_was_not_asked_for_does_not_start(tmp_path, monkeypatch, args):
 
 def test_layers_may_be_listed_with_spaces():
     assert parity._tags("L0, L2") == {"L0", "L2"}
+
+
+def _manifest_with(work: Path, old: str, new: str, golden=ADD_VERILOG % 1,
+                   candidate=ADD_VERILOG % "(W == 8 ? 2 : 1)", **sections) -> str:
+    """A manifest of which one piece of text is changed. The two sides differ for W = 8."""
+    path = Path(_manifest(work, golden, candidate, **sections))
+    text = path.read_text(encoding="utf-8")
+    assert old in text, text
+    path.write_text(text.replace(old, new, 1), encoding="utf-8")
+    return str(path)
+
+
+@pytest.mark.parametrize("args", (["--expect", "fail"], ["--only", "L2"]))
+@pytest.mark.parametrize("twice", (
+    "formal:\n  modules: [{name: cnt, param_sets: [{W: 8}]}]\nformal:",
+    "formal:\n  modules: [{name: cnt, param_sets: [{W: 8}], param_sets: [{W: 4}]}]\nold:"))
+def test_key_given_twice_is_refused(tmp_path, monkeypatch, capsys, twice, args):
+    """YAML would keep the last, and the configuration that differs is in the first."""
+    man = _manifest_with(tmp_path, "formal:", twice)
+    monkeypatch.setattr(sys, "argv", ["parity.py", man, *args])
+    with pytest.raises(SystemExit) as stop:
+        parity.main()
+    assert stop.value.code == 2 and "is given twice" in capsys.readouterr().err
+
+
+def test_key_that_overrides_a_merged_one_is_fine(tmp_path):
+    path = tmp_path / "m.yml"
+    path.write_text("x-a: &a {language: vhdl, top: a}\ngolden: {<<: *a, top: b}\n", encoding="utf-8")
+    assert load_manifest(path)["golden"] == {"language": "vhdl", "top": "b"}
+
+
+@needs_yosys
+def test_parameters_of_a_side_are_those_that_are_proven(tmp_path):
+    """The two differ for W = 8, which is what the manifest says the sides have."""
+    at_8 = "top: cnt\n  params: {W: 8}\n"
+    man = _manifest_with(tmp_path, "top: cnt\n", at_8)
+    Path(man).write_text(at_8.join(Path(man).read_text(encoding="utf-8").rsplit("top: cnt\n", 1)),
+                         encoding="utf-8")
+    assert formal_equiv.prove(man).status == FAIL
+    # A list that leaves W = 8 out is no proof of what the sides are.
+    for module, want in (({"param_sets": [{"W": 8}]}, FAIL), ({"param_sets": [{"W": 4}]}, None)):
+        data = load_manifest(man)
+        data["formal"]["modules"][0].update(module)
+        Path(man).write_text(yaml.safe_dump(data), encoding="utf-8")
+        if want:
+            assert formal_equiv.prove(man).status == want
+        else:
+            assert manifest_mod.run(man).status == FAIL
+            with pytest.raises(ValueError, match="would not be proven"):
+                formal_equiv.prove(man)
+
+
+def test_parameters_of_a_bench_are_refused(tmp_path):
+    side = {"language": "verilog", "top": "tb", "sources": ["golden.v"]}
+    man = _manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 1, simulation={"trace": {
+        "golden": {**side, "params": {"W": 8}}, "candidate": side}})
+    assert "unknown key 'params'" in str(manifest_mod.run(man).items)
+
+
+def test_misspelt_key_is_refused_with_only_one_layer(tmp_path, monkeypatch, capsys):
+    man = _manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 1, simulaton={})
+    monkeypatch.setattr(sys, "argv", ["parity.py", man, "--only", "L0"])
+    with pytest.raises(SystemExit) as stop:
+        parity.main()
+    assert stop.value.code == 2 and "'simulaton'" in capsys.readouterr().err
+
+
+@needs_yosys
+def test_strict_wants_a_formal_section_to_prove_something(tmp_path, monkeypatch, capsys):
+    trace = {side: {"language": "verilog", "top": "tb", "sources": ["tb.v", f"{side}.v"]}
+             for side in ("golden", "candidate")}
+    (tmp_path / "tb.v").write_text(TB_VERILOG, encoding="utf-8")
+    for formal in ({"modules": []}, {"enabled": False}):
+        man = Path(_manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 1, simulation={"trace": trace}))
+        data = load_manifest(man)
+        data["formal"] = formal
+        man.write_text(yaml.safe_dump(data), encoding="utf-8")
+        code, out = _parity(monkeypatch, capsys, str(man), "--only", "L2,L3a", "--strict")
+        assert code != 0, out
+
+
+@pytest.mark.parametrize("args", ([], ["--strict"], ["--expect", "fail"]))
+def test_layer_that_crashes_is_no_divergence(tmp_path, monkeypatch, capsys, args):
+    def crash(_):
+        raise KeyError("EN")
+
+    man = _manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 1)
+    monkeypatch.setattr(parity, "LAYERS", [("L2", "formal SEC", crash)])
+    code, out = _parity(monkeypatch, capsys, man, "--only", "L2", *args)
+    assert code != 0 and "NOT equivalent" not in out and "RESULT: ERROR" in out, out
+
+
+def test_empty_interface_section_is_like_none(tmp_path):
+    man = _manifest_with(tmp_path, "formal:", "interface:\nformal:", candidate=ADD_VERILOG % 1)
+    assert iface_check.check(man).rollup() == PASS
+
+
+def test_both_sides_get_the_same_random_numbers(tmp_path, monkeypatch):
+    """cocotb takes its seed from the clock, unless it is given one."""
+    given = []
+
+    class Runner:
+        def build(self, **_):
+            pass
+
+        def test(self, **kwargs):
+            given.append(kwargs.get("seed"))
+            (tmp_path / "results.xml").write_text(
+                "<testsuites><testsuite><testcase/></testsuite></testsuites>", encoding="utf-8")
+            return tmp_path / "results.xml"
+
+    module = types.ModuleType("cocotb_tools.runner")
+    module.get_runner = lambda _: Runner()
+    monkeypatch.setitem(sys.modules, "cocotb_tools", types.ModuleType("cocotb_tools"))
+    monkeypatch.setitem(sys.modules, "cocotb_tools.runner", module)
+    monkeypatch.setattr(_cocotb_run.shutil, "which", lambda name: name)
+    for name in ("COCOTB_RANDOM_SEED", "RANDOM_SEED"):
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / "bench.py").touch()
+    (tmp_path / "d.v").touch()
+    args = ["--sim", "icarus", "--lang", "verilog", "--top", "d", "--bench",
+            str(tmp_path / "bench.py"), "--build-dir", str(tmp_path), "--sources", "d.v"]
+    assert _cocotb_run.main(args) == 0
+    monkeypatch.setenv("COCOTB_RANDOM_SEED", "7")
+    assert _cocotb_run.main(args) == 0
+    assert given == [1, None]       # then cocotb reads the variable, on both sides
