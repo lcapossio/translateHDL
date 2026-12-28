@@ -6,8 +6,11 @@
 `proc_dlatch` makes a latch by cutting the "keep the old value" arm out of the
 multiplexers that drive it. If anything else reads one of them, as `y` does in
 `always @* begin if (en) t = d; y = t; end`, it loses the held value too, and
-a wrong translation can be proven. This reads the netlist as it is just before
-that pass and names such a latch, so that the design is not compared at all.
+a wrong translation can be proven. Newer versions also turn an arm that is a
+constant into an asynchronous reset, and cut it out in the same way: with
+`assign y = rst ? 0 : d; always @* if (en) q = y;`, y ignores the reset. This
+reads the netlist as it is just before that pass and names such a latch, so
+that the design is not compared at all.
 """
 
 from __future__ import annotations
@@ -133,7 +136,7 @@ def _split(text: str) -> tuple[str, str]:
 
 
 def _shared(mod: _Module) -> set[str]:
-    """Latched signals of `mod` whose held value something else reads."""
+    """Latched signals of `mod` that share a multiplexer which Yosys changes."""
     alias = {}
     cells = []
     joins = [(mod.bits(a), mod.bits(b)) for a, b in mod.connects]
@@ -188,13 +191,13 @@ def _shared(mod: _Module) -> set[str]:
                 uses[src] += 1
                 if uses[src] == 1 and src is not None:
                     todo.append(src)
-        carries = {q}
+        carries = {q, None}     # what is cut out: the held value, and constants
         while True:
             more = {b for b in order if b not in carries and carries & set(muxes[b])}
             if not more:
                 break
             carries |= more
-        if any(readers[b] != uses[b] for b in carries - {q}):
+        if any(readers[b] != uses[b] for b in carries - {q, None}):
             found.add(q[0])
     return found
 

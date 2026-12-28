@@ -255,7 +255,7 @@ def _check_latches(root: Path, cmds: list[str], top: str, *then: str) -> str:
         except ValueError as exc:
             raise ToolMissing([f"a way to check the latches of '{top}': {exc}"]) from exc
     if found:
-        raise ToolMissing([f"a Yosys that models a latch read in the block that holds it: "
+        raise ToolMissing([f"a Yosys that models a latch whose multiplexers something else reads: "
                            f"{', '.join(found)} (see rules/proof_discipline.md)"])
     return out
 

@@ -962,6 +962,17 @@ CLK = "always @(posedge clk) "
 CHILD = ("endmodule\nmodule sub(input c, input [3:0] d, output reg [3:0] o);\n"
          "initial o = 0; always @(posedge c) o = d;")
 # body, the register the message must name
+@needs_slang
+def test_sv_latch_with_no_name_for_its_net_does_not_stop_the_check(tmp_path):
+    # The static function shares its result with the latch.
+    body = ("function [3:0] fn(input [3:0] x); fn = {x[2:0], x[3]}; endfunction\n"
+            "reg [3:0] r = 0, l = 0, q = 0; assign y = {4'd0, q};\n"
+            "always @(posedge clk) r <= a; always @* if (!clk) l = fn(r);\n"
+            "always @(posedge clk) q <= fn(l);")
+    res = _verdict(tmp_path, _source(body, "sv"), _source(body, "sv"), "x")
+    assert res.status == SKIP and "fn.x" in res.items[0][2], res.items
+
+
 RACES = {
     "direct": (QR + CLK + "q = a;\n" + CLK + "r <= q;", "q"),
     "through-an-assign": (QR + "wire [3:0] w = q + 1;\n" + CLK + "q = a;\n" + CLK + "r <= w;", "q"),
@@ -1041,6 +1052,16 @@ RACES = {
         "reg [3:0] m [0:3]; integer i; initial for (i = 0; i < 4; i = i + 1) m[i] = 0;\n"
         "assign y = {4'd0, m[a[3:2]]};\n" + CLK + f"if (a[2]) m[b[1:0]] {op} a;\n"
         + CLK + f"if (en) m[a[1:0]] {op} b;", "m") for how, op in (("blocking", "="), ("nonblocking", "<="))},
+    "bits-of-the-same-name": (
+        "reg [3:0] s = 0; reg [3:0] r = 0; assign y = {4'd0, r};\n" + CLK + "s[3:1] = s[2:0];\n"
+        + CLK + "s[0] <= en;\n" + CLK + "r <= s;", "s"),
+    "words-of-the-same-name": (
+        "reg [3:0] m [0:3]; reg [3:0] r = 0; integer i; initial for (i = 0; i < 4; i = i + 1)\n"
+        "m[i] = i; assign y = {4'd0, r};\n" + CLK + "m[b[1:0]] = m[a[1:0]];\n"
+        + CLK + "r <= m[b[1:0]];", "m"),
+    "variable-of-a-named-block": (
+        "reg [3:0] r = 0; assign y = {4'd0, r};\n" + CLK + "begin : k reg [3:0] t; t = a; end\n"
+        + CLK + "r <= k.t;", "k.t"),
     "clock-that-a-block-sets-twice": (
         "reg [3:0] r = 0; assign y = {4'd0, r}; reg g;\n"
         "always @* begin g = 0; if (en) g = clk; end\nalways @(posedge g) r <= a;", "g"),

@@ -189,7 +189,7 @@ class _Races:
                     owner = self.source.owner(*self._in_source(self.named.get(bit, [bit])[0]))
                     for edge in self.events(net.driver[bit]):
                         yield edge, owner, i
-            if any(self.late(b) for b in self.written(i)):
+            if self.late(i):
                 for edge in self._turns(enable, not self._level(i, "EN")):
                     yield edge, None, i
 
@@ -207,10 +207,11 @@ class _Races:
         return [i for i, kind in enumerate(self.net.kinds) if LATCH.match(kind)
                 and not isinstance(self.net.pins[i]["EN"][0], str)]
 
-    def late(self, latch: Bit) -> bool:
+    def late(self, latch: int) -> bool:
+        """Whether something else than its own block computes the enable of a latch."""
         if self.source.late:
-            return self.source.late(*self._in_source(latch))
-        return self.over_a_wire(self.net.pins[self.net.driver[self.net.root(latch)]]["EN"])
+            return any(self.source.late(*self._in_source(b)) for b in self.written(latch))
+        return self.over_a_wire(self.net.pins[latch]["EN"])
 
     def over_a_wire(self, enable: Iterable) -> bool:
         """Whether something else than the block itself computes its enable."""
@@ -402,15 +403,20 @@ class _Text:
             self.subs[_plain(sub.name)].append(sub)
         self.bodies: dict[str, list[Statement]] = {}
 
-    def statements(self, node, local: frozenset[str] = frozenset()) -> list[Statement]:
-        """`local`: the variables of the subroutine or block around the node."""
+    def statements(self, node, local: frozenset[str] | None = None) -> list[Statement]:
+        """`local`: the variables of the subroutine around the node, which every call has
+        for itself. Those of a named block are registers that others may read."""
         kind = node.kind
         if kind in ("AST_WIRE", "AST_MEMORY"):
             return []
-        local |= {w.name.lstrip("\\") for w in node.children if w.kind in ("AST_WIRE", "AST_MEMORY")}
+        if local is not None:
+            local |= {w.name.lstrip("\\") for w in node.children
+                      if w.kind in ("AST_WIRE", "AST_MEMORY")}
         if kind in ("AST_ASSIGN_EQ", "AST_ASSIGN_LE"):
             target, value = node.children[:2]
-            if target.kind == value.kind == "AST_IDENTIFIER" and target.name == value.name:
+            # `q = q` sets nothing; `q[1] = q[0]` does.
+            if target.kind == value.kind == "AST_IDENTIFIER" and target.name == value.name \
+                    and not target.children and not value.children:
                 return self.statements(value, local)
             return self.statements(value, local) + self._sets(
                 target, _constant(value), kind == "AST_ASSIGN_EQ", local)
@@ -435,9 +441,9 @@ class _Text:
         return out
 
     @staticmethod
-    def _sets(target, value, at_once: bool, local: frozenset[str]) -> list[Statement]:
+    def _sets(target, value, at_once: bool, local: frozenset[str] | None) -> list[Statement]:
         return [("set", _plain(n), value, at_once) for n in dict.fromkeys(_targets(target))
-                if n not in local]
+                if n not in (local or ())]
 
     def body(self, name: str) -> list[Statement]:
         """What a call of this subroutine sets outside it."""

@@ -91,6 +91,9 @@ divergence into a silent one. Identify and match across sides:
 - A Verilog latch read in the block that holds it
   (`always @* begin if (en) t = d; y = t; end`) SKIPs: Yosys gives `y` the wrong
   value there. On a copy, move the read to its own `always @*` or `assign`.
+  So does a multiplexer with a constant that a latch shares with something else
+  (`assign y = rst ? 0 : d;` and `always @* if (en) q = y;`): newer versions make the
+  constant a reset of the latch and drop it from `y`. Assign `y` in an `always @*`.
 - Verilog `full_case` on a combinational `case` that leaves values uncovered SKIPs:
   Yosys makes them don't-cares, simulation holds the old value. Add a `default`.
   `parallel_case` is ignored: the first match wins, as in simulation.

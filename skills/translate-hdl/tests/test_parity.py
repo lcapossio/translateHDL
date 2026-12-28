@@ -1827,7 +1827,27 @@ def test_verilog_latch_yosys_gets_wrong_is_never_compared(tmp_path, name):
     for man in (_sv_manifest(tmp_path, good, bad), _sv_manifest(tmp_path, bad, good)):
         res = formal_equiv.prove(man)
         assert res.status == SKIP, res.items
-        assert "latch read in the block" in res.items[0][2]
+        assert "a latch whose multiplexers something else reads" in res.items[0][2]
+
+
+LATCH_RESET = {     # Yosys makes the constant an asynchronous reset of the latch
+    "mux": ("assign y = s ? 1'b0 : a[0]; always @* if (en) z = y;",
+            "assign y = a[0]; always @* if (en) z = s ? 1'b0 : a[0];"),
+    "nested": ("assign y = a == 0 ? 1'b0 : a == 1 ? 1'b1 : s; always @* if (en) z = y;",
+               "assign y = s; always @* if (en) z = a == 0 ? 1'b0 : a == 1 ? 1'b1 : s;"),
+}
+
+
+@pytest.mark.skipif(not have("yosys"), reason="needs yosys")
+@pytest.mark.parametrize("name", LATCH_RESET)
+def test_verilog_logic_shared_with_a_latch_keeps_its_constants(tmp_path, name):
+    head = LATCH_HEAD.replace("output reg y", "output y")
+    golden, wrong = (f"{head}{b}\nendmodule\n" for b in LATCH_RESET[name])
+    for man in (_sv_manifest(tmp_path, ("g.v", golden), ("c.v", wrong)),
+                _sv_manifest(tmp_path, ("g.v", wrong), ("c.v", golden))):
+        res = formal_equiv.prove(man)
+        assert res.status == SKIP, res.items
+        assert "a latch whose multiplexers something else reads" in res.items[0][2]
 
 
 @pytest.mark.skipif(not have("yosys"), reason="needs yosys")
@@ -1852,6 +1872,9 @@ LATCHES = {     # ordinary latches: body, right and wrong translation
                "always @* begin y = t; z = 0; end",
                "always @* if (en) t = s ? a[0] : a[1]; always @* begin y = t; z = 0; end",
                "always @* if (en) t = s ? a[1] : a[0]; always @* begin y = t; z = 0; end"),
+    "own-reset": ("always @* if (s) t = 0; else if (en) t = a[0]; always @* begin y = t; z = 0; end",
+                  "always @* t = s ? 1'b0 : en ? a[0] : t; always @* begin y = t; z = 0; end",
+                  "always @* if (s) t = 0; else if (en) t = a[1]; always @* begin y = t; z = 0; end"),
     "function": ("function g; input q; reg r; begin r = ~q; g = r; end endfunction\n"
                  "always @* begin y = 0; z = 0; if (en) y = g(a[0]); end",
                  "always @* begin y = en & ~a[0]; z = 0; end",
