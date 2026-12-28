@@ -188,6 +188,8 @@ def test_properties_layer_self_validates():
     path = _mutated(lambda m: m["properties"].pop("single_clock"))
     try:
         assert _status(properties.check(path)) == FAIL
+        out = _parity_out(path, "--only", "L2b")    # no property was violated
+        assert "RESULT: ERROR" in out and "violated" not in out, out
     finally:
         Path(path).unlink(missing_ok=True)
 

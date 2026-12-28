@@ -402,7 +402,7 @@ def check(manifest_path: str) -> LayerResult:
         res.status = FAIL
         res.detail = "invalid `properties` section"
         for tag, _, detail in bad:
-            res.add(tag, FAIL, detail)
+            res.add(tag, FAIL, f"{COULD_NOT_RUN}{detail}")
         return res
 
     mode = str(spec.get("mode", "prove")).lower()
