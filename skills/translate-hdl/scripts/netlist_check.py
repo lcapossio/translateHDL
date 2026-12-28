@@ -47,16 +47,15 @@ def _files(tmp: Path, tag: str) -> dict[str, Path]:
 
 
 def commands(tmp: Path, tag: str, rtlil_file: str) -> list[str]:
-    """Yosys commands that record the design as written, and do an `opt_expr -keepdc`.
+    """Yosys commands that record the design as written; they leave it unchanged.
 
-    Run them after `proc -noopt; flatten`, before anything optimises: that would
-    also remove a clock such as `clk & ~clk`. `rtlil_file` is the path Yosys can
-    write the netlist to.
+    Run them after `proc; flatten`, before anything optimises. `rtlil_file` is
+    the path Yosys can write the netlist to.
     """
     f = _files(tmp, tag)
     for path in f.values():
         path.unlink(missing_ok=True)
-    return [f"write_rtlil {f['before'].as_posix()}", "opt_expr -keepdc", "design -push-copy",
+    return ["design -push-copy",
             f"tee -q -o {f['stat'].as_posix()} stat -json",
             f"tee -q -o {f['check'].as_posix()} check",
             f"write_rtlil {rtlil_file}",
@@ -65,6 +64,15 @@ def commands(tmp: Path, tag: str, rtlil_file: str) -> list[str]:
             "opt_expr", "opt_clean -purge",
             f"tee -q -o {f['used'].as_posix()} check",
             "design -pop"]
+
+
+def simplify_commands(tmp: Path, tag: str) -> list[str]:
+    """The `opt_expr -keepdc` that ends `proc`, after a record of the flat design
+    without it: it removes a clock such as `clk & ~clk`. Run them after `proc -noopt`
+    and before `flatten`, as `proc` does: over module borders it also removes loops."""
+    return ["design -push-copy", "flatten",
+            f"write_rtlil {_files(tmp, tag)['before'].as_posix()}",
+            "design -pop", "opt_expr -keepdc"]
 
 
 def loop_commands(tmp: Path, tag: str) -> list[str]:

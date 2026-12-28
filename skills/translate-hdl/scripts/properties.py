@@ -133,7 +133,7 @@ def _prep(cmds: list[str], top: str, stat_json: Path) -> list[str]:
     return [
         "design -reset", *cmds,
         f"hierarchy -top {top}", *netlist_check.FLATTEN_ALL,
-        "proc -noopt", "flatten",
+        "proc -noopt", *netlist_check.simplify_commands(tmp, stat_json.stem), "flatten",
         *netlist_check.commands(tmp, stat_json.stem,
                                 netlist_check.rtlil_path(tmp, stat_json.stem).as_posix()),
         # An assertion that sees an x fails in simulation, and `opt` picks the

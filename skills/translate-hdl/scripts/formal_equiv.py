@@ -474,7 +474,8 @@ def _list_names(root: Path, cmds: list[str], top: str, clock_model: str,
     cells = _write_cells(tmp)
     record = netlist_check.commands(tmp, tag, netlist_check.rtlil_path(tmp, tag).as_posix())
     script = "\n".join([*_normalize(cmds, top, clock_model, tuple(record), tuple([
-                            *_proc_keeping_x(cells, lossy=("proc_rmdead", "proc_rom"))])),
+                            *_proc_keeping_x(cells, lossy=("proc_rmdead", "proc_rom")),
+                            *netlist_check.simplify_commands(tmp, tag)])),
                         *(f"tee -q -o {f.as_posix()} select -list {sel}"
                           for f, sel in zip(files, ("w:*", "i:*", "o:*"))),
                         *netlist_check.loop_commands(tmp, tag)]) + "\n"

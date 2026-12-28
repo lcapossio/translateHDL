@@ -32,13 +32,29 @@ divergence into a silent one. Identify and match across sides:
   the clock is held (set at the other edge, or through a latch). Any other clock made by
   logic SKIPs, with "is made by logic": simulation may see an edge there that the netlist
   lacks, or the reverse. Some of those are correct designs, such as a clock multiplexer or
-  a divider with a bypass. So does an asynchronous reset made from a register that changes
-  at an edge of a signal in that same logic, from one that another register resets, or from
-  registers on different clocks if one of these is divided.
+  a divider with a bypass.
+- **Asynchronous resets that are compared**: an input or a register, or logic from inputs
+  and at most one register bit that reads each of them once, without the clock or a memory.
+  Else L2 SKIPs, as the reset may have a pulse that only simulation shows. That includes
+  correct designs: a reset decoded from a counter (`cnt == 15`), or a reset synchronizer with
+  a scan bypass. A register that is part of that logic may not have a reset of its own.
+- **Latches that are compared**: the enable is computed in the block of the latch (or comes
+  over a wire from inputs and one register bit), from registers on one clock edge, or is the
+  clock, plain or safely gated. What the latch holds may not change before that enable closes
+  it. Else L2 SKIPs.
+- **Clocks that arrive late**: every VHDL signal assignment on the way of a clock
+  (`clk2 <= clk;`, `nclk <= not clk;`, `gclk <= clk and en;`) delays it by a delta cycle, and
+  in Verilog so does `<=` in a block without an edge, or a `#` delay. A register on such a
+  clock that samples one on the original clock gets the new value in simulation, so L2
+  SKIPs. Two groups of registers that do not read each other are fine.
 - **Inputs at a clock edge**: an input, a reset included, is taken not to change in the
   very instant of a clock edge, and an input that gates a clock to change only while the
-  clock is held.
-  In VHDL, `clk2 <= clk;` delays the clock by a delta cycle; that is **not** modelled.
+  clock is held. Inputs that together make a reset, a clock or the enable of a latch are
+  taken to change one at a time, and an input that a latch holds not to change in the
+  instant the latch closes.
+- **Time 0** is not modelled: a power-on reset that starts active, or `initial` blocks that
+  give a ripple counter its start values, may cause an edge in simulation before anything
+  else happens. The proof starts from the declared values, without that edge.
 - **Asynchronous loads**: a register that loads a changing value in its reset branch, or
   has both a set and a reset, SKIPs. The netlist follows the value while the reset is
   active; simulation only loads at the edges in the sensitivity list.
@@ -125,6 +141,9 @@ divergence into a silent one. Identify and match across sides:
 - A Verilog write to a part of a memory word that does not end at bit 0 (`reg [0:7] m [0:3]`,
   `reg [8:1] m [0:3]`) SKIPs: Yosys writes other bits. Declare the word as `[n:0]` on a
   copy, or write it whole.
+- A Verilog function or task that uses what an earlier call left behind SKIPs, such as a
+  function that does not set its result on every path: simulation returns the old value,
+  Yosys an x. Set the result, and each local variable, first.
 - `x` in a Verilog `case` item SKIPs on Yosys 0.63, which takes it as a wildcard.
 - Some `for` loops in an `initial` SKIP on Yosys 0.63, which crashes reading them.
 - A memory that two clocked blocks write SKIPs, also with `<=`: if both write one word at

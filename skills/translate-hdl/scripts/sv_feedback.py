@@ -88,6 +88,49 @@ def values_of(mod: rtlil.Module, body: list, wanted: set, out: list[str]) -> set
     return wanted
 
 
+def _sets(mod: rtlil.Module, body: list, reads: dict, decided_by: tuple = ()) -> None:
+    """Add to `reads` what each bit that this code sets is computed from."""
+    for target, value in body:
+        if isinstance(value, str):
+            for bit, val in zip(mod.bits(target), mod.bits(value), strict=False):
+                reads.setdefault(bit, set()).update((val, *decided_by))
+        else:
+            for _, arm in value:
+                _sets(mod, arm, reads, (*decided_by, *mod.bits(target)))
+
+
+def stale_locals(netlist: str) -> list[str]:
+    """Variables of Verilog functions and tasks, the result of a function among
+    them, whose value of an earlier call something uses. Simulation keeps that
+    value; Yosys gives the variable an x between two calls (`update t 1'x`), so
+    in a netlist from before `proc` nothing should depend on its own name."""
+    known, out = rtlil.names(netlist), set()
+    for mod in rtlil.modules(netlist):
+        reads: dict = {}
+        kept, todo = set(), [b for _, right in mod.connects for b in mod.bits(right)]
+        todo += [b for _, ports in mod.cells for port, sig in ports.items()
+                 if port not in _OUTPUTS for b in mod.bits(sig)]
+        for proc in mod.processes:
+            body, at = parse_process(proc)
+            _sets(mod, body, reads)
+            for line in proc[at:]:
+                pair = rtlil.assignment(line)
+                if pair and set(mod.bits(pair[1])) == {"x"}:
+                    kept |= set(mod.bits(pair[0]))
+                elif pair:
+                    todo += mod.bits(pair[1])
+                elif line.split()[:1] in (["memwr"], ["sync"]):
+                    todo += mod.bits(line.split(None, 2)[2] if len(line.split()) > 2 else "")
+        seen: set = set()
+        while todo:
+            bit = todo.pop()
+            if bit not in seen and not isinstance(bit, str):
+                seen.add(bit)
+                todo += reads.get(bit, ())
+        out |= {known.get(b[0], b[0]).lstrip("\\") for b in seen & kept}
+    return sorted(out)
+
+
 def _inputs(mod: rtlil.Module) -> dict[str, list[str]]:
     """What each wire without a name in the source is computed from."""
     out: dict[str, list[str]] = {}

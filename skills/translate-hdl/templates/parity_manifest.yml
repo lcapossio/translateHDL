@@ -134,7 +134,8 @@ simulation:
     # the testbenches/stimulus-isomorphism check below is your safety net.
     #
     # OPTION B (recommended for nontrivial cores): one cocotb (Python) bench
-    # drives BOTH sims; stimulus is identical by construction.
+    # drives BOTH sims; the stimulus is the same, also from `random`
+    # (both sides get one seed; set COCOTB_RANDOM_SEED for another).
     # Uncomment the next line (and drop bench files from each side's sources)
     # to use it. Requires pip install cocotb cocotb-tools, plus GHDL with VHPI
     # (OSS CAD Suite ships this) and Icarus.

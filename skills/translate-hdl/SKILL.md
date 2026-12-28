@@ -35,7 +35,7 @@ Triggers: *"translate/port/convert this VHDL to Verilog"* (or the reverse),
    kind, FSM encoding, port names. Faithfulness keeps L2 push-button.
 4. **Write a manifest** from [templates/parity_manifest.yml](templates/parity_manifest.yml).
    *Optional:* `simulation.{trace,waveform}.cocotb_bench:` lets one Python
-   testbench drive both sides (stimulus identical by construction).
+   testbench drive both sides (same stimulus, also from `random`).
 5. **Run**: `python scripts/parity.py path/to/parity.yml --strict`
 6. **Report** per [rules/proof_discipline.md](rules/proof_discipline.md): state
    the assumptions, deliver the evidence packet, and never present simulation
@@ -58,7 +58,8 @@ async resets become solver inputs, so a register on the wrong clock, edge or
 reset domain is a divergence. `global` (one implicit clock, `async2sync`) is
 cheaper but does not check clock assignment, and its verdicts say so. A clock made
 by logic is compared only if it is divided or safely gated, and a divided one only with
-no asynchronous reset or a single one from an input, else L2 SKIPs. Needs a
+no asynchronous reset or a single one from an input. Resets made by logic, latches and
+delayed clocks are compared only in simple forms known to be safe. Else L2 SKIPs. Needs a
 Yosys with `rename -unescape` (0.63 tested); without it L2 SKIPs. SystemVerilog
 needs a newer one (0.72 tested): 0.63 misreads some of it, so it SKIPs.
 
@@ -69,13 +70,16 @@ needs a newer one (0.72 tested): 0.63 misreads some of it, so it SKIPs.
 | **PASS** | 0 | every executed layer agrees. A *closed* `equiv_induct` plus its base case (checked from the initial values) is **unbounded** — holds for all time. |
 | **BOUNDED** | 77 | induction did not close, but no counterexample within `formal.bounded_depth` solver steps (2 steps per clock edge under the default `clk2fflogic` clock model). Strong evidence, **not a full proof**. |
 | **FAIL** | 1 | a real divergence, with a concrete counterexample (cycle + input vectors). |
+| **ERROR** | 1 | a layer could not run (a crash, a wrong manifest, a bench that stops with an error). Says nothing about equivalence. |
 | **INCOMPLETE** | 77 | a layer SKIPped (missing tool), or no layer that compares behaviour (L2, L3a, L3b) ran. Never a false PASS. |
 | **N/A** | — | an *optional* layer had nothing configured. Carries no evidence, so it can never produce a PASS on its own. |
 
-`--strict` turns BOUNDED and SKIP into FAIL (use in CI). `--expect
+`--strict` turns BOUNDED and SKIP into FAIL, and so does a `formal` section that proves
+nothing (use in CI). `--expect
 pass|fail|bounded|incomplete` asserts a specific verdict; `--only L0,L2` runs a
 subset. An unknown or repeated option, an unknown layer or a manifest that cannot
-be read is an error (exit 2), and a manifest key that no layer reads FAILs. A
+be read is an error (exit 2). A manifest key that no layer reads or that is given twice,
+and `params` of a side that no proven configuration has, are errors too. A
 property-only run (`--only L2b`) is INCOMPLETE by construction - assert it with
 `--expect incomplete --strict`, which still fails if L2b itself proved nothing.
 

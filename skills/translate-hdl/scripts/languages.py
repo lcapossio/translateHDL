@@ -394,6 +394,11 @@ def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | No
                                f"{why[-1] if why else parsed[-300:]}"])
         _refuse_race(races.in_verilog(*(f.read_text(encoding="utf-8", errors="surrogateescape")
                                         for f in names[2:]), parsed))
+        if stale := sv_feedback.stale_locals(live):
+            name = re.sub(r"\$(?:func|task)\$.*?\$\d+\.", ".", stale[0]).replace(".$result", "")
+            raise ToolMissing([f"a Yosys that keeps what an earlier call left in '{name}': this "
+                               "function or task does not always set it before use, and simulation "
+                               "then takes the old value (set it first; see rules/proof_discipline.md)"])
         if _X_ITEM.search(live) and not _x_items_are_sound(tool("yosys")):
             raise ToolMissing(["a Yosys that never matches an x in a `case` item "
                                "(0.63 does; see rules/proof_discipline.md)"])

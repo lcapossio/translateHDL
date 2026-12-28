@@ -826,6 +826,10 @@ OTHER = {
         "assign y = a;", PASS, "assign y = b;", FAIL),
     "unused-loop": ("wire [3:0] t; assign t = ~t; assign y = a;", "assign y = a;", SKIP,
                     "assign y = b;", SKIP),
+    # Yosys may drop these when it sees all modules at once, but the proof does not.
+    "loop-over-modules": (
+        "wire t, u; s i(t, u); s j(u, t); wire v; s k(v, v); assign y = a; endmodule\n"
+        "module s(input i, output o); assign o = ~i;", "assign y = a;", SKIP, "assign y = b;", SKIP),
 }
 
 
@@ -962,6 +966,55 @@ CLK = "always @(posedge clk) "
 CHILD = ("endmodule\nmodule sub(input c, input [3:0] d, output reg [3:0] o);\n"
          "initial o = 0; always @(posedge c) o = d;")
 # body, the register the message must name
+KEPT_LOCAL = {      # function or task, how it is used, the right netlist, and Yosys' choice
+    "result": ("function f(input a, input b); if (a) f = b; endfunction assign y = f(en, a[0]);",
+               "assign y = a[0];", "f"),
+    "result-of-a-case": (
+        "function [1:0] f(input [1:0] a); case (a) 0: f = 1; 1: f = 2; 2: f = 3; endcase endfunction\n"
+        "reg [1:0] q = 0; assign y = q; " + CLK + "q <= f(a[1:0]);",
+        "reg [1:0] q = 0; assign y = q; " + CLK + "q <= a[1:0] == 1 ? 2 : a[1:0] == 2 ? 3 : 1;", "f"),
+    "local": ("function f(input a, input b); reg t; begin if (a) t = b; f = t; end endfunction\n"
+              "assign y = f(en, a[0]);", "assign y = a[0];", "f.t"),
+    "local-of-a-task": ("task p(input a, input b, output o); reg t; begin if (a) t = b; o = t; end\n"
+                        "endtask always @* p(en, a[0], y[0]); always @* y[7:1] = 0;",
+                        "always @* y = a[0];", "p.t"),
+}
+
+
+@needs_yosys
+@pytest.mark.parametrize("name", KEPT_LOCAL)
+def test_verilog_subroutine_that_uses_its_last_call_is_refused(tmp_path, name):
+    body, candidate, variable = KEPT_LOCAL[name]
+    for n, pair in enumerate(((body, candidate), (candidate, body), (body, body))):
+        res = _verdict(tmp_path, *(_source(b, "v") for b in pair), str(n))
+        assert res.status == SKIP and f"left in '{variable}'" in res.items[0][2], res.items
+
+
+SET_LOCAL = {       # called only sometimes, or set in every way that matters
+    "called-if-enabled": (
+        "function [7:0] f(input [3:0] a); reg [3:0] t; begin t = a; if (a[0]) t = ~a; f = t; end\n"
+        "endfunction always @* begin y = 0; if (en) y = f(a); end",
+        "always @* y = !en ? 0 : a[0] ? {4'd0, ~a} : a;"),
+    "full-case": (
+        "function [7:0] f(input [1:0] a); case (a) 0: f = 5; 1: f = 6; 2: f = 7; 3: f = 9; endcase\n"
+        "endfunction assign y = f(a[1:0]);",
+        "always @* case (a[1:0]) 0: y = 5; 1: y = 6; 2: y = 7; default: y = 9; endcase"),
+    "bit-by-bit": (
+        "function [3:0] f(input [3:0] a); integer i; for (i = 0; i < 4; i = i + 1) f[i] = a[3 - i];\n"
+        "endfunction reg [3:0] q = 0; assign y = q; " + CLK + "if (en) q <= f(a);",
+        "reg [3:0] q = 0; assign y = q; " + CLK + "if (en) q <= {a[0], a[1], a[2], a[3]};"),
+}
+
+
+@needs_yosys
+@pytest.mark.parametrize("name", SET_LOCAL)
+def test_verilog_subroutine_that_sets_all_it_uses_is_proven(tmp_path, name):
+    body, candidate = SET_LOCAL[name]
+    assert _verdict(tmp_path, _source(body, "v"), _source(candidate, "v"), "x").status == PASS
+    wrong = candidate.replace("a[0]", "a[1]").replace("7;", "8;")
+    assert _verdict(tmp_path, _source(body, "v"), _source(wrong, "v"), "y").status == FAIL
+
+
 @needs_slang
 def test_sv_latch_with_no_name_for_its_net_does_not_stop_the_check(tmp_path):
     # The static function shares its result with the latch.

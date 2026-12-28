@@ -71,7 +71,7 @@ it isn't required to run it.
   Decided by parsing tool *output*, not exit codes.
 - **Record-port support** via a golden-side wrapper (proven on spwlink).
 - **Optional cocotb driver**: one Python testbench drives BOTH sims (GHDL + Icarus)
-  for L3 — stimulus identical by construction (kills mirrored-bench drift).
+  for L3 — same stimulus and random seed on both (kills mirrored-bench drift).
 - **Tool-skip aware** (exit `77`), `--strict` for CI, manifest-driven, OS-agnostic.
 - **GitHub Actions CI** running the full ladder on OSS CAD Suite.
 
@@ -130,7 +130,8 @@ makes L2 catch registers placed on the wrong clock or edge)
 [skills/translate-hdl/examples/spwlink](skills/translate-hdl/examples/spwlink/parity.yml)). The other layers are the safety
 net and the only evidence for code formal can't reach (testbenches,
 non-synthesizable constructs). Missing tools yield SKIP, never a false PASS;
-`--strict` makes BOUNDED and SKIP failures (use it in CI).
+`--strict` makes BOUNDED and SKIP failures (use it in CI). A layer that could not run
+gives `RESULT: ERROR`, which says nothing about equivalence.
 
 **L2b (optional)** answers a different question from the rest of the ladder.
 Every other layer asks *"is the candidate the same as the golden?"*; L2b asks
@@ -212,7 +213,8 @@ harness actually detects divergence instead of rubber-stamping.
 `tests/test_regressions.py` holds designs that once got a wrong verdict, and compares
 the verdict on random designs with Icarus. `FUZZ_SEEDS=1000:200 pytest
 tests/test_regressions.py -k random` tries more of them. `tests/test_layers.py` covers
-runs that share a folder, the waveform window and the command line.
+runs that share a folder, the waveform window and the command line, and
+`tests/test_clocks.py` which clocks, resets and latches are compared and which are refused.
 
 ## Toolchain
 
