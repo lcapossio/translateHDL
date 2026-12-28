@@ -57,7 +57,8 @@ divergence into a silent one. Identify and match across sides:
 - **Time 0** is not modelled as simulation does it. In the proof, a reset that is active or a
   latch that is open from the start acts at once; a simulator may wait for a first edge or
   change. The other way round, `initial` blocks that give a ripple counter its start values
-  may cause an edge in simulation that the proof does not have.
+  may cause an edge in simulation that the proof does not have, and so may a clock made by
+  logic, which goes from x to its first value. A pair that differs only there can PASS.
 - **Asynchronous loads**: a register that loads a changing value in its reset branch, or
   has both a set and a reset, SKIPs. The netlist follows the value while the reset is
   active; simulation only loads at the edges in the sensitivity list.
