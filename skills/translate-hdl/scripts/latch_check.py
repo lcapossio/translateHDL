@@ -23,6 +23,7 @@ BEFORE_LATCHES = ("proc_clean", "proc_rmdead", "proc_prune", "proc_init", "proc_
                   "proc_rom", "proc_mux")
 
 _PUBLIC = ("\\", "$pub@")       # newer Yosys numbers names, see `twines` in its dump
+_WITH_RESET = re.compile(r"\$(?:adlatch|dlatchsr)$")
 _MUXES = {"$mux", "$pmux", "$bwmux"}
 _TOKEN = re.compile(r"""\s*(?:(?P<open>\{)|(?P<close>\})|\[(?P<hi>\d+)(?::(?P<lo>\d+))?\]"""
                     r"""|(?P<const>\d+'s?[01xzm-]*)|(?P<int>-?\d+)(?=\s|$)"""
@@ -135,8 +136,9 @@ def _split(text: str) -> tuple[str, str]:
     return left, right
 
 
-def _shared(mod: _Module) -> set[str]:
-    """Latched signals of `mod` that share a multiplexer which Yosys changes."""
+def _shared(mod: _Module, reset: set) -> set[str]:
+    """Latched signals of `mod` that share a multiplexer which Yosys changes. `reset`:
+    the bits that it gives an asynchronous set or reset."""
     alias = {}
     cells = []
     joins = [(mod.bits(a), mod.bits(b)) for a, b in mod.connects]
@@ -167,9 +169,9 @@ def _shared(mod: _Module) -> set[str]:
                     muxes[net(bit)] = [net(b) for b in (ports["\\A"][i], *ports["\\B"][i::size])]
             else:
                 readers.update(net(b) for b in sig)
-    updates = [(net(q), net(d)) for left, right in mod.updates
+    updates = [(net(q), net(d), q in reset) for left, right in mod.updates
                for q, d in zip(mod.bits(left), mod.bits(right), strict=True)]
-    readers.update(d for _, d in updates)
+    readers.update(d for _, d, _ in updates)
     for sig in mod.reads:
         readers.update(net(b) for b in mod.bits(sig))
     for name, width in mod.widths.items():
@@ -178,7 +180,7 @@ def _shared(mod: _Module) -> set[str]:
             readers.update(net((name, i)) for i in range(width) if net((name, i)) != (name, i))
 
     found = set()
-    for q, d in updates:
+    for q, d, with_reset in updates:
         if q is None or d is None:
             continue
         uses, order, todo = Counter([d]), [], [d]       # reads made by the latch itself
@@ -193,7 +195,8 @@ def _shared(mod: _Module) -> set[str]:
                     todo.append(src)
         if not uses[q]:
             continue            # it holds nothing: plain logic
-        carries = {q, None}     # what is cut out: the held value, and constants
+        # What is cut out: the held value, and constants that become a reset.
+        carries = {q, None} if with_reset else {q}
         while True:
             more = {b for b in order if b not in carries and carries & set(muxes[b])}
             if not more:
@@ -204,8 +207,9 @@ def _shared(mod: _Module) -> set[str]:
     return found
 
 
-def misread_latches(rtlil: str) -> list[str]:
+def misread_latches(rtlil: str, made: str) -> list[str]:
     """Latches in an RTLIL dump taken after BEFORE_LATCHES that Yosys gets wrong.
+    `made`: the same design after proc_dlatch.
 
     Raises ValueError when the dump cannot be understood.
     """
@@ -215,7 +219,9 @@ def misread_latches(rtlil: str) -> list[str]:
         return names.get(name.partition("@")[2], name.removeprefix("\\"))
 
     try:
+        reset = {mod.name: {b for typ, ports in mod.cells if _WITH_RESET.match(typ)
+                            for b in mod.bits(ports["\\Q"])} for mod in _parse(made)}
         return [f"{plain(sig)} in {plain(mod.name)}"
-                for mod in _parse(rtlil) for sig in sorted(_shared(mod))]
+                for mod in _parse(rtlil) for sig in sorted(_shared(mod, reset[mod.name]))]
     except (KeyError, IndexError, TypeError) as exc:
         raise ValueError(f"unexpected netlist form: {exc!r}") from exc

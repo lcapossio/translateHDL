@@ -120,6 +120,7 @@ version SKIPs every SystemVerilog design. 0.72 is fine.
 | an x that ends in a 2-state type (`int`, `bit`), where simulation makes it 0, also through an output port or argument: an `'x`, a division or modulo by a variable, an index that can be out of range, a local variable or function result that is not always set | `logic`, guard the divisor or index, or set it first |
 | an array of a 2-state type read with an index that can be out of range | an array whose size is a power of two, or a guard |
 | a start value other than 0 for a latch in `always_comb` | `always_latch` |
+| a latch whose enable comes over a wire or from another block, while the data comes from registers | compute the enable in the block of the latch |
 | a port or modport port that is not one whole signal: `input .i({p, q})`, `.q(bus[3:0])` | a signal of its own |
 | an attribute that is not a known hint for implementation tools, such as `init` or `blackbox` | remove it, or write what it does |
 | `repeat`, `do ... while`, `disable`, `force` | a `for` or `while` loop, `break`, an `if` |

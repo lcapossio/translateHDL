@@ -29,7 +29,9 @@ divergence into a silent one. Identify and match across sides:
   samples the original clock. A synchronous reset is fine.
 - **Clocks that are compared**: an input clock, also inverted; a register as the clock (a
   divider, a ripple counter); and a clock gated by an AND or OR whose enable changes while
-  the clock is held (set at the other edge, or through a latch). Any other clock made by
+  the clock is held (set at the other edge, or through a latch) and that reads each input
+  once. Logic counts as written, also where Yosys takes it out: `clk | (e & ~e)` is not
+  `clk`, as it may pulse. Constants and parameters are followed. Any other clock made by
   logic SKIPs, with "is made by logic": simulation may see an edge there that the netlist
   lacks, or the reverse. Some of those are correct designs, such as a clock multiplexer or
   a divider with a bypass.
@@ -109,8 +111,8 @@ divergence into a silent one. Identify and match across sides:
   (`always @* begin if (en) t = d; y = t; end`) SKIPs: Yosys gives `y` the wrong
   value there. On a copy, move the read to its own `always @*` or `assign`.
   So does a multiplexer with a constant that a latch shares with something else
-  (`assign y = rst ? 0 : d;` and `always @* if (en) q = y;`): newer versions make the
-  constant a reset of the latch and drop it from `y`. Assign `y` in an `always @*`.
+  (`assign y = rst ? 0 : d;` and `always @* if (en) q = y;`), if this Yosys makes the
+  constant a reset of the latch: it then drops it from `y`. Assign `y` in an `always @*`.
 - Verilog `full_case` on a combinational `case` that leaves values uncovered SKIPs:
   Yosys makes them don't-cares, simulation holds the old value. Add a `default`.
   `parallel_case` is ignored: the first match wins, as in simulation.

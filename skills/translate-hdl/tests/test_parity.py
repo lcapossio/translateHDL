@@ -1896,19 +1896,19 @@ def test_verilog_ordinary_latch_is_still_compared(tmp_path, name):
 def test_latch_check_refuses_a_netlist_it_cannot_read():
     good = ("module \\m\n  wire \\q\n  wire width 2 \\d\n  process $p\n    sync always\n"
             "      update \\q \\d [1]\n  end\nend\n")
-    assert latch_check.misread_latches(good) == []
+    assert latch_check.misread_latches(good, good) == []
     for old, new in (("\\d [1]", "\\d [2]"), ("\\d [1]", "\\e"), ("\\d [1]", "\\d"), ("\\d [1]", "?"),
                      ("    sync", "    assign \\q \\d [0]\n    sync")):
         with pytest.raises(ValueError):
-            latch_check.misread_latches(good.replace(old, new))
+            latch_check.misread_latches(good.replace(old, new), good)
     # A plain connection is a reader too, under either way Yosys writes names.
     held = ("module \\m\n  wire \\q\n  wire \\en\n  wire \\d\n  wire $n\n  wire {0}\n"
             "  cell $mux $c\n    connect \\A \\q\n    connect \\B \\d\n    connect \\S \\en\n"
             "    connect \\Y $n\n  end\n  process $p\n    sync always\n      update \\q $n\n"
             "  end\n  connect {0} $n\nend\n")
-    assert latch_check.misread_latches(held.format("$priv")) == []
+    assert latch_check.misread_latches(held.format("$priv"), good) == []
     for name in ("\\y", "$pub@7"):
-        assert latch_check.misread_latches(held.format(name)) == ["q in m"]
+        assert latch_check.misread_latches(held.format(name), good) == ["q in m"]
     mod = latch_check._Module("m")
     mod.widths = {"\\a": 4, "$b": 1}
     assert mod.bits("{ \\a [2:1] 2'0x $b }") == [("$b", 0), None, None, ("\\a", 1), ("\\a", 2)]

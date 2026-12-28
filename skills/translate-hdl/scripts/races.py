@@ -100,6 +100,9 @@ class Source:
     instances: frozenset[str] = frozenset()     # without indexes, if the netlist lacks them
 
 
+_A_LATCH = re.compile(r"(?m)^ +cell \$(?:ad|d)latch")
+
+
 class _Races:
     def __init__(self, netlist: str, source: Source | None = None):
         # Black boxes stay modules of their own.
@@ -432,7 +435,7 @@ class _Races:
 
     def _opens_cleanly(self, latch: int, bit: Bit) -> bool:
         net = self.net
-        cone = net.cone([bit], through_latches=False)
+        cone = net.cone([bit], net.fixed, through_latches=False)
         if any(self._is_delayed(named) for b in cone for named in self.named.get(b, ())
                if net.driver.get(b) not in net.flops
                and not (b in net.driver and LATCH.match(net.kinds[net.driver[b]]))):
@@ -459,7 +462,7 @@ class _Races:
                 continue
             late, cone = self.late(i), set()
             for bit in controls:        # an accepted gate only closes it with its clock
-                gate, behind = net.event(bit, True), net.cone([bit], through_latches=False)
+                gate, behind = net.event(bit, True), net.cone([bit], net.fixed, through_latches=False)
                 cone |= {gate[0], *(behind - set(net.driver))} if gate else behind
             by = {net.driver[b] for b in cone if net.driver.get(b) in net.flops}
             # What changes before a register of the enable does.
@@ -482,10 +485,11 @@ class _Races:
         return next((self.name(b[0]) for i in found for b in self.written(i)), "")
 
 
-def _check(netlist: str, source: Source) -> str:
-    """Why this netlist (flat, after `proc`) is only one of several meanings, or ""."""
+def _check(netlist: str, source: Source, raw: str) -> str:
+    """Why this netlist (flat, after `proc`) is only one of several meanings, or "".
+    `raw`: before Yosys took out logic such as `a & ~a`, which may give a pulse."""
     races = _Races(netlist, source)
-    if latch := races.pulsing_latch():
+    if latch := _Races(raw, source).pulsing_latch() if _A_LATCH.search(raw) else "":
         return (f"one meaning for '{latch}': logic makes the enable or reset of this latch, and may "
                 "give it a pulse while its sources change (compute it in the block of the latch, from "
                 "registers on one clock edge and inputs that are no clock")
@@ -639,9 +643,9 @@ def delayed_nets(preprocessed: str) -> set[str]:
     return out
 
 
-def in_verilog(before: str, after: str, parsed: str) -> str:
+def in_verilog(before: str, raw: str, after: str, parsed: str) -> str:
     """Why this design has several meanings, or "". The netlist is flat, `before`
-    and `after` `proc`; `parsed`: a `read_verilog -dump_ast1 -ppdump` output."""
+    and `after` `proc` (`raw`: see _check); `parsed`: a `read_verilog -dump_ast1 -ppdump` output."""
     text = _Text(parsed)
     delayed = delayed_nets(parsed.partition("-- Verilog code after preprocessor --")[2]
                            .partition("-- END OF DUMP --")[0])
@@ -687,7 +691,7 @@ def in_verilog(before: str, after: str, parsed: str) -> str:
         owner=lambda *bit: next(iter(owners[bit])) if len(owners.get(bit, ())) == 1 else None,
         at_once=set_with_equals, passing=passing,
         writers=lambda name: len(owners.get((name, 0), ())),
-        late=lambda *bit: bit in late, delayed=frozenset(delayed)))
+        late=lambda *bit: bit in late, delayed=frozenset(delayed)), raw)
 
 
 def _is_clocked(process: list[str]) -> bool:
@@ -704,8 +708,8 @@ def _switches(body: list) -> Iterator[str]:
 
 
 # --- SystemVerilog ------------------------------------------------------------
-def in_systemverilog(netlist: str, writes: sv_ast.Writes) -> str:
-    """Why this design (flat, after `proc`) has several meanings, or ""."""
+def in_systemverilog(raw: str, netlist: str, writes: sv_ast.Writes) -> str:
+    """Why this design (flat, after `proc`) has several meanings, or "". `raw`: see _check."""
 
     def signals(name: str) -> set[int]:
         # A register of an array of instances is not in the front end's list.
@@ -737,4 +741,4 @@ def in_systemverilog(netlist: str, writes: sv_ast.Writes) -> str:
     return _check(netlist, Source(
         owner=owner, at_once=at_once, passing=passing, delayed=frozenset(writes.delayed),
         instances=frozenset(writes.instances - {""}),
-        writers=lambda name: max((len(writes.blocks.get(s, ())) for s in signals(name)), default=0)))
+        writers=lambda name: max((len(writes.blocks.get(s, ())) for s in signals(name)), default=0)), raw)

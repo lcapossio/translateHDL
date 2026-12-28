@@ -242,18 +242,18 @@ def _check_latches(root: Path, cmds: list[str], top: str, *then: str) -> str:
     `cmds` load the design; `then` runs after the check. Returns the log.
     """
     with tempfile.TemporaryDirectory(prefix=".thdl_latch_", dir=root) as tmp:
-        dump = Path(tmp) / "muxed.il"
-        rel = Path(os.path.relpath(dump, root)).as_posix()
+        dumps = [Path(tmp) / name for name in ("muxed.il", "latched.il")]
+        muxed, latched = (Path(os.path.relpath(f, root)).as_posix() for f in dumps)
         _, out = run_output([tool("yosys"), "-"], root, input_text="\n".join(
             [*cmds, *latch_check.BEFORE_LATCHES, f"log {_REDUCED}",
-             f"write_rtlil {rel}", *then]) + "\n")
+             f"write_rtlil {muxed}", "proc_dlatch", f"write_rtlil {latched}", *then]) + "\n")
         if not re.search(rf"(?m)^{_REDUCED}$", out):
             return out      # the design has an error: the caller's own run reports it
-        if not dump.exists():
+        if not all(f.exists() for f in dumps):
             raise RuntimeError(f"yosys wrote no netlist for '{top}': {out[-300:]}")
         try:
-            found = latch_check.misread_latches(dump.read_text(encoding="utf-8",
-                                                               errors="replace"))
+            found = latch_check.misread_latches(*(f.read_text(encoding="utf-8", errors="replace")
+                                                  for f in dumps))
         except ValueError as exc:
             raise ToolMissing([f"a way to check the latches of '{top}': {exc}"]) from exc
     if found:
@@ -346,19 +346,19 @@ def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | No
     latches (see _check_latches) and where arrays and slices are written.
     """
     names = [Path(workdir or root) / f"_v_{kind}_{top}.il"
-             for kind in ("netlist", "reachable", "blocks", "flat")]
+             for kind in ("netlist", "reachable", "blocks", "raw", "flat")]
     for f in names:
         f.unlink(missing_ok=True)       # never a previous configuration's
-    rel, reach, blocks, flat = (yosys_path(os.path.relpath(f, root)) for f in names)
+    rel, reach, blocks, raw, flat = (yosys_path(os.path.relpath(f, root)) for f in names)
     refused, parsed = None, ""
     # The parsed text: what the netlist no longer says about an index.
     cmds_seen = [cmds[0].replace("read_verilog", "read_verilog -dump_ast1 -ppdump", 1), *cmds[1:]]
     try:
-        # proc_rmdead drops a default that no value can reach. The last two are for races.
+        # proc_rmdead drops a default that no value can reach. The last three are for races.
         parsed = _check_latches(root, [*cmds_seen, f"write_rtlil {rel}", "proc_rmdead",
                                        f"write_rtlil {reach}"], top, "design -reset", *cmds,
                                 *netlist_check.FLATTEN_ALL, "flatten", f"write_rtlil {blocks}",
-                                *_PROC, f"write_rtlil {flat}")
+                                _PROC[0], f"write_rtlil {raw}", _PROC[1], f"write_rtlil {flat}")
     except ToolMissing as exc:
         refused = exc                   # it may stand only with the attributes
         _, parsed = run_output([tool("yosys"), "-"], root,
@@ -890,21 +890,26 @@ class SystemVerilog(Verilog):
         cmds = [f"read_rtlil {rel}", f"hierarchy -check -top {top}"]
         # A loop left over is a held value the rewrite missed, or one in the
         # design; the solver may settle it at any value.
-        flat = netlist.with_name(f"_sv_flat_{top}.il")
-        flat.unlink(missing_ok=True)
-        out = _check_latches(root, cmds, top, *_PROC, *netlist_check.FLATTEN_ALL, "flatten",
-                             "check", f"write_rtlil {yosys_path(os.path.relpath(flat, root))}")
+        files = [netlist.with_name(f"_sv_{kind}_{top}.il") for kind in ("raw", "flat")]
+        for f in files:
+            f.unlink(missing_ok=True)
+        raw, flat = (yosys_path(os.path.relpath(f, root)) for f in files)
+        flatten = (*netlist_check.FLATTEN_ALL, "flatten")
+        out = _check_latches(root, cmds, top, _PROC[0], "design -push-copy", *flatten,
+                             f"write_rtlil {raw}", "design -pop", _PROC[1], *flatten,
+                             "check", f"write_rtlil {flat}")
         if not re.search(r"(?m)^Found and reported \d+ problems", out):
             raise RuntimeError(f"yosys could not check the netlist of '{top}' for loops: "
                                f"{out[-300:]}")
         loop = re.search(r"found logic loop in module .*", out)
         if loop:
             raise CombinationalLoop(f"combinational loop in '{top}': {loop.group(0)}")
-        lost = sv_feedback.latches(flat.read_text(encoding="utf-8")) \
+        texts = [f.read_text(encoding="utf-8") for f in files]
+        lost = sv_feedback.latches(texts[1]) \
             & sv_ast.lost_initials(sv_ast.split_dump(ast)[0])
-        race = races.in_systemverilog(flat.read_text(encoding="utf-8"),
-                                      sv_ast.block_writes(sv_ast.split_dump(ast)[0]))
-        flat.unlink()
+        race = races.in_systemverilog(*texts, sv_ast.block_writes(sv_ast.split_dump(ast)[0]))
+        for f in files:
+            f.unlink()
         _refuse_race(race)
         if lost:
             raise ToolMissing([f"a SystemVerilog reader that keeps the start value of "

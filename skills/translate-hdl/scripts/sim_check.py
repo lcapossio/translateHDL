@@ -33,7 +33,7 @@ so an `if` takes its `else`; the solver takes the x for a 0.
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import ChainMap, Counter, defaultdict
 from collections.abc import Callable, Iterable
 
 import rtlil
@@ -109,11 +109,13 @@ class Netlist:
             k.startswith(("$memwr", "$memrd")) and is_on(mod.params[i].get("CLK_ENABLE")))]
         self._readers: dict[Bit, set[int]] | None = None
         self._fixed: Values | None = None
+        self._follows: dict[Bit, tuple[Bit, bool] | None] = {}
         self._waits: set | None = None
         self._passed: dict[tuple[int, bool], set] = {}
         self._clocks: set | None = None
         self._down: dict[tuple[int, Bit | str], bool] = {}
         self._above: dict[Bit | str, tuple[set, set]] = {}
+        self._named = {self.root((wire, at)) for wire in mod.source for at in range(mod.widths[wire])}
         # The units that `flatten` dissolved, for a name's scope.
         self.units = {name.lstrip("\\") for name in mod.instances}
 
@@ -157,21 +159,28 @@ class Netlist:
         seen = set() if way is None else way
         while bit in self.driver and bit not in seen:
             seen.add(bit)
-            i = self.driver[bit]
-            source, choice = self.pins[i].get("A", []), None
-            if self.kinds[i] == "$mux":     # `s ? 0 : 1` is `!s`
-                at = -1 - self.place[bit]
-                choice = source[at], self.pins[i]["B"][at]
-            if choice in (("0", "1"), ("1", "0")):
-                bit = self.pins[i]["S"][0]
-            elif self.kinds[i] in ("$not", "$pos", "$buf") and len(source) == len(self.pins[i]["Y"]):
-                bit = source[self.pins[i]["Y"].index(bit)]
-            elif self.kinds[i] == "$logic_not" and len(source) == 1:
-                bit = source[0]
-            else:
+            passed = self._passed_by(bit)
+            if passed is None:
                 break
-            rising ^= self.kinds[i] in ("$not", "$logic_not") or choice == ("1", "0")
+            bit, inverted = passed
+            rising ^= inverted
         return bit, rising
+
+    def _passed_by(self, bit: Bit) -> tuple[Bit, bool] | None:
+        """The one net that this output of a cell follows, and whether inverted:
+        `~a`, `a ^ 1`, `a == 0`, `s ? 0 : 1`, `a & on` where `on` is always 1."""
+        if bit not in self._follows:
+            i, out = self.driver[bit], None
+            if self.combinational(i) and "Y" in self.pins[i]:
+                nets = {b for b in self.sources(i, bit, self.fixed)
+                        if not isinstance(b, str) and b not in self.fixed}
+                if len(nets) == 1:
+                    net = nets.pop()
+                    low, high = (self._evaluate(i, ChainMap({net: v}, self.fixed))[self.place[bit]]
+                                 for v in (False, True))
+                    out = (net, low) if None not in (low, high) and low != high else None
+            self._follows[bit] = out
+        return self._follows[bit]
 
     def sources(self, i: int, bit, values: Values | None = None) -> list:
         """The inputs of a combinational cell or a latch that this output bit
@@ -209,9 +218,14 @@ class Netlist:
 
     def settled(self, known: Values) -> Values:
         """All that these values decide by themselves, forward through the logic."""
+        return self._settle({**self.fixed, **known}, [i for b in known for i in self.readers(b)])
+
+    @property
+    def fixed(self) -> Values:
+        """The nets that are constant whatever the inputs and registers are."""
         if self._fixed is None:
             self._fixed = self._settle({}, range(len(self.kinds)))
-        return self._settle({**self._fixed, **known}, [i for b in known for i in self.readers(b)])
+        return self._fixed
 
     def _settle(self, values: Values, cells: Iterable[int]) -> Values:
         todo = list(cells)
@@ -300,9 +314,9 @@ class Netlist:
             one, two = ([pins[p][at]] for p in "AB")
         elif kind in ("$logic_and", "$logic_or") and self.place[bit] == 0:
             one, two = pins["A"], pins["B"]
-        elif kind == "$mux" and {pins["A"][at], pins["B"][at]} & {"0", "1"}:
-            constant, other = ("A", "B") if isinstance(pins["A"][at], str) else ("B", "A")
-            low = pins[constant][at] == "0"
+        elif kind == "$mux" and any(self.level(pins[p][at], self.fixed) is not None for p in "AB"):
+            constant, other = "AB" if self.level(pins["A"][at], self.fixed) is not None else "BA"
+            low = not self.level(pins[constant][at], self.fixed)
             # `s ? x : 0` is `s & x`, `s ? 1 : x` is `s | x`.
             inverted = low == (constant == "B")
             return [((pins["S"][0], inverted), [pins[other][at]], low),
@@ -315,8 +329,16 @@ class Netlist:
 
     def _changes_only_at(self, bits: Iterable, edge: Event, way: frozenset) -> bool:
         """Whether registers and latches change these bits at this edge only. An
-        input that is no clock itself is taken to change while the clock is held."""
-        for bit in self.cone(bits, through_latches=False):
+        input that is no clock itself is taken to change while the clock is held, and
+        it must be read once: `a & ~a` may give a pulse whenever it changes."""
+        cone = self.cone(bits, self.fixed, through_latches=False)
+        reads = Counter(source for bit in cone if self.driver.get(bit) not in self._state()
+                        and bit in self.driver
+                        for source in dict.fromkeys(self.sources(self.driver[bit], bit, self.fixed)))
+        again = self.cone([b for b, n in reads.items() if n > 1], self.fixed, through_latches=False)
+        if not again <= set(self.driver):
+            return False
+        for bit in cone:
             i = self.driver.get(bit)
             if i is None:
                 if edge[0] in self.driver or bit == edge[0] or bit in self._waited_for():
@@ -410,7 +432,7 @@ class Netlist:
         seen, todo, flops = set(), [net], 0
         while todo:
             bit = todo.pop()
-            if isinstance(bit, str):
+            if isinstance(bit, str) or bit in self.fixed:
                 continue
             i = self.driver.get(bit)
             flops += i in self.flops
@@ -420,12 +442,12 @@ class Netlist:
                 return False
             seen.add(bit)
             if i is not None and i not in self.flops:
-                todo += dict.fromkeys(self.sources(i, bit))
+                todo += dict.fromkeys(self.sources(i, bit, self.fixed))
         return True
 
     def sources_are_apart(self, net) -> bool:
         """Whether the registers that make this net change at one moment only."""
-        cone = self.cone([net])
+        cone = self.cone([net], self.fixed)
         made_of = {self.driver[b] for b in cone if self.driver.get(b) in self.flops}
         if any(b in self.driver for i in made_of for b, _ in self._resets(i)):
             return False
@@ -598,9 +620,15 @@ class Netlist:
         if (latch, by_wire) not in self._passed:
             pins = self.pins[latch]
             on = pins["EN"][0] if "EN" in pins else "1", is_on(self.mod.params[latch].get("EN_POLARITY", "1"))
+            levels = dict([on])
             if not by_wire:
-                on = self.edge(*on)
-            known = {} if isinstance(on[0], str) else self.settled(dict([on]))
+                levels = dict([self.edge(*on)])
+            # Unnamed nets are of the block itself: it takes them all from one signal.
+            while by_wire and on[0] in self.driver and on[0] not in self._named \
+                    and (behind := self._passed_by(on[0])) and behind[0] not in levels:
+                on = behind[0], on[1] != behind[1]
+                levels[on[0]] = on[1]
+            known = {} if isinstance(on[0], str) else self.settled(levels)
             self._passed[latch, by_wire] = self.cone(pins.get("D", ()), known)
         return self._passed[latch, by_wire]
 
@@ -737,27 +765,6 @@ class Netlist:
         return any(b in moving or b == "x" for b in outs)
 
 
-def _folded(old: Netlist, net: Netlist) -> list[int]:
-    """Flops and latches of `net` with a constant clock, reset or enable that logic
-    made before Yosys simplified it (`old`), such as `clk & ~clk`."""
-    fixed, out = old.settled({}), []
-    for i, pins in enumerate(net.pins):
-        ports = [p for p in ("CLK", "EN", *RESETS) if any(isinstance(b, str) for b in pins.get(p, ()))
-                 and (p != "EN" or LATCH.match(net.kinds[i]))]
-        if not ports or net.combinational(i):
-            continue
-        same = {old.driver.get(old.root(b)) for b in net.mod.bits(net.mod.cells[i][1].get("Q", ""))}
-        if net.kinds[i].startswith("$mem"):
-            same = {j for j, kind in enumerate(old.kinds) if kind == net.kinds[i]
-                    and old.memory(j) == net.memory(i)}
-        for j in same - {None}:
-            if any(isinstance(now, str) and old.level(was, fixed) is None and was != now
-                   for p in ports for was, now in zip(old.pins[j].get(p, ()), pins[p], strict=False)):
-                out.append(i)
-                break
-    return out
-
-
 def problem(mod: rtlil.Module, known: dict[str, str], before: rtlil.Module | None = None,
             vhdl: bool = False) -> str:
     """Why the netlist does not behave as the design simulates; "" if it does.
@@ -776,20 +783,19 @@ def problem(mod: rtlil.Module, known: dict[str, str], before: rtlil.Module | Non
         some = [f if f.startswith("an unnamed") else f"'{f}'" for f in some]
         return ", ".join(some[:4]) + (f" and {len(some) - 4} more" if len(some) > 4 else "")
 
-    unsafe = net.unsafe_clocks()
-    if unsafe:
-        made_of = {net.driver[b] for _, clock in unsafe for b in net.cone([clock])
-                   if net.driver.get(b) in net.flops}
-        return (f"the clock or reset of {names([i for i, _ in unsafe])} is made by logic"
-                + (f" from {names(sorted(made_of))}" if made_of else "")
+    # Yosys takes out logic such as `a & ~a`, which may give a pulse in simulation.
+    old = Netlist(before) if before else net
+    for one in (net, old):
+        unsafe = one.unsafe_clocks()
+        if not unsafe:
+            continue
+        made_of = {one.driver[b] for _, clock in unsafe for b in one.cone([clock])
+                   if one.driver.get(b) in one.flops}
+        return (f"the clock or reset of {names([i for i, _ in unsafe], one)} is made by logic"
+                + (f" from {names(sorted(made_of), one)}" if made_of else "")
                 + ": simulation may see an edge that the netlist lacks, or the reverse; compared are "
                 "only a gate whose enable changes while the clock is held, and a reset from inputs "
                 "and one register bit without the clock")
-    old = Netlist(before) if before else net
-    folded = _folded(old, net)
-    if folded:
-        return (f"the clock, reset or enable of {names(folded)} is constant in the netlist, but the "
-                "logic that makes it may give a pulse in simulation")
     if vhdl:
         # Yosys takes an inverter out of a clock, and the name of the signal with it.
         late = old.overtaken(old.takes_a_delta, lambda one, two: len(one) <= len(two))

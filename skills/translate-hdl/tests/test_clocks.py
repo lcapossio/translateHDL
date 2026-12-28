@@ -133,13 +133,26 @@ ORDINARY = {
         "module m(input clk, d, output reg q); reg a, l; initial begin a = 0; q = 0; end\n"
         "always @(posedge clk) a <= d; always @* if (!clk) l = a; always @(posedge clk) q <= l;\n"
         "endmodule\n", "l = a", "l = ~a"),
+    "latch-that-shares-constants": (    # Yosys makes no reset of them
+        "module m(input en, r, s, input [3:0] d, output reg [3:0] q, output [3:0] y); wire [3:0] t;\n"
+        "assign y = t; assign t = r ? 4'd12 : s ? 4'd3 : d; always @* if (en) q = t; endmodule\n",
+        "y = t", "y = d"),
+    "latch-enable-over-a-wire-from-an-input": (
+        "module m(input en, d, output reg q); wire e; assign e = en; always @* if (e) q = d;\n"
+        "endmodule\n", "q = d", "q = ~d"),
+    "levels-and-gates-set-by-parameters": (
+        "module m(input clk, rst, d, output reg q, output reg l); initial q = 0;\n"
+        "parameter INV = 1, LEVEL = 0, GATED = 0; wire on, c, r, e;\n"
+        "assign on = GATED == 0; assign c = (clk ^ INV[0]) & on; assign r = (rst == LEVEL) | ~on;\n"
+        "assign e = GATED ? d : rst; always @(posedge c or posedge r) if (r) q <= 0; else q <= d;\n"
+        "always @* if (e) l = d; endmodule\n", "else q <= d", "else q <= ~d"),
 }
 
 
 def _in(lang: str, text: str) -> str:
     """slang wants a latch to say that it is one."""
     return text if lang == "v" else text.replace("always @* if", "always_latch if") \
-        .replace("always @* s =", "always_comb s =")
+        .replace("always @* s =", "always_comb s =").replace("always @* n =", "always_comb n =")
 
 
 # slang gives a latch an x while it is closed; without a start value that remains.
@@ -174,6 +187,9 @@ COPIED = ("module m(input clk, x, output reg q); reg d; %s initial begin d = 0; 
           "always @(posedge clk) d <= x; always @(posedge c2) q <= d; endmodule\n")
 ONLY = ("module m(input clk, en, x, output reg q); initial q = 0; %s\n"
         "always @(posedge p) q <= x; endmodule\n")
+# `e & n` is always 0 in the netlist; in simulation it is 1 until n follows e.
+FOLDED = ("module m(input clk, r, x, output reg q); reg e, n; initial begin e = 0; q = 0; end\n"
+          "always @(negedge clk) e <= x; always @* n = ~e; wire c; assign c = %s;\n")
 
 # Simulation differs between the two, and L2 used to prove them equivalent.
 REFUSED = {
@@ -229,7 +245,18 @@ REFUSED = {
     "clock-gate-with-a-delay": (COPIED, "wire c2; buf #1 b(c2, clk);", "wire c2 = clk;", DELAYED),
     "clock-that-is-never-on": (
         ONLY, "wire n, p; assign n = clk; assign p = clk & ~n;", "wire p = 0;",
-        "is constant in the netlist"),
+        MADE_BY_LOGIC),
+    "clock-with-a-pulse-that-yosys-removes": (
+        FOLDED + "always @(posedge c) q <= x; endmodule\n", "clk | (e & n)", "clk", MADE_BY_LOGIC),
+    "clock-with-a-pulse-from-an-input": (
+        ONLY, "wire n, p; assign n = ~en; assign p = clk & ~(en & n);", "wire p = clk;", MADE_BY_LOGIC),
+    "reset-with-a-pulse-that-yosys-removes": (
+        FOLDED + "always @(posedge clk or posedge c) if (c) q <= 0; else q <= x; endmodule\n",
+        "r | (e & n)", "r", MADE_BY_LOGIC),
+    "latch-enable-with-a-pulse-that-yosys-removes": (
+        FOLDED + "always @* if (c) q = x; endmodule\n", "r | (e & n)", "r", LATCH),
+    "latch-enable-with-a-pulse-from-an-input": (
+        FOLDED + "always @* if (c) q = x; endmodule\n", "r | (x & ~x)", "r", LATCH),
     "clock-gated-by-itself": (
         ONLY, "wire a, n, p; assign a = clk & en; assign n = ~a; assign p = clk & n;",
         "wire p; assign p = clk & ~en;", MADE_BY_LOGIC),
