@@ -43,19 +43,20 @@ _Z = re.compile(r"(?<![\w\\$.])\d+'[01xzm-]*z")
 
 
 def _files(tmp: Path, tag: str) -> dict[str, Path]:
-    return {k: tmp / f"{tag}_netlist_{k}" for k in ("stat", "check", "used", "loops", "rtlil")}
+    return {k: tmp / f"{tag}_netlist_{k}" for k in ("stat", "check", "used", "loops", "before", "rtlil")}
 
 
 def commands(tmp: Path, tag: str, rtlil_file: str) -> list[str]:
-    """Yosys commands that record the design as written; they leave it unchanged.
+    """Yosys commands that record the design as written, and do an `opt_expr -keepdc`.
 
-    Run them after `proc; flatten`, before anything optimises. `rtlil_file` is
-    the path Yosys can write the netlist to.
+    Run them after `proc -noopt; flatten`, before anything optimises: that would
+    also remove a clock such as `clk & ~clk`. `rtlil_file` is the path Yosys can
+    write the netlist to.
     """
     f = _files(tmp, tag)
     for path in f.values():
         path.unlink(missing_ok=True)
-    return ["design -push-copy",
+    return [f"write_rtlil {f['before'].as_posix()}", "opt_expr -keepdc", "design -push-copy",
             f"tee -q -o {f['stat'].as_posix()} stat -json",
             f"tee -q -o {f['check'].as_posix()} check",
             f"write_rtlil {rtlil_file}",
@@ -110,7 +111,14 @@ def _two_constants(mod: rtlil.Module) -> list[str]:
     return found
 
 
-def problems(tmp: Path, tag: str, top: str) -> tuple[str, str]:
+def _top(text: str, top: str) -> tuple[rtlil.Module | None, dict[str, str]]:
+    """The module of this name in an RTLIL text, and the names in that."""
+    known = rtlil.names(text)
+    return next((m for m in rtlil.modules(text)
+                 if known.get(m.name, m.name).lstrip("\\") == top), None), known
+
+
+def problems(tmp: Path, tag: str, top: str, language: str = "") -> tuple[str, str]:
     """(why no verdict can be trusted, why only a counterexample can); "" if fine."""
     f = _files(tmp, tag)
     try:
@@ -142,7 +150,7 @@ def problems(tmp: Path, tag: str, top: str) -> tuple[str, str]:
         return "tri-state (`z`) logic", ""
     if any(_LOOP.match(w) for w in _WARNING.findall(text["loops"])):
         return "combinational loop (through logic, a latch or an async reset)", ""
-    why = sim_check.problem(main, known)
+    why = sim_check.problem(main, known, _top(text["before"], top)[0], language == "vhdl")
     if why:
         return why, ""
     # Anything else `check` says is a problem this module does not know.
@@ -156,12 +164,9 @@ def problems(tmp: Path, tag: str, top: str) -> tuple[str, str]:
 def undriven(tmp: Path, tag: str, top: str) -> list[str]:
     """The names in this design that nothing drives, not even in part."""
     text = _files(tmp, tag)["rtlil"].read_text(encoding="utf-8", errors="replace")
-    known = rtlil.names(text)
-    for mod in rtlil.modules(text):
-        if known.get(mod.name, mod.name).lstrip("\\") == top:
-            return sorted(known.get(w, w).lstrip("\\") for w in sim_check.undriven(mod)
-                          if known.get(w, w).startswith("\\"))
-    return []
+    mod, known = _top(text, top)
+    return sorted(known.get(w, w).lstrip("\\") for w in sim_check.undriven(mod)
+                  if known.get(w, w).startswith("\\")) if mod else []
 
 
 def makes_x(tmp: Path, tag: str, top: str) -> bool:
@@ -170,6 +175,5 @@ def makes_x(tmp: Path, tag: str, top: str) -> bool:
     Only for a design `problems` found nothing wrong with.
     """
     text = _files(tmp, tag)["rtlil"].read_text(encoding="utf-8", errors="replace")
-    known = rtlil.names(text)
-    return any(sim_check.makes_x(m) for m in rtlil.modules(text)
-               if known.get(m.name, m.name).lstrip("\\") == top)
+    mod, _ = _top(text, top)
+    return mod is not None and sim_check.makes_x(mod)

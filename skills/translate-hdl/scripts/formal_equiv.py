@@ -474,7 +474,7 @@ def _list_names(root: Path, cmds: list[str], top: str, clock_model: str,
     cells = _write_cells(tmp)
     record = netlist_check.commands(tmp, tag, netlist_check.rtlil_path(tmp, tag).as_posix())
     script = "\n".join([*_normalize(cmds, top, clock_model, tuple(record), tuple([
-                            *_proc_keeping_x(cells, lossy=("proc_rmdead", "proc_rom")), "opt_expr -keepdc"])),
+                            *_proc_keeping_x(cells, lossy=("proc_rmdead", "proc_rom"))])),
                         *(f"tee -q -o {f.as_posix()} select -list {sel}"
                           for f, sel in zip(files, ("w:*", "i:*", "o:*"))),
                         *netlist_check.loop_commands(tmp, tag)]) + "\n"
@@ -866,7 +866,8 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
     inouts = sorted(_unescaped(p) for p, d in gold_names[1].items() if d == "io")
     if inouts:
         return SKIP, f"L2 does not model inout ports ({', '.join(inouts)}); not proven"
-    checked = {side: netlist_check.problems(tmp, tag, top) for side, tag, top in
+    checked = {side: netlist_check.problems(tmp, tag, top, man[side]["language"].lower())
+               for side, tag, top in
                (("golden", "gold", gold_top), ("candidate", "gate", gate_top))}
     for side, (why, _) in checked.items():
         if why:

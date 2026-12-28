@@ -17,7 +17,13 @@ only one reset is accepted, an input that resets the reading register too.
 
 A clock made by logic may also give an edge in one of the two only: with
 `clk & e`, simulation sees the clock rise before `e` changes at that edge. So
-only a gate whose enable changes while the clock holds it is accepted.
+only a gate whose enable changes while the clock holds it is accepted. A reset
+made by logic may pulse while its sources change one after the other: it may
+have one register bit, no clock, and each source once.
+
+A clock may also arrive late: every VHDL signal on its way takes a delta cycle,
+and so does `<=` or a delay in Verilog. A register on it then samples what a
+register on the original clock has just changed.
 
 An asynchronous load is transparent in the netlist, while simulation loads at
 the edges in the sensitivity list only. A comparison with x is x in simulation,
@@ -28,7 +34,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 import rtlil
 
@@ -103,9 +109,13 @@ class Netlist:
             k.startswith(("$memwr", "$memrd")) and is_on(mod.params[i].get("CLK_ENABLE")))]
         self._readers: dict[Bit, set[int]] | None = None
         self._fixed: Values | None = None
+        self._waits: set | None = None
+        self._passed: dict[tuple[int, bool], set] = {}
         self._clocks: set | None = None
         self._down: dict[tuple[int, Bit | str], bool] = {}
         self._above: dict[Bit | str, tuple[set, set]] = {}
+        # The units that `flatten` dissolved, for a name's scope.
+        self.units = {name.lstrip("\\") for name in mod.instances}
 
     def memory(self, i: int) -> str:
         return self.mod.params[i].get("MEMID", "").strip('"').lstrip("\\")
@@ -148,14 +158,19 @@ class Netlist:
         while bit in self.driver and bit not in seen:
             seen.add(bit)
             i = self.driver[bit]
-            source = self.pins[i].get("A", [])
-            if self.kinds[i] in ("$not", "$pos", "$buf") and len(source) == len(self.pins[i]["Y"]):
+            source, choice = self.pins[i].get("A", []), None
+            if self.kinds[i] == "$mux":     # `s ? 0 : 1` is `!s`
+                at = -1 - self.place[bit]
+                choice = source[at], self.pins[i]["B"][at]
+            if choice in (("0", "1"), ("1", "0")):
+                bit = self.pins[i]["S"][0]
+            elif self.kinds[i] in ("$not", "$pos", "$buf") and len(source) == len(self.pins[i]["Y"]):
                 bit = source[self.pins[i]["Y"].index(bit)]
             elif self.kinds[i] == "$logic_not" and len(source) == 1:
                 bit = source[0]
             else:
                 break
-            rising ^= self.kinds[i] in ("$not", "$logic_not")
+            rising ^= self.kinds[i] in ("$not", "$logic_not") or choice == ("1", "0")
         return bit, rising
 
     def sources(self, i: int, bit, values: Values | None = None) -> list:
@@ -304,29 +319,53 @@ class Netlist:
         for bit in self.cone(bits, through_latches=False):
             i = self.driver.get(bit)
             if i is None:
-                if edge[0] in self.driver or bit in self.clocks():
+                if edge[0] in self.driver or bit == edge[0] or bit in self._waited_for():
                     return False
             elif self.kinds[i] == "$dlatch" or i in self.flops:
                 port = "EN" if self.kinds[i] == "$dlatch" else "CLK"
-                own = self.event(self.pins[i][port][0],
-                                 is_on(self.mod.params[i].get(f"{port}_POLARITY")), way)
+                level = is_on(self.mod.params[i].get(f"{port}_POLARITY"))
+                own = self.event(self.pins[i][port][0], level, way)
                 if own != edge or any(p in self.pins[i] for p in RESETS):
+                    return False
+                # `clk & x` low does not say that clk is.
+                if port == "EN" and edge not in self._implied(self.pins[i][port][0], level):
                     return False
             elif not self.combinational(i) or self.kinds[i].startswith("$memrd"):
                 return False
         return True
+
+    def _implied(self, bit, level: bool, way: frozenset = frozenset()) -> set[Event]:
+        """The nets that have a known level whenever this one has that level."""
+        bit, level = self.edge(bit, level)
+        out, i = {(bit, level)}, self.driver.get(bit)
+        if i is not None and self.combinational(i) and bit not in way:
+            for (net, inverted), _, low in self._gate(i, bit):
+                if level == low:
+                    out |= self._implied(net, level != inverted, way | {bit})
+        return out
 
     def _is_divided(self, net) -> bool:
         """Whether the edges of this clock come from a register."""
         source = self.event(net, True)
         return source is not None and self.driver.get(source[0]) in self.flops
 
-    def clocks(self) -> set:
-        """The nets whose edges a register waits for."""
+    def _waited_for(self) -> set:
+        """The nets whose edges a register waits for, through inverters only."""
+        if self._waits is None:
+            self._waits = {self.edge(b, True)[0] for i in self.flops
+                           for p in ("CLK", *RESETS) for b in self.pins[i].get(p, ())}
+        return self._waits
+
+    def clock_nets(self) -> set:
+        """The clocks, without the resets, and what is behind their gates."""
         if self._clocks is None:
-            self._clocks = {self.edge(b, True)[0] for i in self.flops
-                            for p in ("CLK", *RESETS) for b in self.pins[i].get(p, ())}
+            nets = {self.domain(i)[0] for i in self.flops}
+            self._clocks = nets | {found[0] for found in (self.event(b, True) for b in nets) if found}
         return self._clocks
+
+    def clocks(self) -> set:
+        """The nets whose edges a register waits for, also behind a gate."""
+        return self._waited_for() | self.clock_nets()
 
     def unsafe_clocks(self) -> list[tuple[int, Bit]]:
         """(register, clock) where that clock or asynchronous reset is made by
@@ -338,19 +377,54 @@ class Netlist:
                     for at, bit in enumerate(pins[port]):
                         way = self.mod.params[i].get(f"{port}_POLARITY", "1")
                         key = bit, is_on(way if port != "TRG" else way[at + len(way) - len(pins[port])]), \
-                            port in RESETS
+                            port in RESETS and self.domain(i)[0]
                         if key not in known:
-                            known[key] = self._reset_is_safe(bit) if key[2] else \
-                                self.event(*key[:2]) is not None
+                            known[key] = self.event(*key[:2]) is not None if port not in RESETS else \
+                                self.is_pulse_free(bit) and not self._is_own_clock(bit, i)
                         if not known[key]:
                             out.append((i, bit))
         return out
 
-    def _reset_is_safe(self, bit) -> bool:
-        """A reset may be made by logic, unless one of its registers changes at an
-        edge of a signal that the reset itself also comes from, a little after its own
-        edge (reset by a register), or a little after another one (on a divided clock)."""
+    def _is_own_clock(self, reset, i: int) -> bool:
+        """Whether this reset of a flop is also (part of) its clock."""
+        own = self.domain(i)[0]
+        if isinstance(own, str):
+            return False
+        nets = self._clocked_by(own)[0] | {(self.event(own, True) or (own,))[0]}
+        return self.edge(reset, True)[0] in nets
+
+    def is_pulse_free(self, bit) -> bool:
+        """Whether this net, a reset or the enable of a latch, has no pulse in
+        simulation that the netlist lacks. It may be an input, a register, or
+        logic that reads each of its sources once: any inputs that are no clock,
+        and one register bit. That must not change at an edge of a signal that the
+        net itself also comes from, a little after its own edge (reset by a
+        register), or a little after another one (on a divided clock)."""
         net = self.edge(bit, True)[0]
+        if self.driver.get(net) is not None and self.driver[net] not in self.flops \
+                and not self._is_simple(net):
+            return False
+        return self.sources_are_apart(net)
+
+    def _is_simple(self, net) -> bool:
+        seen, todo, flops = set(), [net], 0
+        while todo:
+            bit = todo.pop()
+            if isinstance(bit, str):
+                continue
+            i = self.driver.get(bit)
+            flops += i in self.flops
+            if bit in seen or bit in self.clock_nets() or flops > 1 or (
+                    i is not None and i not in self.flops
+                    and (not self.combinational(i) or self.kinds[i].startswith("$memrd"))):
+                return False
+            seen.add(bit)
+            if i is not None and i not in self.flops:
+                todo += dict.fromkeys(self.sources(i, bit))
+        return True
+
+    def sources_are_apart(self, net) -> bool:
+        """Whether the registers that make this net change at one moment only."""
         cone = self.cone([net])
         made_of = {self.driver[b] for b in cone if self.driver.get(b) in self.flops}
         if any(b in self.driver for i in made_of for b, _ in self._resets(i)):
@@ -366,6 +440,87 @@ class Netlist:
                             self.level(net, self.settled({source: level})) is None:
                         return False
         return True
+
+    # --- clocks that arrive late ------------------------------------------------
+    def delays(self, i: int, slow: Callable[[Bit, Bit | None], bool]) -> frozenset[Bit]:
+        """The nets on the way of a flop's clock that `slow` calls late. It gets a net
+        and what is connected to it, None for the output of a cell."""
+        out, seen = set(), set()
+        todo = self.mod.bits(self.mod.cells[i][1].get("CLK", ""))
+        while todo:
+            bit = todo.pop()
+            while not isinstance(bit, str) and bit not in seen:
+                seen.add(bit)
+                if slow(bit, self.alias.get(bit)):
+                    out.add(bit)
+                if bit not in self.alias:
+                    todo += self._clock_side(bit)
+                    break
+                bit = self.alias[bit]
+        return frozenset(out)
+
+    def _clock_side(self, bit: Bit) -> list:
+        """The inputs, as named in the netlist, through which a cell gets the clock."""
+        i = self.driver.get(bit)
+        if i is None or not self.combinational(i):
+            return []
+        before, _ = self.edge(bit, True)
+        if before != bit:
+            clocks = {self.edge(b, True)[0] for b in self.inputs(i)}
+            clocks = set(self.inputs(i)) if before in clocks else set()
+        else:
+            clocks = {net for (net, _), _, _ in self._gate(i, bit) if self.event(net, True)}
+        out = self._out_ports(i)
+        return [b for port, sig in self.mod.cells[i][1].items() if port not in out
+                for b in self.mod.bits(sig) if self.root(b) in clocks]
+
+    def overtaken(self, slow: Callable[[Bit, Bit | None], bool],
+                  before: Callable[[frozenset, frozenset], bool]) -> list[int]:
+        """Flops that sample what others change at the same edge of a clock, which
+        reaches these earlier. `before`: whether a clock with the first delays is
+        there no later than one with the second."""
+        flops = [i for i in self.flops if "CLK" in self.pins[i]]
+        late = {i: self.delays(i, slow) for i in flops}
+        if not any(late.values()):
+            return []
+        groups = defaultdict(list)
+        for i in flops:
+            net, rising = self.domain(i)
+            groups[self.event(net, rising) or (net, rising)].append(i)
+        found = []
+        for together in groups.values():
+            for delays in {late[i] for i in together} - {frozenset()}:
+                moving = self.moved_by([i for i in together if not before(delays, late[i])])
+                found += [i for i in together if late[i] == delays
+                          and any(b in moving for b in self.data(i))]
+        return found
+
+    def moved_by(self, flops: Iterable[int]) -> set:
+        """All that changes when these do."""
+        return self.spread(self.changed_by(flops), True)
+
+    def changed_by(self, flops: Iterable[int]) -> list:
+        """What these flops drive, and what is read from the memories they write."""
+        flops = list(flops)
+        start = [b for i in flops for b in self.outputs(i)]
+        written = {self.memory(i) for i in flops if self.kinds[i].startswith("$memwr")}
+        return start + [b for i, k in enumerate(self.kinds) if k.startswith("$memrd")
+                        and self.memory(i) in written and i not in self.flops for b in self.outputs(i)]
+
+    def takes_a_delta(self, bit: Bit, source: Bit | None) -> bool:
+        """Whether this net is a VHDL signal that an assignment gives its value, and not
+        a port that a port map connects, or an expression that GHDL gave a name."""
+        name = self.mod.source.get(bit[0], "")
+        if source is None or isinstance(source, str) or not name \
+                or re.fullmatch(r"n\d+(?:_q)?", name.rpartition(".")[2]):
+            return False
+        return self._unit(bit[0]) == self._unit(source[0])
+
+    def _unit(self, wire: str) -> str:
+        name = self.mod.source.get(wire, wire.lstrip("\\$"))
+        while name and name not in self.units:
+            name = name.rpartition(".")[0]
+        return name
 
     def clock_cone(self, net) -> tuple[set, set, set]:
         """What moves a clock net: (free nets, flops, edges that open a latch)."""
@@ -419,19 +574,34 @@ class Netlist:
                         self._readers[b].add(i)
         return self._readers.get(bit, set())
 
-    def spread(self, start, through_latches: bool = False) -> set:
-        """Every bit that these bits can change without a clock edge."""
+    def spread(self, start, through_latches: bool | None = None) -> set:
+        """Every bit that these bits can change without a clock edge.
+        `through_latches`: by what they hold (None), also by their enables (True)."""
         out, todo = set(), [b for b in start if not isinstance(b, str)]
+        first = set(todo)
         while todo:
             bit = todo.pop()
             if bit in out:
                 continue
             out.add(bit)
             for i in self.readers(bit):
-                if self.combinational(i) or (through_latches and LATCH.match(self.kinds[i])):
+                if self.combinational(i) or (LATCH.match(self.kinds[i]) and (
+                        through_latches or first & self.passed_on(i))):
                     todo += [b for b in self.outputs(i) if not isinstance(b, str)
                              and (self.kinds[i] not in _BITWISE or bit in self.sources(i, b))]
         return out
+
+    def passed_on(self, latch: int, by_wire: bool = False) -> set[Bit]:
+        """All that the data of a latch depends on while it is open. `by_wire`: the
+        data may still see another level of the enable than the latch does."""
+        if (latch, by_wire) not in self._passed:
+            pins = self.pins[latch]
+            on = pins["EN"][0] if "EN" in pins else "1", is_on(self.mod.params[latch].get("EN_POLARITY", "1"))
+            if not by_wire:
+                on = self.edge(*on)
+            known = {} if isinstance(on[0], str) else self.settled(dict([on]))
+            self._passed[latch, by_wire] = self.cone(pins.get("D", ()), known)
+        return self._passed[latch, by_wire]
 
     def data(self, i: int) -> list:
         """What a flop samples at its clock edge."""
@@ -458,12 +628,7 @@ class Netlist:
             if flops:
                 together = [s for s in state if not self._after(s, net) and any(
                     edge != (self.domain(s)[0], not self.domain(s)[1]) for edge in edges)]
-                start = [b for s in together for b in self.outputs(s)]
-                written = {self.memory(s) for s in together if self.kinds[s].startswith("$memwr")}
-                start += [b for i, k in enumerate(self.kinds)
-                          if k.startswith("$memrd") and self.memory(i) in written
-                          and i not in self.flops for b in self.outputs(i)]
-                moving |= self.spread(start, True)
+                moving |= self.moved_by(together)
             found += [i for i in clocked if any(b in moving for b in self.data(i))]
         return found
 
@@ -571,11 +736,34 @@ class Netlist:
         return any(b in moving or b == "x" for b in outs)
 
 
-def problem(mod: rtlil.Module, known: dict[str, str]) -> str:
-    """Why the netlist does not behave as the design simulates; "" if it does."""
+def _folded(old: Netlist, net: Netlist) -> list[int]:
+    """Flops and latches of `net` with a constant clock, reset or enable that logic
+    made before Yosys simplified it (`old`), such as `clk & ~clk`."""
+    fixed, out = old.settled({}), []
+    for i, pins in enumerate(net.pins):
+        ports = [p for p in ("CLK", "EN", *RESETS) if any(isinstance(b, str) for b in pins.get(p, ()))
+                 and (p != "EN" or LATCH.match(net.kinds[i]))]
+        if not ports or net.combinational(i):
+            continue
+        same = {old.driver.get(old.root(b)) for b in net.mod.bits(net.mod.cells[i][1].get("Q", ""))}
+        if net.kinds[i].startswith("$mem"):
+            same = {j for j, kind in enumerate(old.kinds) if kind == net.kinds[i]
+                    and old.memory(j) == net.memory(i)}
+        for j in same - {None}:
+            if any(isinstance(now, str) and old.level(was, fixed) is None and was != now
+                   for p in ports for was, now in zip(old.pins[j].get(p, ()), pins[p], strict=False)):
+                out.append(i)
+                break
+    return out
+
+
+def problem(mod: rtlil.Module, known: dict[str, str], before: rtlil.Module | None = None,
+            vhdl: bool = False) -> str:
+    """Why the netlist does not behave as the design simulates; "" if it does.
+    `before`: the same netlist before Yosys simplified anything."""
     net = Netlist(mod)
 
-    def names(cells: list[int]) -> str:
+    def names(cells: list[int], net: Netlist = net) -> str:
         found = set()
         for i in cells:
             bits = {b for b in net.outputs(i) if not isinstance(b, str)}
@@ -593,8 +781,21 @@ def problem(mod: rtlil.Module, known: dict[str, str]) -> str:
                    if net.driver.get(b) in net.flops}
         return (f"the clock or reset of {names([i for i, _ in unsafe])} is made by logic"
                 + (f" from {names(sorted(made_of))}" if made_of else "")
-                + ": simulation may see an edge that the netlist lacks, or the reverse; only a gate "
-                "whose enable changes while the clock is held is compared")
+                + ": simulation may see an edge that the netlist lacks, or the reverse; compared are "
+                "only a gate whose enable changes while the clock is held, and a reset from inputs "
+                "and one register bit without the clock")
+    old = Netlist(before) if before else net
+    folded = _folded(old, net)
+    if folded:
+        return (f"the clock, reset or enable of {names(folded)} is constant in the netlist, but the "
+                "logic that makes it may give a pulse in simulation")
+    if vhdl:
+        # Yosys takes an inverter out of a clock, and the name of the signal with it.
+        late = old.overtaken(old.takes_a_delta, lambda one, two: len(one) <= len(two))
+        if late:
+            return (f"the clock of {names(late, old)} goes through a signal assignment, so it comes a "
+                    "delta cycle late and simulation samples the new value of a register on the "
+                    "original clock; the netlist samples the old one (use one clock signal)")
     late = net.late_data()
     if late:
         return (f"the clock of {names(late)} is made by a register, or is also used as data: "

@@ -25,6 +25,7 @@ class Module:
     memories: dict[str, int] = field(default_factory=dict)                  # words
     processes: list[list[str]] = field(default_factory=list)
     places: list[str] = field(default_factory=list)     # of each process in the source
+    instances: list[str] = field(default_factory=list)  # that `flatten` dissolved
 
     def bits(self, sig: str) -> list[tuple[str, int] | str]:
         """Bits of a signal, most significant first: (wire, index) or a constant."""
@@ -106,6 +107,8 @@ def modules(text: str) -> list[Module]:
                 mod.source[name] = known.get(name, name)[1:]
         elif line.startswith("  cell "):
             cell = {}
+            if words[1] == "$scopeinfo":
+                mod.instances.append(known.get(words[2], words[2]))
             mod.cells.append((words[1], cell))
             mod.params.append({})
         elif line.startswith("    parameter ") and cell is not None:

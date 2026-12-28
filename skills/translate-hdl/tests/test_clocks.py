@@ -1,0 +1,290 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 Leonardo Capossio - bard0 design
+# Author: Leonardo Capossio - bard0 design - hello@bard0.com
+"""Which clocks, asynchronous resets and latches L2 compares, and which it refuses."""
+
+from __future__ import annotations
+
+import formal_equiv
+import pytest
+from _common import BOUNDED, FAIL, PASS, SKIP, have
+from test_parity import _sv_manifest, needs_slang
+
+needs_yosys = pytest.mark.skipif(not have("yosys"), reason="needs yosys")
+
+RESET_SYNC = ("module m(input clk, arst_n, d, output reg q); reg [1:0] s;\n"
+              "initial begin s = 0; q = 0; end wire rn = s[1];\n"
+              "always @(posedge clk or negedge arst_n) if (!arst_n) s <= 0; else s <= {s[0], 1'b1};\n"
+              "always @(posedge clk or negedge rn) if (!rn) q <= 0; else q <= d; endmodule\n")
+GATE = ("module m(input clk, rst_n, en, d, output reg q); reg l; reg [1:0] c;\n"
+        "initial begin l = 0; q = 0; c = 0; end\n"
+        "always @(posedge clk or negedge rst_n) if (!rst_n) c <= 0; else c <= c + 1;\n"
+        "%s\nwire g = clk & l;\n"
+        "always @(posedge g or negedge rst_n) if (!rst_n) q <= 0; else q <= d; endmodule\n")
+LATCHED = ("module m(input clk, input [3:0] x, output reg [1:0] q); reg [3:0] a;\n"
+           "initial begin a = 0; q = 0; end always @(posedge clk) a <= x;\n%s endmodule\n")
+
+# Correct designs of kinds that are in use: text, and a change that must FAIL.
+ORDINARY = {
+    "async-fifo": (
+        "module m(input wc, rc, wr_n, rr_n, w, r, input [3:0] d, output reg full, empty,\n"
+        "         output [3:0] q);\n"
+        "reg [3:0] mem [0:3]; reg [2:0] wb, rb, wg, rg, w1, w2, r1, r2; integer i;\n"
+        "initial begin wb = 0; rb = 0; wg = 0; rg = 0; w1 = 0; w2 = 0; r1 = 0; r2 = 0; full = 0;\n"
+        "empty = 1; for (i = 0; i < 4; i = i + 1) mem[i] = 0; end\n"
+        "wire [2:0] wn = wb + (w & ~full), rn = rb + (r & ~empty);\n"
+        "wire [2:0] wgn = wn ^ (wn >> 1), rgn = rn ^ (rn >> 1);\n"
+        "always @(posedge wc) if (w & ~full) mem[wb[1:0]] <= d;\n"
+        "assign q = mem[rb[1:0]];\n"
+        "always @(posedge wc or negedge wr_n) if (!wr_n) begin wb <= 0; wg <= 0; r1 <= 0; r2 <= 0;\n"
+        "full <= 0; end else begin wb <= wn; wg <= wgn; r1 <= rg; r2 <= r1;\n"
+        "full <= wgn == {~r2[2:1], r2[0]}; end\n"
+        "always @(posedge rc or negedge rr_n) if (!rr_n) begin rb <= 0; rg <= 0; w1 <= 0; w2 <= 0;\n"
+        "empty <= 1; end else begin rb <= rn; rg <= rgn; w1 <= wg; w2 <= w1; empty <= rgn == w2; end\n"
+        "endmodule\n", "w2 <= w1", "w2 <= wg"),
+    "clock-seen-by-an-output": (
+        "module m(input clk, r, d, output reg q, output o); initial q = 0;\n"
+        "always @(posedge clk or posedge r) if (r) q <= 0; else q <= d;\n"
+        "assign o = q & clk; endmodule\n", "q & clk", "q | clk"),
+    "both-edges-of-a-clock": (
+        "module m(input clk, input [1:0] d, output q); reg a, b; initial begin a = 0; b = 0; end\n"
+        "always @(posedge clk) a <= d[0]; always @(negedge clk) b <= d[1];\n"
+        "assign q = clk ? a : b; endmodule\n", "clk ? a : b", "clk ? b : a"),
+    "divider": (
+        "module m(input clk, r, d, output reg q); reg v; initial begin v = 0; q = 0; end\n"
+        "always @(posedge clk or posedge r) if (r) v <= 0; else v <= ~v;\n"
+        "always @(posedge v or posedge r) if (r) q <= 0; else q <= d; endmodule\n",
+        "q <= d", "q <= ~d"),
+    "memory-on-two-clocks": (
+        "module m(input ca, cb, we, re, input [1:0] wa, ra, input [3:0] d, output reg [3:0] q);\n"
+        "reg [3:0] mem [0:3]; integer i;\n"
+        "initial begin q = 0; for (i = 0; i < 4; i = i + 1) mem[i] = 0; end\n"
+        "always @(posedge ca) if (we) mem[wa] <= d; always @(posedge cb) if (re) q <= mem[ra];\n"
+        "endmodule\n", "if (re)", "if (we)"),
+    "clock-gate-with-a-latch": (
+        GATE % "always @* if (!clk) l = en;", "q <= d;", "q <= ~d;"),
+    "clock-gate-from-a-counter": (
+        GATE % "always @* if (!clk) l = c == 3 && en;", "c == 3", "c == 2"),
+    "clock-gate-with-a-register": (
+        GATE % "always @(negedge clk) l <= en;", "l <= en", "l <= ~en"),
+    "pulse-synchronizer": (
+        "module m(input ca, cb, p, output reg o); reg t, a, b, c;\n"
+        "initial begin t = 0; a = 0; b = 0; c = 0; o = 0; end\n"
+        "always @(posedge ca) if (p) t <= ~t;\n"
+        "always @(posedge cb) begin a <= t; b <= a; c <= b; o <= b ^ c; end endmodule\n",
+        "o <= b ^ c", "o <= a ^ c"),
+    "ripple-counter": (
+        "module m(input clk, r, output [2:0] q); reg [2:0] c; initial c = 0; assign q = c;\n"
+        "always @(negedge clk or posedge r) if (r) c[0] <= 0; else c[0] <= ~c[0];\n"
+        "always @(negedge c[0] or posedge r) if (r) c[1] <= 0; else c[1] <= ~c[1];\n"
+        "always @(negedge c[1] or posedge r) if (r) c[2] <= 0; else c[2] <= ~c[2];\n"
+        "endmodule\n", "negedge c[1]", "posedge c[1]"),
+    "reset-synchronizer": (RESET_SYNC, "rn = s[1]", "rn = s[0]"),
+    "soft-reset": (
+        "module m(input clk, rst_n, sr, d, output reg q); reg s; initial begin s = 0; q = 0; end\n"
+        "wire rn = rst_n & ~s; always @(posedge clk or negedge rst_n) if (!rst_n) s <= 0;\n"
+        "else s <= sr; always @(posedge clk or negedge rn) if (!rn) q <= 0; else q <= d;\n"
+        "endmodule\n", "s <= sr", "s <= ~sr"),
+    "watchdog": (
+        "module m(input clk, rst_n, kick, output reg o); reg [1:0] c; reg z;\n"
+        "initial begin c = 0; z = 0; o = 0; end\n"
+        "always @(posedge clk or negedge rst_n) if (!rst_n) c <= 0; else if (kick) c <= 0;\n"
+        "else if (c != 3) c <= c + 1;\n"
+        "always @(posedge clk or negedge rst_n) if (!rst_n) z <= 0; else z <= c == 3;\n"
+        "wire rn = rst_n & ~z;\n"
+        "always @(posedge clk or negedge rn) if (!rn) o <= 0; else o <= ~o; endmodule\n",
+        "z <= c == 3", "z <= c == 2"),
+    "reset-to-a-value": (
+        "module m(input clk, r, s, d, output reg q); initial q = 0; wire a = r | s;\n"
+        "always @(posedge clk or posedge a) if (a) q <= 1; else q <= d; endmodule\n",
+        "r | s", "r & s"),
+    "spi-slave": (
+        "module m(input clk, rst_n, sck, cs_n, mosi, output reg miso, output reg [3:0] rx,\n"
+        "         output reg v);\n"
+        "reg [3:0] sh; reg [1:0] n; reg t, t1, t2, t3; initial begin miso = 0; rx = 0; v = 0;\n"
+        "sh = 0; n = 0; t = 0; t1 = 0; t2 = 0; t3 = 0; end\n"
+        "always @(posedge sck or posedge cs_n) if (cs_n) n <= 0; else n <= n + 1;\n"
+        "always @(posedge sck) begin sh <= {sh[2:0], mosi};\n"
+        "if (n == 3) begin rx <= {sh[2:0], mosi}; t <= ~t; end end\n"
+        "always @(negedge sck or posedge cs_n) if (cs_n) miso <= 0; else miso <= sh[3];\n"
+        "always @(posedge clk or negedge rst_n) if (!rst_n) begin t1 <= 0; t2 <= 0; t3 <= 0; v <= 0;\n"
+        "end else begin t1 <= t; t2 <= t1; t3 <= t2; v <= t2 ^ t3; end endmodule\n",
+        "miso <= sh[3]", "miso <= ~sh[3]"),
+    "register-of-latches": (
+        "module m(input we, input [1:0] a, input [3:0] d, output reg [3:0] q, output reg [3:0] r);\n"
+        "always @* if (we && a == 1) q = d; always @* if (we && a == 2) r = d; endmodule\n",
+        "a == 2", "a == 3"),
+    "latch-with-a-reset": (
+        "module m(input rst, en, input [3:0] d, output reg [3:0] q);\n"
+        "always @* if (rst) q = 0; else if (en) q = d; endmodule\n", "else if (en)", "else if (!en)"),
+    "latch-with-a-registered-enable": (
+        LATCHED % "always @* if (a[3]) q = a[1:0];", "a[3]", "a[2]"),
+    "latch-with-an-enable-from-a-decoder": (
+        LATCHED % "always @* if (a[3:2] == 2) q = a[1:0];", "== 2", "== 1"),
+    "master-and-slave-latch": (
+        "module m(input clk, d, output reg q); reg t;\n"
+        "always @* if (!clk) t = d; always @* if (clk) q = t; endmodule\n", "q = t", "q = ~t"),
+    "latch-between-registers": (
+        "module m(input clk, d, output reg q); reg a, l; initial begin a = 0; q = 0; end\n"
+        "always @(posedge clk) a <= d; always @* if (!clk) l = a; always @(posedge clk) q <= l;\n"
+        "endmodule\n", "l = a", "l = ~a"),
+}
+
+
+def _in(lang: str, text: str) -> str:
+    """slang wants a latch to say that it is one."""
+    return text.replace("always @* if", "always_latch if") if lang == "sv" else text
+
+
+# slang gives a latch an x while it is closed; without a start value that remains.
+NOT_PASS = {("clock-gate-from-a-counter", "sv", PASS): BOUNDED}
+LANGS = [pytest.param("v", marks=needs_yosys), pytest.param("sv", marks=needs_slang)]
+
+
+@pytest.mark.parametrize("lang", LANGS)
+@pytest.mark.parametrize("name", ORDINARY)
+def test_ordinary_clocks_resets_and_latches_are_compared(tmp_path, name, lang):
+    text, right, wrong = (_in(lang, part) for part in ORDINARY[name])
+    assert text.count(right) == 1
+    for folder, candidate, verdict in (("same", text, PASS), ("wrong", text.replace(right, wrong), FAIL)):
+        work = tmp_path / folder
+        work.mkdir()
+        res = formal_equiv.prove(_sv_manifest(work, (f"g.{lang}", text), (f"c.{lang}", candidate)))
+        assert res.status == NOT_PASS.get((name, lang, verdict), verdict), res.items
+
+
+VHDL = ("library ieee; use ieee.std_logic_1164.all;\n"
+        "entity m is port(clk, en, x: in std_logic; q: out std_logic); end;\n"
+        "architecture a of m is signal el, d, c2, qi: std_logic := '0'; begin\n"
+        "process(clk) begin if falling_edge(clk) then el <= en; end if; end process;\n"
+        "%s\nq <= qi; end;\n")
+MADE_BY_LOGIC, LATCH = "is made by logic", "of this latch"
+EARLY, DELAYED = "what this latch holds may change", "after a delay"
+PULSED = ("module m(input clk, input [1:0] x, output reg q); reg s0, s1;\n"
+          "initial begin s0 = 0; s1 = 0; q = 0; end\n"
+          "always @(posedge clk) begin s0 <= x[0]; s1 <= x[1]; end wire dec = %s;\n"
+          "always @(posedge clk or posedge dec) if (dec) q <= 0; else q <= 1; endmodule\n")
+COPIED = ("module m(input clk, x, output reg q); reg d; %s initial begin d = 0; q = 0; end\n"
+          "always @(posedge clk) d <= x; always @(posedge c2) q <= d; endmodule\n")
+ONLY = ("module m(input clk, en, x, output reg q); initial q = 0; %s\n"
+        "always @(posedge p) q <= x; endmodule\n")
+
+# Simulation differs between the two, and L2 used to prove them equivalent.
+REFUSED = {
+    "latch-enable-from-a-divided-clock": (
+        "module m(input clk, x, output reg q); reg a, b, d;\n"
+        "initial begin a = 0; b = 0; d = 0; q = 0; end always @(posedge clk) a <= ~a;\n"
+        "%s b <= ~b; always @(posedge clk) d <= x; always @* if (!b) q = d; endmodule\n",
+        "always @(posedge a)", "always @(posedge clk) if (!a)", EARLY),
+    "latch-enable-with-a-clock": (
+        "module m(input clk, e, x, output reg q); reg en, d; initial begin en = 0; d = 0; q = 0; end\n"
+        "always @(posedge clk) en <= e; always @(negedge clk) d <= x;\n%s endmodule\n",
+        "always @* if (clk & en) q = d;", "always @(posedge clk) if (e) q <= d;", LATCH),
+    "latch-enable-from-two-registers-over-a-wire": (
+        LATCHED, "wire s; assign s = a[3] & ~a[2]; always @* if (s) q = a[1:0];",
+        "always @* if (a[3:2] == 2) q = a[1:0];", LATCH),
+    "latch-enable-from-a-comparison-over-a-wire": (
+        LATCHED, "wire s = a[3:2] == 2; always @* if (s) q = a[1:0];",
+        "always @* if (a[3:2] == 2) q = a[1:0];", LATCH),
+    "latch-enable-over-a-wire-after-its-data": (
+        LATCHED, "wire s = ~a[3]; always @* if (s) q = a[1:0];",
+        "always @* if (~a[3]) q = a[1:0];", EARLY),
+    "reset-from-two-registers": (PULSED, "s0 & ~s1", "{s1, s0} == 2'b01", MADE_BY_LOGIC),
+    "reset-from-a-memory": (
+        "module m(input c, a, output reg y); reg mem [0:1]; reg q; initial begin y = 0; q = 0;\n"
+        "mem[0] = 0; mem[1] = 0; end always @(posedge c) q <= ~q; wire rst = q & ~mem[a];\n"
+        "always @(negedge c or posedge rst) if (rst) y <= 1; else y <= 0;\n%s mem[a] <= 1; endmodule\n",
+        "always @(posedge q)", "always @(posedge c) if (!q)", MADE_BY_LOGIC),
+    "reset-from-a-gated-clock": (
+        "module m(input c, output reg y); reg q, e; initial begin y = 0; q = 0; e = 0; end\n"
+        "always @(negedge c) e <= 1; wire g = c & e; always @(posedge g) q <= 1;\n"
+        "wire rst = c & ~q & e; always @(negedge c or posedge rst) if (rst) y <= %s; else y <= 0;\n"
+        "endmodule\n", "1", "0", MADE_BY_LOGIC),
+    "reset-that-is-the-clock": (
+        "module m(input clk, d, output reg q); initial q = 0; wire act = clk;\n"
+        "always @(posedge clk or negedge act) if (!act) q <= 0; else q <= %s; endmodule\n",
+        "d", "1'b0", MADE_BY_LOGIC),
+    "both-edges-in-one-block": (
+        "module m(input c, output reg y); initial y = 0;\n"
+        "always @(negedge c or posedge c) if (!c) y <= 0; else y <= %s; endmodule\n",
+        "1", "0", MADE_BY_LOGIC),
+    "clock-copied-with-<=": (COPIED, "reg c2; always @* c2 <= clk;", "wire c2 = clk;", DELAYED),
+    "clock-after-a-delay": (COPIED, "wire c2; assign #1 c2 = clk;", "wire c2 = clk;", DELAYED),
+    "clock-net-with-a-delay": (COPIED, "wire #(2, 3) c2 = clk;", "wire c2 = clk;", DELAYED),
+    "clock-gate-with-a-delay": (COPIED, "wire c2; buf #1 b(c2, clk);", "wire c2 = clk;", DELAYED),
+    "clock-that-is-never-on": (
+        ONLY, "wire n, p; assign n = clk; assign p = clk & ~n;", "wire p = 0;",
+        "is constant in the netlist"),
+    "clock-gated-by-itself": (
+        ONLY, "wire a, n, p; assign a = clk & en; assign n = ~a; assign p = clk & n;",
+        "wire p; assign p = clk & ~en;", MADE_BY_LOGIC),
+    "latch-that-opens-with-a-gated-clock": (
+        "module m(input clk, en, d, output reg q); reg e, l; initial begin e = 0; l = 0; q = 0; end\n"
+        "always @* if (!clk) e = en; always @* if (clk) l %s d; wire g; assign g = clk & e;\n"
+        "always @(posedge g) q <= l; endmodule\n", "=", "<=", "a block writes it with `=`"),
+    "gate-with-a-latch-that-may-stay-open": (
+        "module m(input c, e, output reg y); reg mask, l, q;\n"
+        "initial begin mask = 0; l = 0; q = 0; y = 0; end always @(posedge c) q <= 1;\n"
+        "always @(negedge c) mask <= e; wire h = c & mask; always @* if (!h) l = ~q & ~mask;\n"
+        "wire g = c & l; always @(posedge g) y <= %s; endmodule\n", "1", "0", MADE_BY_LOGIC),
+    "clock-held-in-a-latch": (
+        "module m(input clk, en, output reg q); reg l; initial begin l = 0; q = 0; end\n"
+        "always @* if (en) l = clk; always @(posedge clk) q <= %s; endmodule\n",
+        "l", "en ? 1'b0 : l", "is also used as data"),
+    "vhdl-gated-clock-a-delta-late": (
+        VHDL, "c2 <= clk and el; process(clk) begin if rising_edge(clk) then d <= x; end if;\n"
+        "end process; process(c2) begin if rising_edge(c2) then qi <= d; end if; end process;",
+        "module m(input clk, en, x, output reg q); reg el, d; initial begin el = 0; d = 0; q = 0; end\n"
+        "always @(negedge clk) el <= en; wire g = clk & el; always @(posedge clk) d <= x;\n"
+        "always @(posedge g) q <= d; endmodule\n", "a delta cycle late"),
+    "vhdl-inverted-clock-a-delta-late": (
+        VHDL, "c2 <= not clk; process(clk) begin if falling_edge(clk) then d <= x; end if;\n"
+        "end process; process(c2) begin if rising_edge(c2) then qi <= d; end if; end process;",
+        "module m(input clk, en, x, output reg q); reg d; initial begin d = 0; q = 0; end\n"
+        "always @(negedge clk) begin d <= x; q <= d; end endmodule\n", "a delta cycle late"),
+    "vhdl-copied-clock-a-delta-late": (
+        VHDL, "c2 <= clk; process(clk) begin if rising_edge(clk) then d <= x; end if;\n"
+        "end process; process(c2) begin if rising_edge(c2) then qi <= d; end if; end process;",
+        "module m(input clk, en, x, output reg q); reg d; initial begin d = 0; q = 0; end\n"
+        "always @(posedge clk) begin d <= x; q <= d; end endmodule\n", "a delta cycle late"),
+}
+
+
+@pytest.mark.parametrize("lang", LANGS)
+@pytest.mark.parametrize("name", REFUSED)
+def test_design_that_simulates_unlike_its_netlist_is_refused(tmp_path, name, lang):
+    text, one, two, why = REFUSED[name]
+    golden, candidate = (_in(lang, text.replace("%s", part)) for part in (one, two))
+    first = f"g.{lang}"
+    if text is VHDL:
+        if not have("ghdl"):
+            pytest.skip("needs ghdl")
+        first, candidate = "g.vhd", two
+    res = formal_equiv.prove(_sv_manifest(tmp_path, (first, golden), (f"c.{lang}", candidate)))
+    # In SystemVerilog the netlist may show another of the reasons first.
+    reasons = [why] if lang == "v" else sorted({r[3] for r in REFUSED.values()})
+    assert res.status == SKIP and any(r in res.items[0][2] for r in reasons), res.items
+
+
+VHDL_FINE = {     # the clock is late for all, or for the one that is read
+    "all-on-the-copy": "c2 <= clk; process(c2) begin if rising_edge(c2) then d <= x; qi <= d; end if;\n"
+                       "end process;",
+    "read-by-the-original": "c2 <= clk; process(c2) begin if rising_edge(c2) then d <= x; end if;\n"
+                            "end process; process(clk) begin if rising_edge(clk) then qi <= d; end if;\n"
+                            "end process;",
+    "falling-edge": "process(clk) begin if falling_edge(clk) then d <= x; qi <= d; end if; end process;",
+}
+
+
+@pytest.mark.skipif(not (have("yosys") and have("ghdl")), reason="needs yosys and ghdl")
+@pytest.mark.parametrize("name", VHDL_FINE)
+def test_vhdl_clock_that_is_late_for_no_reader_is_compared(tmp_path, name):
+    text = VHDL.replace("%s", VHDL_FINE[name])
+    edge = "negedge" if name == "falling-edge" else "posedge"
+    good = ("module m(input clk, en, x, output reg q); reg d; initial begin d = 0; q = 0; end\n"
+            f"always @({edge} clk) begin d <= x; q <= d; end endmodule\n")
+    for folder, candidate, verdict in (("good", good, PASS), ("bad", good.replace("q <= d", "q <= x"), FAIL)):
+        work = tmp_path / folder
+        work.mkdir()
+        res = formal_equiv.prove(_sv_manifest(work, ("g.vhd", text), ("c.v", candidate)))
+        assert res.status == verdict, res.items

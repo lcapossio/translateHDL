@@ -232,6 +232,8 @@ def ghdl_generic_args(params: dict | None,
 
 _CASE_ATTRIBUTES = re.compile(r"(?m)^\s*attribute \\(?:full|parallel)_case\b.*\n")
 _REDUCED = "THDL_PROCESSES_REDUCED"
+# `proc`, but an inverted clock keeps the name of its own.
+_PROC = ("proc -noopt", "opt_expr -keepdc -noclkinv")
 
 
 def _check_latches(root: Path, cmds: list[str], top: str, *then: str) -> str:
@@ -350,13 +352,13 @@ def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | No
     rel, reach, blocks, flat = (yosys_path(os.path.relpath(f, root)) for f in names)
     refused, parsed = None, ""
     # The parsed text: what the netlist no longer says about an index.
-    cmds_seen = [cmds[0].replace("read_verilog", "read_verilog -dump_ast1", 1), *cmds[1:]]
+    cmds_seen = [cmds[0].replace("read_verilog", "read_verilog -dump_ast1 -ppdump", 1), *cmds[1:]]
     try:
         # proc_rmdead drops a default that no value can reach. The last two are for races.
         parsed = _check_latches(root, [*cmds_seen, f"write_rtlil {rel}", "proc_rmdead",
                                        f"write_rtlil {reach}"], top, "design -reset", *cmds,
                                 *netlist_check.FLATTEN_ALL, "flatten", f"write_rtlil {blocks}",
-                                "proc", f"write_rtlil {flat}")
+                                *_PROC, f"write_rtlil {flat}")
     except ToolMissing as exc:
         refused = exc                   # it may stand only with the attributes
         _, parsed = run_output([tool("yosys"), "-"], root,
@@ -885,7 +887,7 @@ class SystemVerilog(Verilog):
         # design; the solver may settle it at any value.
         flat = netlist.with_name(f"_sv_flat_{top}.il")
         flat.unlink(missing_ok=True)
-        out = _check_latches(root, cmds, top, "proc", *netlist_check.FLATTEN_ALL, "flatten",
+        out = _check_latches(root, cmds, top, *_PROC, *netlist_check.FLATTEN_ALL, "flatten",
                              "check", f"write_rtlil {yosys_path(os.path.relpath(flat, root))}")
         if not re.search(r"(?m)^Found and reported \d+ problems", out):
             raise RuntimeError(f"yosys could not check the netlist of '{top}' for loops: "

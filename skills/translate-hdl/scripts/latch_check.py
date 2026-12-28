@@ -191,6 +191,8 @@ def _shared(mod: _Module) -> set[str]:
                 uses[src] += 1
                 if uses[src] == 1 and src is not None:
                     todo.append(src)
+        if not uses[q]:
+            continue            # it holds nothing: plain logic
         carries = {q, None}     # what is cut out: the held value, and constants
         while True:
             more = {b for b in order if b not in carries and carries & set(muxes[b])}

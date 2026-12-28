@@ -405,6 +405,12 @@ class CombBlock:
     settled: frozenset[str]         # of these, never set after they are read
 
 
+def set_later(body: list[tuple]) -> set[str]:
+    """The names that the body sets with `<=`; a list of races.Statement."""
+    return {rest[0] for what, *rest in body if what == "set" and not rest[2]}.union(
+        *(set_later(arm) for what, *rest in body if what == "either" for arm in rest[0]))
+
+
 @dataclass
 class Writes:
     """What the blocks set (see races). Signals are known by address."""
@@ -416,6 +422,7 @@ class Writes:
     blocks: dict[int, dict[int, set[int] | None]] = field(default_factory=dict)
     at_once: set[int] = field(default_factory=set)              # set with `=` by one of these
     bodies: list[list[tuple]] = field(default_factory=list)     # of all blocks, see races.Statement
+    delayed: set[str] = field(default_factory=set)      # set after a delay, or see races.Source
 
 
 class _Checker:
@@ -945,6 +952,10 @@ class _Checker:
 
         name(root, ())
         for at, node in enumerate(_nodes(root)):
+            if node.get("delay") and node.get("kind") in ("ContinuousAssign", "Net", "PrimitiveInstance"):
+                out.delayed |= {str(node.get("name"))} | {
+                    str(var) for part in ("assignment", "ports")
+                    for what, var, *_ in self.statements(node.get(part)) if what == "set"}
             body = node.get("body")
             if node.get("kind") != "ProceduralBlock" or not isinstance(body, dict) \
                     or node.get("procedureKind") in ("Initial", "Final"):
@@ -952,6 +963,7 @@ class _Checker:
             out.bodies.append(self.statements(body))
             if not any(n.get("edge") in ("PosEdge", "NegEdge", "BothEdges")
                        for n in _nodes(body.get("timing"))):
+                out.delayed |= set_later(out.bodies[-1])
                 continue
             bits = self._bits_set(body)
             for ref, what in self._in_order(body):

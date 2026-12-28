@@ -16,6 +16,11 @@ rst` sees a 1 there, so what it then does not read is no race.
 
 The same goes for a latch that opens at the reader's edge, for a memory that
 two blocks write, and for a clock that a block gives more than one value.
+
+A latch is compared if its enable has no pulse and closes it before what it
+holds can change: the enable is a clock, a register or an input, or logic in
+the block of the latch itself, which runs when all has changed. Logic elsewhere
+must be as simple as that of a reset (see sim_check).
 """
 
 from __future__ import annotations
@@ -90,6 +95,8 @@ class Source:
     passing: dict[str, set]                 # values a block replaces in the same run
     writers: Callable[[str], int]           # how many blocks write a memory
     late: Callable[[str, int], bool] | None = None  # whether the enable of a latch is a wire
+    delayed: frozenset[str] = frozenset()   # nets set with `<=` in a block without a clock,
+                                            # or after a delay (names without scopes)
 
 
 class _Races:
@@ -345,9 +352,88 @@ class _Races:
         return ""
 
 
+    # --- latches and late clocks -----------------------------------------------------
+    def _controls(self, latch: int) -> list[Bit]:
+        return [b for p in ("EN", *RESETS) for b in self.net.pins[latch].get(p, ())
+                if not isinstance(b, str)]
+
+    def _is_delayed(self, bit: Bit, _source=None) -> bool:
+        return _plain(self.name(bit[0])) in self.source.delayed
+
+    def pulsing_latch(self) -> str:
+        """A latch whose enable may have a pulse that the netlist lacks."""
+        for i, kind in enumerate(self.net.kinds):
+            if LATCH.match(kind):
+                for bit in self._controls(i):
+                    if not self._opens_cleanly(i, bit):
+                        return self._latch_name(i)
+        return ""
+
+    def _latch_name(self, i: int) -> str:
+        return next((self.name(b[0]) for b in self.written(i)), "an unnamed latch")
+
+    def _opens_cleanly(self, latch: int, bit: Bit) -> bool:
+        net = self.net
+        cone = net.cone([bit], through_latches=False)
+        if any(self._is_delayed(named) for b in cone for named in self.named.get(b, ())
+               if net.driver.get(b) not in net.flops
+               and not (b in net.driver and LATCH.match(net.kinds[net.driver[b]]))):
+            return False
+        if net.event(bit, True):
+            return True
+        if self.late(latch):
+            return net.is_pulse_free(bit)
+        # Its own block runs once, after all that changes at one moment.
+        made_of = {net.driver[b] for b in cone if b in net.driver and not net.combinational(net.driver[b])}
+        return not cone & net.clock_nets() and made_of <= set(net.flops) \
+            and not any(net.kinds[i].startswith("$memrd") for b in cone
+                        for i in (net.driver.get(b),) if i is not None) \
+            and len({net.domain(i) for i in made_of}) < 2 and net.sources_are_apart(bit)
+
+    def overtaken_latch(self) -> str:
+        """A latch that something else reaches before its enable closes it."""
+        net = self.net
+        state = [i for i in net._state() if not LATCH.match(net.kinds[i])]
+        events = {i: {net.domain(i)} | net._resets(i) for i in state}
+        for i, kind in enumerate(net.kinds):
+            controls = self._controls(i) if LATCH.match(kind) else ()
+            if not controls or all(isinstance(b, str) for b in net.pins[i].get("D", ())):
+                continue
+            late, cone = self.late(i), set()
+            for bit in controls:        # an accepted gate only closes it with its clock
+                gate = net.event(bit, True)
+                cone |= {gate[0]} if gate else net.cone([bit], through_latches=False)
+            by = {net.driver[b] for b in cone if net.driver.get(b) in net.flops}
+            # What changes before a register of the enable does.
+            above, own = set(), set().union(*(events[f] for f in by))
+            for f in by:
+                nets, resets = net._clocked_by(net.domain(f)[0])
+                above |= nets | {n for n, _ in resets | net._resets(f)}
+            clocks = {net.domain(f) for f in by}
+            early = [s for s in state if any(
+                event[0] in above and (late or event not in own)
+                and (event[0], not event[1]) not in clocks for event in events[s])]
+            start = above | ({b for b in cone if b not in net.driver} if late else set())
+            if net.passed_on(i, late) & (start | set(net.changed_by(early))):
+                return self._latch_name(i)
+        return ""
+
+    def late_clock(self) -> str:
+        """A register whose clock is delayed, and that reads one whose clock is not."""
+        found = self.net.overtaken(self._is_delayed, frozenset.issubset) if self.source.delayed else []
+        return next((self.name(b[0]) for i in found for b in self.written(i)), "")
+
+
 def _check(netlist: str, source: Source) -> str:
     """Why this netlist (flat, after `proc`) is only one of several meanings, or ""."""
     races = _Races(netlist, source)
+    if latch := races.pulsing_latch():
+        return (f"one meaning for '{latch}': logic makes the enable or reset of this latch, and may "
+                "give it a pulse while its sources change (compute it in the block of the latch, from "
+                "registers on one clock edge and inputs that are no clock")
+    if clock := races.late_clock():
+        return (f"one meaning for '{clock}': its clock is set with `<=` or after a delay, so it "
+                "samples what others changed at that edge (use `=` or `assign`, without a delay")
     register, kept = races.find()
     if register:
         return (f"one meaning for '{register}': a block writes it with `=` and another reads it at "
@@ -362,6 +448,11 @@ def _check(netlist: str, source: Source) -> str:
     if clock := races.pulsing_clock():
         return (f"one meaning for '{clock}': a block may give this clock or reset two values in one "
                 "run, and simulation takes the first for an edge (give it one value")
+    # Last: most of these are races too, which the messages above explain better.
+    if latch := races.overtaken_latch():
+        return (f"one meaning for '{latch}': what this latch holds may change before its enable "
+                "closes it (let both come from registers on one clock edge, and compute the enable in "
+                "the block of the latch")
     return ""
 
 
@@ -465,15 +556,44 @@ def _constant(node) -> bool | None:
     return bits and bits[1] == "1"
 
 
+_DELAY = r"#\s*(?:\((?:[^()]|\([^()]*\))*\)|[\w.`']+)"
+_DELAYED_NET = re.compile(rf"\b(?:assign|wire|tri|tri0|tri1|triand|trior|wand|wor|uwire)\b[^;#]*{_DELAY}"
+                          r"([^;]*)")
+_DELAYED_GATE = re.compile(rf"\b(?:and|nand|or|nor|xor|xnor|buf|not)\b[^;#]*{_DELAY}([^;]*)")
+_DELAYED_SET = re.compile(rf"([^;=<>!]*)(?<![<>=!])=\s*{_DELAY}|{_DELAY}([^;=<>!]*)=(?!=)")
+_NAME = re.compile(r"[A-Za-z_][\w$]*")
+
+
+def delayed_nets(preprocessed: str) -> set[str]:
+    """Names that Verilog text, after the preprocessor, sets after a delay. Yosys
+    ignores delays; that of a `<=` in a clocked block is harmless and left out."""
+    text = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:[^"\\]|\\.)*"', " ", preprocessed, flags=re.DOTALL)
+    out: set[str] = set()
+    if "#" not in text:
+        return out
+    for m in _DELAYED_NET.finditer(text):
+        for part in re.findall(r"([^=]*)=(?!=)", m[1]):
+            out |= set(_NAME.findall(part.rpartition(",")[2] if "}" not in part else part))
+    for m in _DELAYED_GATE.finditer(text):
+        out |= set(_NAME.findall(m[1].partition("(")[2]))   # the inputs too: which is which varies
+    for m in _DELAYED_SET.finditer(text):
+        out |= set(_NAME.findall((m[1] or m[2] or "").rpartition(")")[2] or m[1] or m[2] or ""))
+    return out
+
+
 def in_verilog(before: str, after: str, parsed: str) -> str:
     """Why this design has several meanings, or "". The netlist is flat, `before`
-    and `after` `proc`; `parsed`: a `read_verilog -dump_ast1` output."""
+    and `after` `proc`; `parsed`: a `read_verilog -dump_ast1 -ppdump` output."""
     text = _Text(parsed)
+    delayed = delayed_nets(parsed.partition("-- Verilog code after preprocessor --")[2]
+                           .partition("-- END OF DUMP --")[0])
     at_once: dict[str, set[str]] = defaultdict(set)     # place of a block -> names
     passing: dict[str, set] = defaultdict(set)
     for place, clocked, body in text.blocks():
         if clocked:
             at_once[place] |= set_at_once(body)
+        else:
+            delayed |= sv_ast.set_later(body)
         for name, values in passing_values(body).items():
             passing[name] |= values
     anywhere = set().union(*at_once.values())
@@ -509,7 +629,7 @@ def in_verilog(before: str, after: str, parsed: str) -> str:
         owner=lambda *bit: next(iter(owners[bit])) if len(owners.get(bit, ())) == 1 else None,
         at_once=set_with_equals, passing=passing,
         writers=lambda name: len(owners.get((name, 0), ())),
-        late=lambda *bit: bit in late))
+        late=lambda *bit: bit in late, delayed=frozenset(delayed)))
 
 
 def _switches(body: list) -> Iterator[str]:
@@ -553,5 +673,5 @@ def in_systemverilog(netlist: str, writes: sv_ast.Writes) -> str:
         for name, values in passing_values(body).items():
             passing[name] |= values
     return _check(netlist, Source(
-        owner=owner, at_once=at_once, passing=passing,
+        owner=owner, at_once=at_once, passing=passing, delayed=frozenset(writes.delayed),
         writers=lambda name: max((len(writes.blocks.get(s, ())) for s in signals(name)), default=0)))
