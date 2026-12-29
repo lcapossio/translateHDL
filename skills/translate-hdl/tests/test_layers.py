@@ -987,17 +987,15 @@ def test_vhdl_ports_with_other_letters_are_proven(tmp_path):
 
 # --- simulation -----------------------------------------------------------------
 @needs_icarus
-def test_bench_that_stops_does_not_wait_for_a_command(tmp_path):
-    (tmp_path / "tb.v").write_text(TB_VERILOG.replace("$finish", "$stop"), encoding="utf-8")
-    for candidate, want in ((ADD_VERILOG % 1, PASS), (ADD_VERILOG % 2, FAIL)):
+def test_bench_that_stops_ends_there(tmp_path):
+    """Icarus went on after `$stop`, and the clock never ends."""
+    (tmp_path / "tb.v").write_text(
+        "module tb; reg clk = 0; reg [3:0] a = 5; wire [3:0] q; cnt u(clk, a, q); always #5 clk = ~clk;\n"
+        "initial begin #22 $display(\"TRACE %0d\", q); $stop; end endmodule\n", encoding="utf-8")
+    for candidate, want in ((ADD_VERILOG % 1, 0), (ADD_VERILOG % 2, 1)):
         man = _manifest(tmp_path, ADD_VERILOG % 1, candidate, simulation=_traced("tb.v"))
-        # Somebody at a terminal: the input stays open.
-        with subprocess.Popen([sys.executable, compare_traces.__file__, man], stdin=subprocess.PIPE,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
-            try:
-                assert (proc.wait(30) == 0) == (want == PASS)
-            finally:
-                proc.stdin.close()      # which ends one that waits
+        done = subprocess.run([sys.executable, compare_traces.__file__, man], capture_output=True, timeout=30, check=False)
+        assert done.returncode == want, done.stdout
 
 
 @needs_icarus

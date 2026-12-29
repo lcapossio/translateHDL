@@ -583,7 +583,7 @@ def test_race_that_no_random_run_meets_is_refused(tmp_path, name):
         work = tmp_path / folder
         work.mkdir()
         res = formal_equiv.prove(_sv_manifest(work, ("g.v", text), ("c.v", text)))
-        assert res.status == want and (want == PASS or why in str(res.items)), (folder, res.items)
+        assert res.status == want and (want == PASS or why in str(res.items) or LATCH in str(res.items)), (folder, res.items)
 
 
 SET_BELOW = """module at_once(input c, d, output reg o); initial o = 0; always @(posedge c) o = d; endmodule

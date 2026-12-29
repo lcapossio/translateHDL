@@ -28,6 +28,7 @@ optional layer would silently contribute a passing verdict.
 
 from __future__ import annotations
 
+import ctypes
 import locale
 import os
 import shutil
@@ -214,6 +215,7 @@ def run_for(cmd: list, cwd: Path, seconds: float) -> tuple[str, bool]:
     with tempfile.TemporaryFile() as out:       # a pipe would wait for all who hold it
         proc = subprocess.Popen([str(c) for c in cmd], cwd=str(cwd), stdin=subprocess.DEVNULL,
                                 stdout=out, stderr=subprocess.STDOUT, **own)
+        job = _Job(proc) if os.name == "nt" else None
         ended = False
         try:
             proc.wait(seconds)
@@ -222,19 +224,37 @@ def run_for(cmd: list, cwd: Path, seconds: float) -> tuple[str, bool]:
             pass
         finally:
             if not ended:
-                _stop_all(proc)
+                if job:
+                    job.stop()
+                else:
+                    os.killpg(proc.pid, signal.SIGKILL)     # its session is its own
+                proc.kill()
+                proc.wait()
+            if job:
+                job.close()
         out.seek(0)
         return _decode(out.read()), ended
 
 
-def _stop_all(proc: subprocess.Popen) -> None:
-    if os.name == "posix":
-        os.killpg(proc.pid, signal.SIGKILL)     # its session is its own, see run_for
-    else:
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], check=False,
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        proc.kill()
-    proc.wait()
+class _Job:
+    """On Windows, a process and all that it starts from now on. `taskkill /T` would go by
+    the numbers of the parents, which Windows gives again to other programs."""
+
+    def __init__(self, proc: subprocess.Popen):
+        self._api = ctypes.WinDLL("kernel32", use_last_error=True)
+        for name in ("CreateJobObjectW", "OpenProcess"):
+            getattr(self._api, name).restype = ctypes.c_void_p
+        self._job = ctypes.c_void_p(self._api.CreateJobObjectW(None, None))
+        may_set_quota_and_terminate = 0x0101
+        process = ctypes.c_void_p(self._api.OpenProcess(may_set_quota_and_terminate, False, proc.pid))
+        self._api.AssignProcessToJobObject(self._job, process)      # fails if it has ended
+        self._api.CloseHandle(process)
+
+    def stop(self) -> None:
+        self._api.TerminateJobObject(self._job, 1)
+
+    def close(self) -> None:
+        self._api.CloseHandle(self._job)
 
 
 def scratch_path(path: str | Path, root: Path) -> str:
