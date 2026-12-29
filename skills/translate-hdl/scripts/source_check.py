@@ -13,8 +13,9 @@ this is a sample, and it never turns anything into a PASS. A source that no
 simulator here can run is reported as not checked.
 
 The inputs that decide a clock, a reset or a latch change one at a time, since
-which of two comes first is not part of a design. A value that either side does
-not know (x) agrees with anything.
+which of two comes first is not part of a design. After a first part in which
+everything changes often come long runs without a reset, for what only a counter
+reaches. A value that either side does not know (x) agrees with anything.
 """
 
 from __future__ import annotations
@@ -22,7 +23,6 @@ from __future__ import annotations
 import contextlib
 import random
 import re
-import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
@@ -34,12 +34,13 @@ import languages
 import netlist_check
 import rtlil
 import sim_check
-from _common import ToolMissing, have, tool
+from _common import ToolMissing, have, run_for, tool
 
 STEPS = 500
+RUNS, RUN_STEPS = 4, 800        # after these; a simulation that is too slow may leave some out
 TIMEOUT = 40            # seconds, for each program
 _ROUNDS = 16
-_WAIT = 20              # between two events; longer than any `#1` in a source
+_WAIT = 10_000          # between two events; longer than any `#25` in a source
 _MARK = "@translatehdl"
 _BENCH = "translatehdl_bench"
 
@@ -50,6 +51,10 @@ module \$ff (D, Q);
   input [WIDTH-1:0] D; output [WIDTH-1:0] Q;
   wire _TECHMAP_REMOVEINIT_Q_ = 1'b1;
   translatehdl_ff #(.WIDTH(WIDTH), .INIT(_TECHMAP_WIREINIT_Q_)) f (.D(D), .Q(Q));
+endmodule
+module \$initstate (Y);
+  output Y;
+  translatehdl_ff #(.WIDTH(1), .INIT(1'b1)) f (.D(1'b0), .Q(Y));
 endmodule
 """
 _FF = f"""
@@ -76,7 +81,7 @@ def commands(tmp: Path, tag: str) -> list[str]:
     out.unlink(missing_ok=True)
     cells = tmp / "simulated_cells.v"
     cells.write_text(_FF_MAP, encoding="utf-8", newline="\n")
-    return ["design -push-copy", "clk2fflogic", "simplemap t:$bwmux", f"techmap -map {cells.as_posix()} t:$ff",
+    return ["design -push-copy", "clk2fflogic", "simplemap t:$bwmux", f"techmap -map {cells.as_posix()} t:$ff t:$initstate",
             "delete t:$print t:$check t:$assert t:$assume t:$cover",
             f"write_verilog -noattr {out.as_posix()}", "design -pop"]
 
@@ -95,6 +100,7 @@ class Plan:
     start: dict[str, int]
     steps: list[dict[str, int]] = field(default_factory=list)
     skipped: int = 0            # the first steps, after which nothing is compared
+    needed: int = 0             # so many must have been simulated; 0: all
     set_first: dict[str, str] = field(default_factory=dict)     # register -> its start value
 
     @property
@@ -131,7 +137,8 @@ class _Inputs:
             pins, par = net.pins[i], mod.params[i]
             latch = bool(sim_check.LATCH.match(kind))
             if i in net.flops:
-                self._add(self.clocks, net.domain(i)[0])
+                own = net.domain(i)
+                self._add(self.clocks, (net.event(*own) or own)[0])     # also behind a gate
                 timing += pins.get("CLK", [])
             elif latch or kind.startswith("$memwr"):
                 timing += pins.get("EN", []) + pins.get("ADDR", [])
@@ -153,6 +160,10 @@ class _Inputs:
             return False
         to.add(bit)
         return True
+
+
+_A_RESET = re.compile(      # and what tells that it is active when low
+    r"(?i)(?:^|_)(?:(n)|[a-z])?(?:re?se?t|clr|clear)(n|_n|_ni|_l|b|_b)?(?:_|$)")
 
 
 def plan(mod: rtlil.Module, known: dict[str, str], ports: list[Port],
@@ -203,7 +214,20 @@ def plan(mod: rtlil.Module, known: dict[str, str], ports: list[Port],
                  limits[p.name][_decode(now[p.name], p.width, limits[p.name]) == limits[p.name][0]],
                  p.width) for p in data}
     result.steps += [first, {name: now[name] for name in first}]
+    # And a latch in front of a clock gate, before the first edge of that clock.
+    for bit in others:
+        if bit not in decide.resets:
+            result.steps += [flip(bit), {decide.names[bit[0]]: now[decide.names[bit[0]]]}]
     result.skipped = len(result.steps)
+    result.needed = result.skipped + steps
+
+    def apply(change: dict[str, int]) -> None:
+        # A number may only have the values of its range.
+        change = {k: v for k, v in change.items() if v != now[k] and (
+            k not in limits or limits[k][0] <= _decode(v, by_name[k].width, limits[k]) <= limits[k][1])}
+        now.update(change)
+        result.steps.append(change)
+
     for _ in range(steps):
         kind, on = rng.random(), [b for b in resets if active(b)]
         if on and kind < .3:
@@ -220,11 +244,35 @@ def plan(mod: rtlil.Module, known: dict[str, str], ports: list[Port],
             change = flip(rng.choice(clocks))
         else:
             change = {}
-        # A number may only have the values of its range.
-        change = {k: v for k, v in change.items() if v != now[k] and (
-            k not in limits or limits[k][0] <= _decode(v, by_name[k].width, limits[k]) <= limits[k][1])}
-        now.update(change)
-        result.steps.append(change)
+        apply(change)
+
+    # Long runs, in which most inputs keep their value: whether one is a synchronous
+    # reset or an enable, and which level is active, only its name may tell.
+    quiet = [b for b in others if b not in decide.resets]
+    for _ in range(RUNS if clocks else 0):
+        for bit in (b for b in resets if active(b)):
+            apply(flip(bit))
+        moving, held = [], {}
+        for port in data:
+            reset = port.width == 1 and _A_RESET.search(port.name)
+            if reset and rng.random() < .9:
+                held[port.name] = int(bool(reset[1] or reset[2]))
+            elif port.width == 1 and rng.random() < .7:
+                held[port.name] = rng.getrandbits(1)
+            elif rng.random() < .5:
+                held[port.name] = value(port)
+            else:
+                moving.append(port)
+        apply(held)
+        for _ in range(RUN_STEPS - len(resets) - 1):
+            kind = rng.random()
+            if quiet and kind < .02:
+                apply(flip(rng.choice(quiet)))
+            elif moving and kind < .15:
+                port = rng.choice(moving)
+                apply({port.name: value(port)})
+            else:
+                apply(flip(rng.choice(clocks)))
     return result
 
 
@@ -237,22 +285,39 @@ def _decode(bits: int, width: int, limit: tuple[int, int]) -> int:
 
 
 # --- benches ------------------------------------------------------------------
-def _verilog_bench(todo: Plan, top: str, params: dict | None) -> str:
+_TABLE = "inputs.txt"
+
+
+def _table(todo: Plan) -> str:
+    """The inputs after each step, as one line of bits. In the text of a bench they
+    would take longer to compile than to simulate."""
+    now, out = dict(todo.start), []
+    for change in ({}, *todo.steps):
+        now.update(change)
+        out.append("".join(f"{now[p.name]:0{p.width}b}" for p in todo.inputs) or "0")
+    return "\n".join([*out, ""])
+
+
+def _verilog_bench(todo: Plan, top: str, params: dict | None, table: str) -> str:
     def param(val) -> str:
+        if isinstance(val, bool):
+            return str(int(val))
         if languages.is_string_param(val):
             return f'"{val}"'
         return str(val) if -2**31 < val < 2**31 else f"{'-' * (val < 0)}{abs(val).bit_length() + 1}'sd{abs(val)}"
 
     wires = {p.name: f"{'i' if p.is_input else 'o'}{n}" for n, p in enumerate(todo.ports)}
-    width = {p.name: p.width for p in todo.ports}
     given = ", ".join(f".\\{k} ({param(v)})" for k, v in (params or {}).items())
-    out = ["`resetall", f"`timescale 1s/1s\nmodule {_BENCH};", "reg step = 0;"]
+    bits, last = max(1, sum(p.width for p in todo.inputs)), len(todo.steps)
+    out = ["`resetall", f"`timescale 1s/1s\nmodule {_BENCH};", "reg step = 0; integer n;",
+           f"reg [{bits - 1}:0] table_ [0:{last}];"]
     out += [f"reg [{p.width - 1}:0] {wires[p.name]} = {p.width}'h{todo.start[p.name]:x};"
             for p in todo.inputs]
     out += [f"wire [{p.width - 1}:0] {wires[p.name]};" for p in todo.outputs]
     out.append(f"\\{top} {f'#({given}) ' if given else ''}dut ("
                + ", ".join(f".\\{p.name} ({wires[p.name]})" for p in todo.ports) + ");")
-    show = f'$display("{_MARK} %b", {{{", ".join(wires[p.name] for p in todo.outputs)}}});'
+    # On a line of its own, whatever a `$write` of the design has left there.
+    show = f'$display("\\n{_MARK} %0d %b", n, {{{", ".join(wires[p.name] for p in todo.outputs)}}});'
     # A change and back wakes each `always @*` that waits for a register: one that has its
     # start value from its declaration gives none. Then again and again, as setting a clock
     # back is an edge for the next one.
@@ -262,11 +327,11 @@ def _verilog_bench(todo: Plan, top: str, params: dict | None) -> str:
     # `#0` it has run, and what an edge sets with `<=` has not changed yet.
     out += [f"initial #0 if (dut.{name} !== {value}) $finish(0);" for name, value in todo.set_first.items()]
     first = f" repeat (2) begin #1{wake}{again} end repeat ({_ROUNDS}) begin #1{again} end" if again else ""
-    out += [f"initial begin{first}"]
-    out += [f"#{_WAIT} step = 1; #{_WAIT} step = 0; #{_WAIT} {show}"]
-    for change in todo.steps:
-        sets = " ".join(f"{wires[k]} = {width[k]}'h{v:x};" for k, v in change.items())
-        out.append(f"{sets} #{_WAIT} {show} step = 1; #{_WAIT} step = 0; #{_WAIT};")
+    sets = f"{{{', '.join(wires[p.name] for p in todo.inputs)}}} = table_[n];" if todo.inputs else ""
+    out += [f'initial $readmemb("{table}", table_);', f"initial begin n = 0;{first}",
+            f"#{_WAIT} step = 1; #{_WAIT} step = 0; #{_WAIT} {show}",
+            f"for (n = 1; n <= {last}; n = n + 1) begin",
+            f"{sets} #{_WAIT} {show} step = 1; #{_WAIT} step = 0; #{_WAIT}; end"]
     return "\n".join([*out, "$finish(0); end", "endmodule", ""])
 
 
@@ -339,7 +404,8 @@ def _range(node: ET.Element, ids: dict[str, ET.Element]) -> tuple[int, int] | No
 
 def _vhdl_ports(root: Path, sources: list[str], top: str, std: str
                 ) -> dict[str, tuple[str, _VhdlType | None]]:
-    """Lower-case name of each port -> its name for a bench, and its type."""
+    """Each port, in lower case unless it is an extended identifier -> its name for a
+    bench, and its type."""
     tree = languages.vhdl_tree(root, sources, std)
     if tree is None:
         raise NotChecked("GHDL lists no ports for it")
@@ -353,7 +419,7 @@ def _vhdl_ports(root: Path, sources: list[str], top: str, std: str
 
 
 def _vhdl_bench(todo: Plan, top: str, params: dict | None,
-                types: dict[str, tuple[str, _VhdlType | None]]) -> str:
+                types: dict[str, tuple[str, _VhdlType | None]], table: str) -> str:
     wires = {p.name: f"{'i' if p.is_input else 'o'}{n}" for n, p in enumerate(todo.ports)}
     slv = "ieee.std_logic_1164.std_logic_vector"
     width = {p.name: p.width for p in todo.ports}
@@ -377,6 +443,19 @@ def _vhdl_bench(todo: Plan, top: str, params: dict | None,
             number = _decode(bits, width[name], typ.limits)
             return "integer'low" if number == -2**31 else str(number)
         return f'"{bits:0{width[name]}b}"'
+
+    def read(p: Port, at: int) -> str:
+        """What a line of the table, a string from 1, gives this input."""
+        typ, part = types[p.name][1], f"a({at + 1} to {at + p.width})"
+        if typ.kind in ("bit", "one", "boolean"):
+            if p.width != 1:
+                raise NotChecked(f"port {p.name} has {p.width} bits")
+            level = {"bit": f"level(a({at + 1}))", "one": f"to_bit(level(a({at + 1})))"}
+            return level.get(typ.kind, f"a({at + 1}) = '1'")
+        if typ.kind == "integer":
+            how = "signed" if typ.limits[0] < 0 else "unsigned"
+            return f"ieee.numeric_std.to_integer(ieee.numeric_std.{how}(levels({part})))"
+        return f"to_bitvector(levels({part}))" if declared(p).startswith("bit_vector") else f"levels({part})"
 
     def joined(p: Port) -> str:
         actual, typ = types[p.name]
@@ -411,28 +490,42 @@ def _vhdl_bench(todo: Plan, top: str, params: dict | None,
             "  return s; end;",
             "function flag(b: boolean) return character is begin",
             "  if b then return '1'; end if; return '0'; end;",
+            "function level(c: character) return std_logic is begin",
+            "  if c = '1' then return '1'; end if; return '0'; end;",
+            f"function levels(s: string) return {slv} is",
+            f"  alias a: string(1 to s'length) is s; variable v: {slv}(1 to s'length); begin",
+            "  for i in v'range loop v(i) := level(a(i)); end loop;",
+            "  return v; end;",
+            f"signal n: integer := 0; file inputs: std.textio.text open read_mode is \"{table}\";",
             "begin", f"dut: entity work.{top}" + (f" generic map ({generics})" if generics else "")
             + " port map (" + ", ".join(map(joined, todo.ports)) + ");",
             "process", "  procedure show is variable l: std.textio.line; begin",
-            f'    std.textio.write(l, string\'("{_MARK} "));']
+            f'    std.textio.write(l, string\'("{_MARK} ") & integer\'image(n) & " ");']
     out += [f"    std.textio.write(l, {shown(p)});" for p in todo.outputs]
-    out += ["    std.textio.writeline(std.textio.output, l); end;", "begin", "wait for 3 us; show;"]
-    out += [" ".join(f"{wires[k]} <= {literal(k, v)};" for k, v in change.items())
-            + " wait for 1 us; show; wait for 1 us;" for change in todo.steps]
-    return "\n".join([*out, "wait; end process; end;", ""])
+    bits, at = max(1, sum(p.width for p in todo.inputs)), 0
+    out += ["    std.textio.writeline(std.textio.output, l); end;",
+            f"variable l: std.textio.line; variable a: string(1 to {bits}); begin",
+            "std.textio.readline(inputs, l); wait for 3 us; show;",
+            f"for step in 1 to {len(todo.steps)} loop",
+            "std.textio.readline(inputs, l); std.textio.read(l, a); n <= step;"]
+    for p in todo.inputs:
+        out.append(f"{wires[p.name]} <= {read(p, at)};")
+        at += p.width
+    return "\n".join([*out, "wait for 1 us; show; wait for 1 us; end loop; wait; end process; end;", ""])
 
 
 # --- running them ---------------------------------------------------------------
-def _run(cmd: list, cwd: Path, what: str) -> str:
+def _run(cmd: list, cwd: Path, what: str, enough: int = 0) -> str:
+    """Its output. `enough`: so many samples do, if it takes too long."""
     try:
-        res = subprocess.run([str(c) for c in cmd], cwd=str(cwd), stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
-                             timeout=TIMEOUT)
-    except subprocess.TimeoutExpired as exc:
-        raise NotChecked(f"{what} took more than {TIMEOUT} s") from exc
+        out, ended = run_for(cmd, cwd, TIMEOUT)
     except OSError as exc:
         raise NotChecked(f"{what} could not start") from exc
-    return res.stdout.decode("utf-8", "replace")
+    if not ended:
+        out = out[:out.rfind("\n") + 1]         # the last line may be a part of one
+        if not enough or out.count(f"\n{_MARK} ") <= enough:
+            raise NotChecked(f"{what} took more than {TIMEOUT} s")
+    return out
 
 
 def _first_error(out: str) -> str:
@@ -443,26 +536,34 @@ def _first_error(out: str) -> str:
 
 
 def _shown(out: str) -> list[str]:
-    known = str.maketrans("LlHh", "0011", "")
-    return [re.sub("[^01]", "x", ln.split(" ", 1)[1].strip().translate(known))
-            for ln in out.splitlines() if ln.startswith(f"{_MARK} ")]
+    """The bits of each sample."""
+    known, found = str.maketrans("LlHh", "0011", ""), []
+    for line in out.splitlines():
+        if line.startswith(f"{_MARK} "):
+            sample = re.fullmatch(r"\S+ (\d+) (\S+)\s*", line)
+            if not sample or int(sample[1]) != len(found):
+                raise NotChecked("the text that the design prints is mixed with the samples")
+            found.append(re.sub("[^01]", "x", sample[2].translate(known)))
+    return found
 
 
-def _icarus(files: list[str], options: list[str], old_keywords: bool, bench: str, root: Path,
-            what: str) -> list[str]:
+def _icarus(files: list[str], options: list[str], old_keywords: bool, bench: Callable[[str], str],
+            todo: Plan, root: Path, what: str) -> list[str]:
     with tempfile.TemporaryDirectory(prefix="thdl_check_") as name:
         tmp = Path(name)
-        (tmp / "bench.v").write_text(bench, encoding="utf-8", newline="\n")
-        if old_keywords:                # `logic` is a name in Verilog-2005
-            for file, text in (("before.v", '`begin_keywords "1364-2005"\n'), ("after.v", "`end_keywords\n")):
-                (tmp / file).write_text(text, encoding="utf-8", newline="\n")
-            files = [(tmp / "before.v").as_posix(), *files, (tmp / "after.v").as_posix()]
+        # `logic` is a name in Verilog-2005. Yosys does not define what Icarus does.
+        before, after = ('`begin_keywords "1364-2005"\n', "`end_keywords\n") if old_keywords else ("", "")
+        for file, text in ((_TABLE, _table(todo)), ("bench.v", bench((tmp / _TABLE).as_posix())),
+                           ("before.v", f"`undef __ICARUS__\n{before}"), ("after.v", after)):
+            (tmp / file).write_text(text, encoding="utf-8", newline="\n")
+        files = [(tmp / "before.v").as_posix(), *files, (tmp / "after.v").as_posix()]
         program = tmp / "bench.vvp"
         said = _run([tool("iverilog"), *options, "-s", _BENCH, "-o", program, *files,
                      (tmp / "bench.v").as_posix()], root, f"compiling {what}")
         if not program.exists():
             raise NotChecked(f"Icarus cannot compile {what}: {_first_error(said)}")
-        out = _run([tool("vvp"), "-n", program], root, f"simulating {what}")
+        # `$readmemh` finds its files from here, but `$dumpfile` must write none.
+        out = _run([tool("vvp"), "-n", program, "-none"], root, f"simulating {what}", todo.needed)
         return _shown(out) or _nothing(what, out)
 
 
@@ -470,10 +571,12 @@ def _nothing(what: str, out: str) -> list[str]:
     raise NotChecked(f"simulating {what} stopped at once: {_first_error(out)}")
 
 
-def _ghdl(files: list[str], std: str, bench: str, root: Path, what: str) -> list[str]:
+def _ghdl(files: list[str], std: str, bench: Callable[[str], str], todo: Plan, root: Path,
+          what: str) -> list[str]:
     with tempfile.TemporaryDirectory(prefix="thdl_check_") as name:
         tmp = Path(name)
-        (tmp / "bench.vhd").write_text(bench, encoding="utf-8", newline="\n")
+        for file, text in ((_TABLE, _table(todo)), ("bench.vhd", bench((tmp / _TABLE).as_posix()))):
+            (tmp / file).write_text(text, encoding="utf-8", newline="\n")
         options = languages.ghdl_options(std, tmp)
         said = _run([tool("ghdl"), "-a", *options, *files, tmp / "bench.vhd"], root,
                     f"compiling {what}")
@@ -482,20 +585,24 @@ def _ghdl(files: list[str], std: str, bench: str, root: Path, what: str) -> list
                      f"compiling {what}")
         start = [program] if program.exists() else [tool("ghdl"), "-r", *options, _BENCH]
         out = _run([*start, "--assert-level=none", "--ieee-asserts=disable"], root,
-                   f"simulating {what}")
+                   f"simulating {what}", todo.needed)
         return _shown(out) or _nothing(what, said + out)
 
 
-def _netlist_ports(text: str, top: str) -> list[Port]:
-    """The ports of a module that `write_verilog` wrote."""
+def _netlist_ports(text: str, top: str, mod: rtlil.Module, known: dict[str, str]) -> list[Port]:
+    """The ports of a module that `write_verilog` wrote, in their order there. They
+    must be those of the netlist: one left out would be compared with nothing."""
     head = re.search(rf"(?ms)^module (?:\\{re.escape(top)} |{re.escape(top)}) *\(.*?^endmodule", text)
     ports = []
-    for way, high, name in re.findall(
-            r"(?m)^  (input|output|inout) (?:signed )?(?:\[(\d+):0\] )?(\\\S+|\w+) ?;",
+    for way, left, right, name in re.findall(
+            r"(?m)^  (input|output|inout) (?:signed )?(?:\[(-?\d+):(-?\d+)\] )?(\\\S+|\w+) ?;",
             head.group(0) if head else ""):
         if way == "inout":
             raise NotChecked("it has an inout port")
-        ports.append(Port(name.lstrip("\\"), way == "input", int(high or 0) + 1))
+        ports.append(Port(name.removeprefix("\\"), way == "input", abs(int(left or 0) - int(right or 0)) + 1))
+    if sorted((p.name, p.is_input, p.width) for p in ports) != sorted(
+            (known.get(w, w).removeprefix("\\"), way == "input", mod.widths[w]) for w, way in mod.ports.items()):
+        raise NotChecked("the ports of its netlist could not be read")
     if not any(not p.is_input for p in ports):
         raise NotChecked("it has no outputs")
     return ports
@@ -535,10 +642,16 @@ def _compare(root: Path, side: Side, tmp: Path, tag: str) -> str:
     # A signed port would make Verilog extend values that the netlist does not.
     text = re.sub(r"(?m)^(  (?:input|output|wire|reg)(?: reg)?) signed ", r"\1 ",
                   file.read_text(encoding="utf-8", errors="surrogateescape"))
-    ports = _netlist_ports(text, side.top)
+    mod, known = netlist_check.top_module(tmp, tag, side.top)
+    ports = _netlist_ports(text, side.top, mod, known)
     limits: dict[str, tuple[int, int]] = {}
     if vhdl:
         types = _vhdl_ports(root, side.sources, side.top, side.std)
+        # GHDL lists `Clk` as `clk`; Yosys may keep the letters of the source.
+        types.update({p.name: types[p.name.lower()] for p in ports if p.name not in types
+                      and p.name.lower() in types and not types[p.name.lower()][0].startswith("\\")})
+        for name in {p.name.lower() for p in ports} - {p.name for p in ports}:
+            types.pop(name, None)
         unknown = [p.name for p in ports if types.get(p.name, ("", None))[1] is None]
         if unknown or len(types) != len(ports):
             raise NotChecked("the type of port "
@@ -546,13 +659,13 @@ def _compare(root: Path, side: Side, tmp: Path, tag: str) -> str:
                              " (use a wrapper with std_logic ports)")
         limits = {p.name: types[p.name][1].limits for p in ports
                   if p.is_input and types[p.name][1].kind == "integer"}
-    mod, known = netlist_check.top_module(tmp, tag, side.top)
     todo = plan(mod, known, ports, limits)
     file.write_text(text + _FF, encoding="utf-8", errors="surrogateescape", newline="\n")
     if vhdl:
         def source() -> list[str]:
-            return _ghdl(side.sources, side.std, _vhdl_bench(todo, side.top, side.params, types),
-                         root, "the source")
+            return _ghdl(side.sources, side.std,
+                         lambda table: _vhdl_bench(todo, side.top, side.params, types, table),
+                         todo, root, "the source")
     else:
         # The same names as Yosys defines. Only SystemVerilog gives a variable its
         # start value without an edge at time 0, which the proof does not have either.
@@ -563,11 +676,12 @@ def _compare(root: Path, side: Side, tmp: Path, tag: str) -> str:
         def source() -> list[str]:
             return _icarus(languages.icarus_sources(side.sources), options,
                            side.language == "verilog",
-                           _verilog_bench(todo, side.top, side.params), root, "the source")
+                           lambda table: _verilog_bench(todo, side.top, side.params, table),
+                           todo, root, "the source")
 
     def netlist() -> list[str]:
         return _icarus([file.as_posix()], ["-g2012"], False,
-                       _verilog_bench(todo, side.top, None), root, "the netlist")
+                       lambda table: _verilog_bench(todo, side.top, None, table), todo, root, "the netlist")
 
     first, second = _both(source, netlist)
     found = _difference(todo, first, second)
@@ -617,7 +731,7 @@ def _difference(todo: Plan, source: list[str], netlist: list[str]) -> str:
                         f"{port.width}'b{one} and its netlist {port.width}'b{two}, "
                         f"with {shown or 'no inputs'}")
         known += sum(p != "x" and q != "x" for p, q in zip(a, b, strict=True))
-    if min(len(source), len(netlist)) <= len(todo.steps):
+    if min(len(source), len(netlist)) <= (todo.needed or len(todo.steps)):
         raise NotChecked(f"the simulation stopped after {min(len(source), len(netlist))} of "
                          f"{len(todo.steps) + 1} steps")
     if not known:

@@ -31,8 +31,10 @@ from __future__ import annotations
 import locale
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -160,7 +162,8 @@ def _decode(out: bytes | None) -> str:
     return (out or b"").decode("utf-8", "replace").replace("\r\n", "\n")
 
 
-def run_capture(cmd: list[str], cwd: Path, *, input_text: str | None = None) -> str:
+def run_capture(cmd: list[str], cwd: Path, *, input_text: str | None = None,
+                timeout: float | None = None) -> str:
     print("+ " + " ".join(str(c) for c in cmd), flush=True)
     try:
         return _decode(subprocess.check_output(
@@ -168,6 +171,7 @@ def run_capture(cmd: list[str], cwd: Path, *, input_text: str | None = None) -> 
             cwd=str(cwd),
             input=_encode(input_text),
             stderr=subprocess.STDOUT,
+            timeout=timeout,
         ))
     except subprocess.CalledProcessError as err:
         err.output = _decode(err.output)
@@ -201,6 +205,36 @@ def run_output(cmd: list[str], cwd: Path, *, input_text: str | None = None,
         timeout=timeout,      # None = wait forever (the default everywhere else)
     )
     return p.returncode, _decode(p.stdout)
+
+
+def run_for(cmd: list, cwd: Path, seconds: float) -> tuple[str, bool]:
+    """(output, whether it ended by itself) of a command that may take this long. After
+    that it is stopped, with all that it started: `iverilog` only starts the compiler."""
+    own = {"start_new_session": True} if os.name == "posix" else {}
+    with tempfile.TemporaryFile() as out:       # a pipe would wait for all who hold it
+        proc = subprocess.Popen([str(c) for c in cmd], cwd=str(cwd), stdin=subprocess.DEVNULL,
+                                stdout=out, stderr=subprocess.STDOUT, **own)
+        ended = False
+        try:
+            proc.wait(seconds)
+            ended = True
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            if not ended:
+                _stop_all(proc)
+        out.seek(0)
+        return _decode(out.read()), ended
+
+
+def _stop_all(proc: subprocess.Popen) -> None:
+    if os.name == "posix":
+        os.killpg(proc.pid, signal.SIGKILL)     # its session is its own, see run_for
+    else:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], check=False,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc.kill()
+    proc.wait()
 
 
 def scratch_path(path: str | Path, root: Path) -> str:

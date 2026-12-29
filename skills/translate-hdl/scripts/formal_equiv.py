@@ -531,6 +531,17 @@ def _port_mismatch(gold: tuple[list[str], dict[str, str]],
         f"{p} (golden {gp[p]}, candidate {cp[p]})" for p in sorted(gp) if gp[p] != cp[p])
 
 
+def _case_renames(own: dict[str, str], other: dict[str, str]) -> list[tuple[str, str]]:
+    """How to name the ports of a VHDL side, for which `Clk` is `clk`, as the other side does."""
+    names, wanted = {_unescaped(p): p for p in own}, {_unescaped(p): p for p in other}
+    out = []
+    for name in sorted(names.keys() - wanted.keys()):
+        alike = [[n for n in side if n.lower() == name.lower()] for side in (names, wanted)]
+        if [len(a) for a in alike] == [1, 1]:
+            out.append((names[name], wanted[alike[1][0]]))
+    return out
+
+
 def _side_prep(cmds: list[str], top: str, name: str, clock_model: str,
                renames: list[tuple[str, str]] | None = None, opt: str = "opt -full",
                proc: tuple[str, ...] = ("proc",)) -> list[str]:
@@ -863,6 +874,19 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
     for side, names in (("golden", gold_names), ("candidate", gate_names)):
         if isinstance(names, str):
             return SKIP, f"L2 could not run: yosys could not build the {side}: {names}"
+    for side, tag in (("candidate", "gate"), ("golden", "gold")):
+        first = tag == "gold"
+        top, own, other = (gold_top, gold_names, gate_names) if first else (gate_top, gate_names, gold_names)
+        if str(man[side]["language"]).lower() != "vhdl" or not (named := _case_renames(own[1], other[1])):
+            continue
+        cmds = [*(gold if first else gate), f"cd {top}", *(f"rename {old} {new}" for old, new in named), "cd .."]
+        names = _list_names(root, cmds, top, clock_model, tmp, tag)
+        if isinstance(names, str):
+            return SKIP, f"L2 could not run: yosys could not rename the ports of the {side}: {names}"
+        if first:
+            gold, gold_names = cmds, names
+        else:
+            gate, gate_names = cmds, names
     mismatch = _port_mismatch(gold_names, gate_names)
     if mismatch:
         return FAIL, mismatch
@@ -904,6 +928,7 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
                 # Such a net is x, which agrees with anything it is compared to.
                 return SKIP, (f"no difference found, but not proven: {side} has {why} "
                               "(see rules/proof_discipline.md)")
+    if status in (PASS, BOUNDED, FAIL):         # a wrong netlist may differ from a right one
         for side, (_, why) in simulated.items():
             if why:
                 detail += f"; the {side}'s netlist was not simulated next to its source: {why}"

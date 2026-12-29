@@ -5,10 +5,13 @@
 
 from __future__ import annotations
 
+import sys
+import time
+
 import formal_equiv
 import pytest
 import source_check
-from _common import BOUNDED, FAIL, PASS, SKIP, ToolMissing, have
+from _common import BOUNDED, FAIL, PASS, SKIP, ToolMissing, have, run_for
 from test_parity import _sv_manifest, needs_slang
 
 needs_all = pytest.mark.skipif(not (have("yosys") and have("iverilog") and have("vvp")),
@@ -91,8 +94,8 @@ COUNT = ("module m #(parameter W = 4)(input clk, rst_n, input [W-1:0] a, output 
 def test_difference_on_any_side_voids_every_verdict(tmp_path, monkeypatch):
     real, runs = source_check._icarus, []
 
-    def once_wrong(files, options, old, bench, root, what):
-        shown = real(files, options, old, bench, root, what)
+    def once_wrong(*args):
+        shown, what = real(*args), args[-1]
         runs.append(what)
         if what == "the netlist" and runs.count(what) == wrong:
             shown[-1] = shown[-1].translate(str.maketrans("01", "10"))
@@ -111,7 +114,8 @@ def test_difference_on_any_side_voids_every_verdict(tmp_path, monkeypatch):
 
 @needs_all
 def test_source_that_cannot_be_simulated_is_reported(tmp_path, monkeypatch):
-    """The proof stands, and says what it lacks; a FAIL needs no such note."""
+    """The proof stands, and says what it lacks. So does a FAIL: a netlist that is
+    not its source may differ from a right one."""
     def absent(_):
         raise ToolMissing(["iverilog"])
 
@@ -124,7 +128,7 @@ def test_source_that_cannot_be_simulated_is_reported(tmp_path, monkeypatch):
             res = _prove(tmp_path / f"{n}", ("g.v", COUNT), ("c.v", COUNT))
             assert res.status == PASS and UNCHECKED in res.items[0][2] and why in res.items[0][2], res.items
             res = _prove(tmp_path / f"{n}f", ("g.v", COUNT), ("c.v", COUNT.replace("q + a", "q - a")))
-            assert res.status == FAIL, res.items
+            assert res.status == FAIL and UNCHECKED in res.items[0][2] and why in res.items[0][2], res.items
 
 
 RICH = USE + """entity m is generic(W: natural := 8);
@@ -192,14 +196,17 @@ def test_only_one_control_bit_changes_at_a_time(tmp_path):
         patch.setattr(source_check, "_Inputs", Inputs)
         plan = source_check.plan(Module, {}, ports, {"i": (2, 9)})
     now = dict(plan.start)
-    assert now["rst_n"] == 1 and now["i"] == 2 and len(plan.steps) == source_check.STEPS + plan.skipped
-    changed = set()
+    assert now["rst_n"] == 1 and now["i"] == 2 and plan.needed == source_check.STEPS + plan.skipped
+    changed, longest, edges = set(), 0, 0
     for step in plan.steps:
         control = [k for k in step if k in ("clk", "rst_n", "en")]
         assert not control or (len(step) == 1 and (now[control[0]] ^ step[control[0]]).bit_count() == 1)
         now.update(step)
         changed |= set(step)
         assert 2 <= now["i"] <= 9
+        edges = edges + ("clk" in step) if now["rst_n"] else 0
+        longest = max(longest, edges)
+    assert longest > 500        # what a counter needs that starts again at each reset
     assert changed == {"clk", "rst_n", "en", "a", "i"}
 
 
@@ -211,3 +218,131 @@ def test_unknown_values_agree_with_anything():
         source_check._difference(todo, ["xx", "xx"], ["00", "11"])
     with pytest.raises(source_check.NotChecked, match="stopped after 1"):
         source_check._difference(todo, ["00"], ["00", "11"])
+
+
+COUNTER = """module m(input clk, input %(reset)s, output reg q); reg [7:0] n;
+always @(posedge clk%(sens)s) if (%(when)s) begin n <= 0; q <= 0; end
+else begin n <= n + 1; if (n == 200) q <= %(value)s; end endmodule
+"""
+RESETS = {name: {"reset": reset, "sens": sens, "when": when} for name, reset, sens, when in (
+    ("async", "rst", " or posedge rst", "rst"), ("async-low", "rst_n", " or negedge rst_n", "!rst_n"),
+    ("sync", "rst", "", "rst"), ("sync-low", "aresetn", "", "!aresetn"))}
+
+
+@needs_all
+@pytest.mark.parametrize("name", RESETS)
+def test_what_only_a_counter_reaches_is_simulated(tmp_path, name):
+    """A reset that comes too often hides it. The literal is one that Yosys reads wrong."""
+    for value, want in (("((40'd1 << 35) & 'hfffff000) != 0", SKIP), ("1", PASS)):
+        text = COUNTER % (RESETS[name] | {"value": value})
+        res = _prove(tmp_path / want, ("g.v", text), ("c.v", text))
+        assert res.status == want and UNCHECKED not in res.items[0][2], res.items
+        assert want == PASS or UNLIKE in res.items[0][2], res.items
+
+
+RANGES = {
+    "from-one": ("input [40:1] a, output [40:1] y",), "input": ("input [40:1] a, output [39:0] y",),
+    "output": ("input [39:0] a, output [40:1] y",), "upwards": ("input [0:39] a, output [0:39] y",),
+    "negative": ("input [37:-2] a, output [37:-2] y",),
+}
+
+
+@needs_all
+@pytest.mark.parametrize("name", RANGES)
+def test_verilog_port_with_any_range_is_simulated(tmp_path, name):
+    text = f"module m({RANGES[name][0]}); assign y = a & %s; endmodule\n"
+    for literal, want in (("'hfffff000", SKIP), ("40'hfffff000", PASS)):
+        res = _prove(tmp_path / want, ("g.v", text % literal), ("c.v", text % literal))
+        assert res.status == want and UNCHECKED not in res.items[0][2], res.items
+        assert want == PASS or UNLIKE in res.items[0][2], res.items
+
+
+@needs_all
+def test_verilog_clock_with_a_range_is_a_clock(tmp_path):
+    text = "module m(input [1:1] clk, input [4:1] a, output reg [4:1] q);\nalways @(posedge clk) q <= a; endmodule\n"
+    res = _prove(tmp_path, ("g.v", text), ("c.v", text))
+    assert res.status == PASS and UNCHECKED not in res.items[0][2], res.items
+
+
+def test_ports_that_could_not_be_read_are_not_left_out():
+    module = source_check.rtlil.Module("m", widths={"\\a": 4, "\\y": 4}, ports={"\\a": "input", "\\y": "output"})
+    text = "module m(a, y);\n  input %s a;\n  output [4:1] y;\nendmodule\n"
+    ports = source_check._netlist_ports(text % "[4:1]", "m", module, {})
+    assert [(p.name, p.is_input, p.width) for p in ports] == [("a", True, 4), ("y", False, 4)]
+    for unread in ("[W:1]", "[5:1]"):
+        with pytest.raises(source_check.NotChecked, match="ports of its netlist"):
+            source_check._netlist_ports(text % unread, "m", module, {})
+
+
+@needs_all
+@needs_ghdl
+def test_vhdl_ports_with_capital_letters_are_simulated(tmp_path):
+    text = (USE + "entity m is port(Clk: in std_logic; Din: in std_logic_vector(5 downto 0);\n"
+            "\\Ext\\: in std_logic; Dout: out std_logic_vector(5 downto 0));\n"
+            "end; architecture r of m is begin process(Clk) begin if rising_edge(Clk) then\n"
+            "if \\Ext\\ = '1' then Dout <= %s; else Dout <= Din; end if; end if; end process; end;\n")
+    for expr, wanted in (("std_logic_vector(signed(Din) rem 5)", (SKIP, PASS)), ("not Din", (PASS,))):
+        res = _prove(tmp_path / wanted[0], ("g.vhd", text % expr), ("c.vhd", text % expr))
+        assert res.status in wanted and UNCHECKED not in res.items[0][2], res.items
+        assert res.status == PASS or UNLIKE in res.items[0][2], res.items
+
+
+@needs_all
+def test_what_a_design_prints_or_dumps_does_no_harm(tmp_path):
+    """`$dumpfile` must not write over a waveform of the user."""
+    noisy = COUNT.replace("endmodule", 'initial begin $dumpfile("dump.vcd"); $dumpvars; end\n'
+                          'always @(q) $write("%b", q); always @(posedge clk) $display("q=%d", q); endmodule')
+    (tmp_path / "dump.vcd").write_text("mine", encoding="utf-8")
+    res = _prove(tmp_path, ("g.v", noisy), ("c.v", COUNT))
+    assert res.status == PASS and UNCHECKED not in res.items[0][2], res.items
+    assert (tmp_path / "dump.vcd").read_text(encoding="utf-8") == "mine"
+
+
+def test_samples_mixed_with_other_text_are_no_difference():
+    mark = source_check._MARK
+    assert source_check._shown(f"x\n{mark} 0 0z\nnoise\n{mark} 1 1L\n") == ["0x", "10"]
+    for text in (f"{mark} 0 01 more\n", f"{mark} 1 01\n", f"{mark} 0 01\n{mark} 0 01\n", f"{mark} 0\n"):
+        with pytest.raises(source_check.NotChecked, match="mixed"):
+            source_check._shown(text)
+
+
+@needs_all
+def test_text_for_one_tool_only_is_read_as_the_proof_does(tmp_path):
+    text = ("module m(input a, output y);\n`ifdef __ICARUS__\nassign y = ~a;\n`else\nassign y = a;\n"
+            "`endif\nendmodule\n")
+    res = _prove(tmp_path, ("g.v", text), ("c.v", text))
+    assert res.status == PASS and UNCHECKED not in res.items[0][2], res.items
+
+
+GATED = """module icg(input clk, en, output g); reg l; always @(%s) if (%s) l %s en; assign g = clk %s l; endmodule
+module m(input clk, clk2, ena, enb, output reg [3:0] q = %s, output reg [3:0] z = 0); wire ga, gb;
+icg a(clk, ena, ga); icg b(clk2, enb, gb);
+always @(%s ga) q <= q + 1; always @(%s gb) z <= z + 1; endmodule
+"""
+
+
+@needs_all
+@pytest.mark.parametrize("sense", ("clk or en", "*"))
+@pytest.mark.parametrize("sets", ("<=", "="))
+@pytest.mark.parametrize("kind", (("!clk", "&", "posedge"), ("clk", "|", "negedge")))
+def test_clock_gate_without_a_start_value_is_compared(tmp_path, sense, sets, kind):
+    """Its latch is x until its clock first closes it, and so would be a counter behind it."""
+    opens, gate, edge = kind
+    golden = GATED % (sense, opens, sets, gate, 0, edge, edge)
+    other = GATED % (sense, opens, sets, gate, 1, edge, edge)
+    for candidate, want in ((golden, PASS), (other, FAIL)):
+        res = _prove(tmp_path / want, ("g.v", golden), ("c.v", candidate))
+        assert res.status == want and UNCHECKED not in res.items[0][2], res.items
+
+
+@needs_all
+def test_simulation_that_never_ends_is_stopped_with_all_it_started(tmp_path):
+    late = tmp_path / "late"
+    child = f"import time, pathlib; time.sleep(4); pathlib.Path({str(late)!r}).write_text('x')"
+    parent = f"import subprocess, sys; print('on', flush=True); subprocess.run([sys.executable, '-c', {child!r}])"
+    began = time.time()
+    out, ended = run_for([sys.executable, "-c", parent], tmp_path, 1.5)
+    assert out.strip() == "on" and not ended and time.time() - began < 3.5
+    time.sleep(4)
+    assert not late.exists()
+    assert run_for([sys.executable, "-c", "print(1)"], tmp_path, 30)[1]
