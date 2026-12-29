@@ -101,12 +101,14 @@ from __future__ import annotations
 import re
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
 import languages
 import netlist_check
+import source_check
 from _common import (
     BOUNDED,
     COULD_NOT_RUN,
@@ -312,17 +314,18 @@ def _choices_as_simulated(cells: Path, choices: str = _CHOICES,
 
 
 def _normalize(cmds: list[str], top: str, clock_model: str, record: tuple[str, ...] = (),
-               proc: tuple[str, ...] = ("proc",)) -> list[str]:
+               proc: tuple[str, ...] = ("proc",), model: tuple[str, ...] = ()) -> list[str]:
     # Everything _side_prep does before renaming. Shared with the name pre-pass
     # so the names it lists are exactly the ones `rename -unescape` will see.
     # zinit -all, before any opt: a flop with no initial value starts at 0
     # (the base-case semantics) and opt may no longer fold it into a constant
     # (`reg y; always @(posedge c) y <= 1;` is 0 for the first clock).
     # Declared initial values become an inverter around a zero-init flop.
-    # `record`: commands that look at the netlist before anything alters it.
+    # `record`, `model`: commands that look at the netlist before anything alters
+    # it, and before the clock model.
     clocks = "clk2fflogic" if clock_model == "clk2fflogic" else "async2sync"
     return ["design -reset", *cmds, f"hierarchy -top {top}",
-            *netlist_check.FLATTEN_ALL, *proc, "flatten", *record, "memory_map", clocks, "zinit -all"]
+            *netlist_check.FLATTEN_ALL, *proc, "flatten", *record, "memory_map", *model, clocks, "zinit -all"]
 
 
 def _unescaped(name: str) -> str:
@@ -475,7 +478,8 @@ def _list_names(root: Path, cmds: list[str], top: str, clock_model: str,
     record = netlist_check.commands(tmp, tag, netlist_check.rtlil_path(tmp, tag).as_posix())
     script = "\n".join([*_normalize(cmds, top, clock_model, tuple(record), tuple([
                             *_proc_keeping_x(cells, lossy=("proc_rmdead", "proc_rom")),
-                            *netlist_check.simplify_commands(tmp, tag)])),
+                            *netlist_check.simplify_commands(tmp, tag)]),
+                            tuple(source_check.commands(tmp, tag))),
                         *(f"tee -q -o {f.as_posix()} select -list {sel}"
                           for f, sel in zip(files, ("w:*", "i:*", "o:*"))),
                         *netlist_check.loop_commands(tmp, tag)]) + "\n"
@@ -867,12 +871,19 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
     inouts = sorted(_unescaped(p) for p, d in gold_names[1].items() if d == "io")
     if inouts:
         return SKIP, f"L2 does not model inout ports ({', '.join(inouts)}); not proven"
-    checked = {side: netlist_check.problems(tmp, tag, top, man[side]["language"].lower())
+    checked = {side: netlist_check.problems(
+                   tmp, tag, top, _vhdl_names(root, man[side], wrapper if side == "golden" else None))
                for side, tag, top in
                (("golden", "gold", gold_top), ("candidate", "gate", gate_top))}
     for side, (why, _) in checked.items():
         if why:
             return SKIP, f"L2 cannot model the {side}: {why} (see rules/proof_discipline.md)"
+    simulated = _simulated(root, man, wrapper, tmp, synthesis,
+                           {"golden": (gold_top, gparams), "candidate": (gate_top, cparams)})
+    for side, (differs, _) in simulated.items():
+        if differs:
+            return SKIP, (f"L2 cannot use the netlist of the {side}, which does not do what its "
+                          f"source does: {differs} (see rules/proof_discipline.md)")
     # A name the golden never drives says nothing, and a candidate that drives
     # it is not wrong. If anything reads it, no verdict stands (see problems).
     gold_ren = _prepass_renames(gold_names, gate_names)
@@ -893,7 +904,33 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
                 # Such a net is x, which agrees with anything it is compared to.
                 return SKIP, (f"no difference found, but not proven: {side} has {why} "
                               "(see rules/proof_discipline.md)")
+        for side, (_, why) in simulated.items():
+            if why:
+                detail += f"; the {side}'s netlist was not simulated next to its source: {why}"
     return status, detail
+
+
+def _vhdl_names(root: Path, side: dict, wrapper: str | None) -> frozenset[str] | None:
+    if side["language"].lower() != "vhdl":
+        return None
+    return languages.vhdl_net_names(root, resolve_sources(root, side["sources"])
+                                    + (resolve_sources(root, [wrapper]) if wrapper else []))
+
+
+def _simulated(root: Path, man: dict, wrapper: str | None, tmp: Path, synthesis: bool,
+               tops: dict[str, tuple[str, dict]]) -> dict[str, tuple[str, str]]:
+    """What source_check finds for each side."""
+    sides = []
+    for side, (top, params) in tops.items():
+        spec = man[side]
+        extra = resolve_sources(root, [wrapper]) if wrapper and side == "golden" else []
+        sides.append(source_check.Side(
+            spec["language"].lower(), top, resolve_sources(root, spec["sources"]) + extra,
+            languages.side_std(spec), resolve_include_dirs(root, spec), params, synthesis))
+    with ThreadPoolExecutor(2) as pool:
+        return dict(zip(tops, pool.map(
+            lambda side, tag: source_check.check(root, side, tmp, tag), sides, ("gold", "gate")),
+            strict=True))
 
 
 @dataclass(frozen=True)
@@ -1050,8 +1087,8 @@ def _equivalence(root: Path, gold: list[str], gate: list[str], gold_top: str, ga
             return BOUNDED, (f"{what}, but bounded-equivalent for {depth} solver steps from reset "
                              f"({_steps_note(depth, clock_model)}; no counterexample){note}; "
                              "full proof needs a stronger engine")
-        return FAIL, (f"{what}; no shallow counterexample within {depth} solver steps (likely a "
-                      "proof limitation, not a bug). Set formal.bounded_depth to claim BOUNDED.")
+        return SKIP, (f"{what}, and no counterexample within {depth} solver steps: neither proven "
+                      "nor refuted. Set formal.bounded_depth to claim BOUNDED.")
 
     def final(status: str, detail: str) -> tuple[str, str]:
         for name, golden, side in (("golden", True, gold_is), ("candidate", False, gate_is)):

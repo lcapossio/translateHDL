@@ -19,6 +19,7 @@ class Module:
     widths: dict[str, int] = field(default_factory=dict)
     ports: dict[str, str] = field(default_factory=dict)         # wire -> input/output/inout
     source: dict[str, str] = field(default_factory=dict)        # wire -> name in the source
+    init: dict[str, str] = field(default_factory=dict)          # wire -> start value, as 2'0x
     connects: list[tuple[str, str]] = field(default_factory=list)
     cells: list[tuple[str, dict[str, str]]] = field(default_factory=list)   # type, port -> signal
     params: list[dict[str, str]] = field(default_factory=list)              # of each cell
@@ -101,6 +102,8 @@ def modules(text: str) -> list[Module]:
             for way in ("input", "output", "inout"):
                 if way in words[:-1]:
                     mod.ports[name] = way
+            if "init" in attrs:
+                mod.init[name] = attrs["init"]
             if "hdlname" in attrs:
                 mod.source[name] = _unquote(attrs["hdlname"])
             elif known.get(name, name).startswith("\\"):

@@ -42,6 +42,24 @@ ORDINARY = {
         "always @(posedge rc or negedge rr_n) if (!rr_n) begin rb <= 0; rg <= 0; w1 <= 0; w2 <= 0;\n"
         "empty <= 1; end else begin rb <= rn; rg <= rgn; w1 <= wg; w2 <= w1; empty <= rgn == w2; end\n"
         "endmodule\n", "w2 <= w1", "w2 <= wg"),
+    "two-clock-gates-in-a-row": (
+        "module cg(input c, e, output g); reg l; initial l = 0; always @* if (!c) l = e;\n"
+        "assign g = c & l; endmodule\n"
+        "module m(input clk, e, f, x, output reg q); initial q = 0; wire c1, c2;\n"
+        "cg a(.c(clk), .e(e), .g(c1)); cg b(.c(c1), .e(f), .g(c2));\n"
+        "always @(posedge c2) q <= x; endmodule\n", "q <= x", "q <= ~x"),
+    "parameters-in-the-headers": (          # no delays
+        "module ff #(parameter N = 2)(input wire clk, input wire d, output reg q = 1'b0);\n"
+        "always @(posedge clk) q <= d; endmodule\n"
+        "module m #(parameter W = (1), V = 2)(input clk, x, output q, output reg r = 1'b0);\n"
+        "reg a = 0; always @(posedge clk) begin a <= x; r <= q; end\n"
+        "ff #(.N(3)) u(clk, a, q); endmodule\n", "a <= x", "a <= ~x"),
+    "latch-enables-behind-a-reset-synchronizer": (      # which only ends a reset at a clock edge
+        "module m(input clk, arst_n, e, x, output reg q); reg [1:0] s; reg en;\n"
+        "initial begin s = 0; en = 0; q = 0; end wire rn = s[1];\n"
+        "always @(posedge clk or negedge arst_n) if (!arst_n) s <= 0; else s <= {s[0], 1'b1};\n"
+        "always @(posedge clk or negedge rn) if (!rn) en <= 0; else en <= e;\n"
+        "always @* if (en) q = x; endmodule\n", "en <= e;", "en <= ~e;"),
     "clock-seen-by-an-output": (
         "module m(input clk, r, d, output reg q, output o); initial q = 0;\n"
         "always @(posedge clk or posedge r) if (r) q <= 0; else q <= d;\n"
@@ -156,7 +174,8 @@ def _in(lang: str, text: str) -> str:
 
 
 # slang gives a latch an x while it is closed; without a start value that remains.
-NOT_PASS = {("clock-gate-from-a-counter", "sv", PASS): BOUNDED}
+NOT_PASS = {("clock-gate-from-a-counter", "sv", PASS): BOUNDED,
+            ("latch-enables-behind-a-reset-synchronizer", "sv", PASS): BOUNDED}
 LANGS = [pytest.param("v", marks=needs_yosys), pytest.param("sv", marks=needs_slang)]
 
 
@@ -174,7 +193,7 @@ def test_ordinary_clocks_resets_and_latches_are_compared(tmp_path, name, lang):
 
 VHDL = ("library ieee; use ieee.std_logic_1164.all;\n"
         "entity m is port(clk, en, x: in std_logic; q: out std_logic); end;\n"
-        "architecture a of m is signal el, d, c2, qi: std_logic := '0'; begin\n"
+        "architecture a of m is signal el, el2, d, c1, c2, g, n1, qi: std_logic := '0'; begin\n"
         "process(clk) begin if falling_edge(clk) then el <= en; end if; end process;\n"
         "%s\nq <= qi; end;\n")
 MADE_BY_LOGIC, LATCH = "is made by logic", "of this latch"
@@ -289,6 +308,51 @@ REFUSED = {
         "module m(input clk, en, output reg q); reg l; initial begin l = 0; q = 0; end\n"
         "always @* if (en) l = clk; always @(posedge clk) q <= %s; endmodule\n",
         "l", "en ? 1'b0 : l", "is also used as data"),
+    "latch-enable-cleared-by-a-register": (
+        "module m(input clk, r, e, x, output reg q); reg s, en; initial begin s = 0; en = 0; q = 0; end\n"
+        "always @(posedge clk) s <= r; %s\nalways @* if (en) q = x; endmodule\n",
+        "always @(posedge clk or posedge s) if (s) en <= 0; else en <= e;",
+        "always @(posedge clk) if (s | r) en <= 0; else en <= e;", LATCH),
+    "clock-after-a-delay-of-its-own": (
+        "module m(input clk, x, output reg q); reg c2, d; initial begin c2 = 0; d = 0; q = 0; end\n"
+        "always @(clk) begin %sc2 = clk; end always @(posedge clk) d <= x;\n"
+        "always @(posedge c2) q <= d; endmodule\n", "#1; ", "", DELAYED),
+    "latch-data-set-before-its-enable": (
+        "module m(input clk, e, x, output reg q); reg en, d; initial begin en = 0; d = 0; q = 0; end\n"
+        "always @(posedge clk) begin d %s x; en <= e; end always @* if (en) q = d; endmodule\n",
+        "=", "<=", "a block writes it with `=`"),
+    "latch-data-from-a-gated-clock": (
+        "module m(input clk, g, e, x, output reg q); reg l, d, a, t, s;\n"
+        "initial begin l = 0; d = 0; a = 0; q = 0; end always @* if (!clk) l = g; wire c = clk & l;\n"
+        "always @(posedge c) d <= x; always @(posedge clk) a <= e; %s endmodule\n",
+        "always @* t = a; always @* s = t; always @* if (s) q = d;", "always @* if (a) q = d;", EARLY),
+    "vhdl-late-clock-and-its-own-reset": (
+        VHDL, "c2 <= clk; process(clk, en) begin if en = '0' then d <= '0'; el2 <= '0';\n"
+        "elsif rising_edge(clk) then d <= '1'; el2 <= d; end if; end process;\n"
+        "process(c2, el2) begin if el2 = '0' then qi <= '0'; elsif rising_edge(c2) then qi <= x;\n"
+        "end if; end process;",
+        "module m(input clk, en, x, output reg q); reg d, e2; initial begin d = 0; e2 = 0; q = 0; end\n"
+        "always @(posedge clk or negedge en) if (!en) begin d <= 0; e2 <= 0; end\n"
+        "else begin d <= 1; e2 <= d; end\n"
+        "always @(posedge clk or negedge e2) if (!e2) q <= 0; else q <= x; endmodule\n",
+        "a delta cycle late"),
+    "vhdl-gate-of-a-late-clock": (
+        VHDL, "c1 <= clk; c2 <= c1; g <= c2 and el; process(g) begin if rising_edge(g) then qi <= x;\n"
+        "end if; end process;",
+        "module m(input clk, en, x, output reg q); reg el; initial begin el = 0; q = 0; end\n"
+        "always @(negedge clk) el <= en; always @(posedge clk) if (el) q <= x; endmodule\n",
+        "a delta cycle late"),
+    "vhdl-clock-with-a-name-like-those-of-ghdl": (
+        VHDL, "n1 <= clk; process(clk) begin if rising_edge(clk) then d <= x; end if; end process;\n"
+        "process(n1) begin if rising_edge(n1) then qi <= d; end if; end process;",
+        "module m(input clk, en, x, output reg q); reg d; initial begin d = 0; q = 0; end\n"
+        "always @(posedge clk) begin d <= x; q <= d; end endmodule\n", "a delta cycle late"),
+    "vhdl-gated-clock-that-is-late-for-another": (
+        VHDL, "c1 <= clk; c2 <= c1; g <= clk and el; process(g) begin if rising_edge(g) then d <= x;\n"
+        "end if; end process; process(c2) begin if rising_edge(c2) then qi <= d; end if; end process;",
+        "module m(input clk, en, x, output reg q); reg el, d; initial begin el = 0; d = 0; q = 0; end\n"
+        "always @(negedge clk) el <= en; always @(posedge clk) begin if (el) d <= x; q <= d; end\n"
+        "endmodule\n", "a delta cycle late"),
     "vhdl-gated-clock-a-delta-late": (
         VHDL, "c2 <= clk and el; process(clk) begin if rising_edge(clk) then d <= x; end if;\n"
         "end process; process(c2) begin if rising_edge(c2) then qi <= d; end if; end process;",
@@ -320,7 +384,7 @@ def test_design_that_simulates_unlike_its_netlist_is_refused(tmp_path, name, lan
         first, candidate = "g.vhd", two
     res = formal_equiv.prove(_sv_manifest(tmp_path, (first, golden), (f"c.{lang}", candidate)))
     # In SystemVerilog the netlist may show another of the reasons first.
-    reasons = [why] if lang == "v" else sorted({r[3] for r in REFUSED.values()})
+    reasons = [why] if lang == "v" else [*{r[3] for r in REFUSED.values()}, "a front end known to handle"]
     assert res.status == SKIP and any(r in res.items[0][2] for r in reasons), res.items
 
 
@@ -346,3 +410,23 @@ def test_vhdl_clock_that_is_late_for_no_reader_is_compared(tmp_path, name):
         work.mkdir()
         res = formal_equiv.prove(_sv_manifest(work, ("g.vhd", text), ("c.v", candidate)))
         assert res.status == verdict, res.items
+
+
+VHDL_FF = ("library ieee; use ieee.std_logic_1164.all;\nentity ff is port(c, d: in std_logic;\n"
+           "q: out std_logic := '0'); end;\narchitecture a of ff is begin process(c) begin\n"
+           "if rising_edge(c) then q <= d; end if; end process; end;\n")
+
+
+@pytest.mark.skipif(not (have("yosys") and have("ghdl")), reason="needs yosys and ghdl")
+def test_vhdl_expression_in_a_port_map_takes_a_delta(tmp_path):
+    """`c => not clk` is an assignment to a signal without a name."""
+    clocked = "process(clk) begin if %s(clk) then d <= x; end if; end process; u: entity work.ff "
+    for clock, edge, want in (("not clk", "falling_edge", SKIP), ("clk", "rising_edge", PASS)):
+        text = VHDL_FF + VHDL.replace("%s", clocked % edge + f"port map(c => {clock}, d => d, q => qi);")
+        verilog = ("module m(input clk, en, x, output reg q); reg d; initial begin d = 0; q = 0; end\n"
+                   f"always @({edge[:3].replace('ris', 'pos').replace('fal', 'neg')}edge clk)\n"
+                   "begin d <= x; q <= d; end endmodule\n")
+        work = tmp_path / edge
+        work.mkdir()
+        res = formal_equiv.prove(_sv_manifest(work, ("g.vhd", text), ("c.v", verilog)))
+        assert res.status == want and (want == PASS or "a delta cycle late" in res.items[0][2]), res.items

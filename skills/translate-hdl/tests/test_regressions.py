@@ -321,8 +321,12 @@ SV = {
         "always @* y = {4'd0, ~a};", PASS, "always @* y = {4'd0, a};", FAIL),
     "hidden-read-covered": (
         "function automatic f(input x); return x ^ b[1]; endfunction\n"
-        "assign y = {6'd0, b[1], f(b[0])};", "always @* y = {6'd0, b[1], b[0] ^ b[1]};", PASS,
+        "always_comb y = {6'd0, b[1], f(b[0])};", "always @* y = {6'd0, b[1], b[0] ^ b[1]};", PASS,
         "always @* y = {6'd0, b[1], b[0]};", FAIL),
+    # Correct too, but Icarus calls `f` only when b[0] changes, unlike the netlist.
+    "hidden-read-covered-in-an-assign": (
+        "function automatic f(input x); return x ^ b[1]; endfunction\n"
+        "assign y = {6'd0, b[1], f(b[0])};", None, None, "always @* y = {6'd0, b[1], b[0]};", SKIP),
     "comb-latch-from-zero": (
         "logic [3:0] q = 0; always_comb if (en) q = b; assign y = {4'd0, q};",
         "reg [3:0] q = 0; always @* if (en) q = b; always @* y = q;", PASS,
@@ -504,7 +508,7 @@ SV = {
     "x-choice-compared-with-x": (
         "logic t; logic [1:0] v; assign t = a == 0 ? 1'bx : a[0]; assign y = {7'd0, v === 2'd2};\n"
         "always_comb if (t) v = 1; else v = 2;",
-        None, None, "always @* y = a == 0 ? 0 : !a[0];", FAIL),
+        None, None, "always @* y = a == 0 ? 0 : !a[0];", SKIP),     # 1 for a == 0, in simulation
     "state-machine-with-x-default": (
         "typedef enum logic [1:0] {IDLE, RUN, DONE} st_t; st_t s = IDLE, n;\n"
         "always_ff @(posedge clk) if (rst) s <= IDLE; else s <= n;\n"
@@ -1315,7 +1319,9 @@ def test_divided_clock_with_another_reset_is_refused(tmp_path, name, lang):
     src = _source(f"{common}\n{golden}", lang)
     for n, end in enumerate((golden, other)):
         res = _verdict(tmp_path, src, _source(f"{common}\n{end}", lang), f"{name}{n}")
-        assert res.status == SKIP and "can change what it samples" in str(res.items), res.items
+        assert res.status == SKIP, res.items
+        assert any(why in str(res.items) for why in (
+            "can change what it samples", "simulation samples the new value")), res.items
 
 
 @pytest.mark.parametrize("lang", BOTH)

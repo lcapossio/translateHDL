@@ -207,7 +207,9 @@ class _Races:
             enable = net.pins[i]["EN"][0]
             for bit in sorted(net.cone([enable], through_latches=False)):
                 if net.driver.get(bit) in net.flops:
-                    owner = self.source.owner(*self._in_source(self.named.get(bit, [bit])[0]))
+                    place = self._in_source(self.named.get(bit, [bit])[0])
+                    # With `<=` the enable is later than what its block sets with `=`.
+                    owner = self.source.owner(*place) if self.source.at_once(*place) else None
                     for edge in self.events(net.driver[bit]):
                         yield edge, owner, i
             if self.late(i):
@@ -441,6 +443,8 @@ class _Races:
                if net.driver.get(b) not in net.flops
                and not (b in net.driver and LATCH.match(net.kinds[net.driver[b]]))):
             return False
+        if net.cleared_at_its_clock(bit):
+            return False
         if net.event(bit, True):
             return True
         if self.late(latch):
@@ -456,7 +460,8 @@ class _Races:
         """A latch that something else reaches before its enable closes it."""
         net = self.net
         state = [i for i in net._state() if not LATCH.match(net.kinds[i])]
-        events = {i: {net.domain(i)} | net._resets(i) for i in state}
+        events = {i: {net.domain(i), net.event(*net.domain(i)) or net.domain(i)} | net._resets(i)
+                  for i in state}
         for i, kind in enumerate(net.kinds):
             controls = self._controls(i) if LATCH.match(kind) else ()
             if not controls or all(isinstance(b, str) for b in net.pins[i].get("D", ())):
@@ -482,7 +487,8 @@ class _Races:
 
     def late_clock(self) -> str:
         """A register whose clock is delayed, and that reads one whose clock is not."""
-        found = self.net.overtaken(self._is_delayed, frozenset.issubset) if self.source.delayed else []
+        found = self.net.overtaken(self._is_delayed, lambda one, two, _: one <= two) \
+            if self.source.delayed else []
         return next((self.name(b[0]) for i in found for b in self.written(i)), "")
 
 
@@ -624,7 +630,35 @@ _DELAYED_NET = re.compile(rf"\b(?:assign|wire|tri|tri0|tri1|triand|trior|wand|wo
                           r"([^;]*)")
 _DELAYED_GATE = re.compile(rf"\b(?:and|nand|or|nor|xor|xnor|buf|not)\b[^;#]*{_DELAY}([^;]*)")
 _DELAYED_SET = re.compile(rf"([^;=<>!]*)(?<![<>=!])=\s*{_DELAY}|{_DELAY}([^;=<>!]*)=(?!=)")
+# What a delay may follow; before a `#(` of parameters stands the name of a module.
+_WITH_DELAY = frozenset(
+    "assign wire tri tri0 tri1 triand trior trireg wand wor uwire supply0 supply1 signed scalared "
+    "vectored and nand or nor xor xnor buf not bufif0 bufif1 notif0 notif1 begin end else fork join "
+    "default endcase always initial forever strong0 strong1 pull0 pull1 weak0 weak1 highz0 highz1 cmos rcmos nmos "
+    "pmos rnmos rpmos".split())
+_INSTANCE = re.compile(r"\s*(?:\\\S+|[A-Za-z_][\w$]*)\s*(?:\[[^\]]*\]\s*)?\(")
+_WAITING = re.compile(rf"{_DELAY}\s*;(.*?)(?=\b(?:always|initial|endmodule|assign)\b|\Z)", re.DOTALL)
 _NAME = re.compile(r"[A-Za-z_][\w$]*")
+
+
+def _without_parameters(text: str) -> str:
+    """Verilog text without the parameters of a module or an instance: `module m #(...)`
+    and `m #(...) name (`. A gate or a net has its delay in the same place."""
+    out, at = "", 0
+    for m in re.finditer(r"(:\s*|\b(?:macro)?module\s+)?(\\\S+|(?<![\w$\\])[A-Za-z_][\w$]*)\s*#\s*(?=\()", text):
+        header = (m[1] or "").rstrip().endswith("module")
+        if m.start() < at or m[2] in _WITH_DELAY or m[1] and not header:    # `begin: name #(3)`
+            continue
+        depth, end = 0, m.end()
+        for end in range(m.end(), len(text)):
+            depth += (text[end] == "(") - (text[end] == ")")
+            if depth == 0:
+                break
+        if not header and not _INSTANCE.match(text, end + 1):
+            continue
+        out += text[at:m.end(2)] + " "
+        at = end + 1
+    return out + text[at:]
 
 
 def delayed_nets(preprocessed: str) -> set[str]:
@@ -632,6 +666,7 @@ def delayed_nets(preprocessed: str) -> set[str]:
     ignores delays; that of a `<=` in a clocked block is harmless and left out."""
     text = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:[^"\\]|\\.)*"', " ", preprocessed, flags=re.DOTALL)
     out: set[str] = set()
+    text = _without_parameters(text)
     if "#" not in text:
         return out
     for m in _DELAYED_NET.finditer(text):
@@ -639,6 +674,8 @@ def delayed_nets(preprocessed: str) -> set[str]:
             out |= set(_NAME.findall(part.rpartition(",")[2] if "}" not in part else part))
     for m in _DELAYED_GATE.finditer(text):
         out |= set(_NAME.findall(m[1].partition("(")[2]))   # the inputs too: which is which varies
+    for m in _WAITING.finditer(text):       # `#1;`, and all that the block sets after it
+        out |= {n for part in re.findall(r"([^;=<>!]*)(?<![<>=!])=(?!=)", m[1]) for n in _NAME.findall(part)}
     for m in _DELAYED_SET.finditer(text):
         out |= set(_NAME.findall((m[1] or m[2] or "").rpartition(")")[2] or m[1] or m[2] or ""))
     return out

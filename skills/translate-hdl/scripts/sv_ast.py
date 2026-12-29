@@ -392,6 +392,21 @@ def type_text(typ: object, names: dict[int, object]) -> str:
     return str(typ)
 
 
+_WIDTHS = {"logic": 1, "reg": 1, "bit": 1, "byte": 8, "shortint": 16, "int": 32, "integer": 32,
+           "longint": 64, "time": 64}
+
+
+def type_bits(text: str) -> int | None:
+    """The width of a type of plain vectors, as slang writes it; None if it is another."""
+    m = re.fullmatch(r"(\w+)(?: (?:un)?signed)?((?:\$?\[-?\d+:-?\d+\])*)", text.strip())
+    if not m or m[1] not in _WIDTHS:
+        return None
+    bits = _WIDTHS[m[1]]
+    for high, low in re.findall(r"\[(-?\d+):(-?\d+)\]", m[2]):
+        bits *= abs(int(high) - int(low)) + 1
+    return bits
+
+
 def is_two_state(text: str) -> bool:
     return bool(re.search(r"\b(?:bit|byte|shortint|int|longint)\b", text)) \
         and not re.search(r"\b(?:logic|reg|integer|time|wire)\b", text)
@@ -1180,10 +1195,30 @@ class _Checker:
         if any(n.get("kind") == "Streaming" and n.get("sliceSize") not in (0, 1)
                for n in _nodes(node.get("left"))):
             self.refuse("an assignment to a streaming concatenation with slices")
+        left, right = node.get("left"), node.get("right")
+        if isinstance(left, dict) and left.get("kind") == "Streaming":
+            # The language takes the leftmost bits of a wider value, slang the rightmost.
+            widths = self.stream_bits(left), self.stream_bits(right)
+            streams = left.get("streams") or []
+            same = len(streams) == 1 and isinstance(right, dict) and right.get("type") not in (None, "void") \
+                and streams[0].get("operand", {}).get("type") == right["type"]
+            if not same and (None in widths or widths[0] != widths[1]):
+                self.refuse("an assignment to a streaming concatenation from a value of "
+                            + ("another width" if None not in widths else "a width not known here"))
         if node.get("op"):
             # slang evaluates the index twice: to read, and to write.
             self.no_effects(node.get("left"), "the target of a compound assignment")
         self.children(node, clocked, ("timingControl",))
+
+    def stream_bits(self, node) -> int | None:
+        """How many bits an expression has, also a streaming concatenation; None: not known."""
+        if not isinstance(node, dict):
+            return None
+        if node.get("kind") == "Streaming":
+            parts = [None if s.get("with") else self.stream_bits(s.get("operand"))
+                     for s in node.get("streams") or ()]
+            return None if None in parts else sum(parts)
+        return type_bits(type_text(node.get("type"), self.types))
 
     def on_ConditionalOp(self, node, clocked):
         for side in ("left", "right"):

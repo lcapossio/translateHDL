@@ -708,25 +708,6 @@ def test_string_parameter_tricks_never_pass():
 PORTNETS = ROOT / "tests" / "fixtures" / "portnets"
 
 
-def _ghdl_major() -> int:
-    try:
-        out = subprocess.run([formal_equiv.tool("ghdl"), "--version"], capture_output=True,
-                             text=True, check=False).stdout
-    except OSError:
-        return 0
-    m = re.match(r"GHDL (\d+)\.", out)
-    return int(m.group(1)) if m else 0
-
-
-# GHDL 6 names the flattened nets differently and they collide in `flatten`,
-# before the name pre-pass can see them: a false FAIL (BUG-042), never a false
-# PASS. The tested toolchain is GHDL 4.1.
-_GHDL6_PORTNETS = pytest.mark.xfail(
-    condition=_ghdl_major() >= 6, strict=False,
-    reason="BUG-042: GHDL 6 nets collide in flatten (false FAIL, not a false PASS)")
-
-
-@_GHDL6_PORTNETS
 def test_unread_submodule_output_still_pairs():
     # pn_mid never reads pn_leaf's cnt output. GHDL declares an undriven net
     # u_l_cnt for it, and `rename -unescape` used to hand that net the name of
@@ -735,7 +716,6 @@ def test_unread_submodule_output_still_pairs():
     assert _run(formal_equiv.prove, str(PORTNETS / "parity_mid.yml")) in (PASS, SKIP)
 
 
-@_GHDL6_PORTNETS
 def test_colliding_unescaped_names_do_not_crash_yosys():
     # One level further down (pn_top) both colliding names need unescaping
     # (u_m.u_l_cnt, u_m.u_l.cnt) and Yosys 0.63 asserted in `rename -unescape`.
@@ -863,12 +843,12 @@ def test_base_case_verdicts(monkeypatch, tmp_path):
     # Induction closed at step 2 and the base case holds for 3 steps -> PASS.
     st, detail = fy(monkeypatch, tmp_path, [_main_run(_PROVEN, _SAT_OK)])
     assert st == PASS and "3 steps" in detail and "-seq 3 " in fy.scripts[-1]
-    # Induction closed but the sides disagree from the initial state -> FAIL,
-    # whether or not an output shows it within the depth.
-    for shown in (_SAT_FAIL, _SAT_OK):
+    # Induction closed but the sides disagree from the initial state -> FAIL if
+    # an output shows it within the depth; else nothing is refuted.
+    for shown, want in ((_SAT_FAIL, FAIL), (_SAT_OK, SKIP)):
         st, detail = fy(monkeypatch, tmp_path, [_main_run(_PROVEN, _SAT_FAIL), _bounded(shown),
                                                 _bounded(shown)])
-        assert st == FAIL and "initial state" in detail
+        assert st == want and "initial state" in detail
     # ... and no verdict if that could not be looked for.
     st, detail = fy(monkeypatch, tmp_path, [_main_run(_PROVEN, _SAT_FAIL), _bounded(None)])
     assert st == SKIP
@@ -1708,7 +1688,7 @@ CASES = {
     "complete": ("always @* (* full_case *) case (a[0]) 0: r = 1; 1: r = a; endcase",
                  "always @* r = a[0] ? a : 1;", "always @* r = a[0] ? 1 : a;"),
     "default": ("always @* (* full_case *) case (a) 0: r = 1; default: r = 2; endcase",
-                "always @* r = a == 0 ? 1 : 2;", "always @* r = 2;"),
+                "always @* r = a == 0 ? 1 : 2;", "always @* r = a == 0 ? 2 : 1;"),
     "clocked": ("always @(posedge clk) (* full_case *) case (a) 0: r <= 1; 1: r <= 2; endcase",
                 "always @(posedge clk) if (a < 2) r <= a + 1;",
                 "always @(posedge clk) r <= a == 0 ? 1 : 2;"),

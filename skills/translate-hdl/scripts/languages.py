@@ -113,7 +113,7 @@ def _check_string_param(key: str, val: str) -> None:
 _BARE_AMPERSAND = re.compile(rb"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)")
 
 
-def _vhdl_tree(root: Path, sources: list[str], std: str) -> ET.Element | None:
+def vhdl_tree(root: Path, sources: list[str], std: str) -> ET.Element | None:
     """GHDL's analysed tree of `sources` (`ghdl --file-to-xml`), None without one.
     It names the files by their absolute path."""
     # A unit given twice (by a wrapper that is a source too) is an error here
@@ -130,6 +130,10 @@ def _vhdl_tree(root: Path, sources: list[str], std: str) -> ET.Element | None:
         return None
 
 
+def ghdl_options(std: str, library: Path) -> list[str]:
+    return [f"--std={std}", "-fsynopsys", f"--workdir={library}"]
+
+
 def vhdl_string_generics(root: Path, sources: list[str], top: str, std: str) -> set[str]:
     """Lower-case names of `top`'s generics whose type is exactly STD.STANDARD.STRING.
 
@@ -138,7 +142,7 @@ def vhdl_string_generics(root: Path, sources: list[str], top: str, std: str) -> 
     uncertain (GHDL error, no or several `top` entities, no unique STRING)
     gives the empty set, which only makes ghdl_generic_args stricter.
     """
-    tree = _vhdl_tree(root, sources, std)
+    tree = vhdl_tree(root, sources, std)
     if tree is None:
         return set()
     units = list(tree.iter("library_unit"))
@@ -458,6 +462,12 @@ def vhdl_writes_x(root: Path, sources: list[str]) -> bool:
         (Path(root) / s).read_text(encoding="utf-8", errors="replace")))
 
 
+def vhdl_net_names(root: Path, sources: list[str]) -> frozenset[str]:
+    """The names in VHDL sources that look like those GHDL gives to an expression."""
+    return frozenset(name.lower() for s in sources for name in re.findall(
+        r"(?i)\bn\d+(?:_q)?\b", (Path(root) / s).read_text(encoding="utf-8", errors="replace")))
+
+
 _NETLIST_X = re.compile(r"'b[01]*x", re.IGNORECASE)
 
 
@@ -555,7 +565,7 @@ class Language:
         raise NotImplementedError
 
 
-def _icarus_include_args(include_dirs: list[str] | None = None) -> list[str]:
+def icarus_include_args(include_dirs: list[str] | None = None) -> list[str]:
     """Icarus `` `include `` search arguments matching what Yosys reads.
 
     Yosys looks for an include file in the working directory, then beside
@@ -614,7 +624,7 @@ class Verilog(Language):
     def _compile(self, root: Path, top: str, sources: list[str], out: Path,
                  include_dirs: list[str] | None = None, std: str = "2001") -> None:
         require("iverilog")
-        run([tool("iverilog"), self.icarus_gen, *_icarus_include_args(include_dirs),
+        run([tool("iverilog"), self.icarus_gen, *icarus_include_args(include_dirs),
              "-s", top, "-o", str(out), *icarus_sources(sources)], root)
 
     def simulate(self, root, top, sources, *, std=None, plusargs=None,
@@ -639,7 +649,7 @@ class Verilog(Language):
              params=None) -> None:
         require("iverilog")
         run([tool("iverilog"), "-g2001", "-Wall", "-tnull",
-             *_icarus_include_args(include_dirs), *icarus_sources(sources)], root)
+             *icarus_include_args(include_dirs), *icarus_sources(sources)], root)
 
     def yosys_read(self, root, top, sources, *, params=None, std="2001", workdir=None,
                    include_dirs=None, synthesis=True) -> list[str]:
@@ -1136,23 +1146,19 @@ class Vhdl(Language):
     def missing_tools(self, root: Path) -> list[str]:
         return [t for t in ("ghdl", "yosys") if not have(t)]
 
-    @staticmethod
-    def _options(std: str, library: Path) -> list[str]:
-        return [f"--std={std}", "-fsynopsys", f"--workdir={library}"]
-
     def _analyze(self, root: Path, sources: list[str], std: str, library: Path) -> None:
         """Analyse into `library`, a folder of this run alone: one in the manifest's
         folder would be shared with any other run there."""
         require("ghdl")
         for cf in library.glob("work-obj*.cf"):
             cf.unlink()
-        run([tool("ghdl"), "-a", *self._options(std, library), *sources], root)
+        run([tool("ghdl"), "-a", *ghdl_options(std, library), *sources], root)
 
     def _run_bench(self, root: Path, top: str, sources: list[str], std: str, *args: str) -> str:
         with tempfile.TemporaryDirectory(prefix=".ghdl_", dir=root) as tmp:
             library = Path(tmp)
             self._analyze(root, sources, std, library)
-            options, program = self._options(std, library), library / f"{top}.exe"
+            options, program = ghdl_options(std, library), library / f"{top}.exe"
             run([tool("ghdl"), "-e", *options, "-o", str(program), top], root)
             # A GHDL that compiles makes a program, the others run the library.
             start = [str(program)] if program.exists() else [tool("ghdl"), "-r", *options, top]
@@ -1178,7 +1184,7 @@ class Vhdl(Language):
         """`sources`, analysed, with the start values `ghdl --synth` leaves out written
         into copies in `workdir` (see vhdl_starts)."""
         self._analyze(root, sources, std, library)
-        tree = _vhdl_tree(root, sources, std)
+        tree = vhdl_tree(root, sources, std)
         if tree is None:
             raise ToolMissing(["a GHDL that can list the declarations of these VHDL sources "
                                "(`ghdl --file-to-xml`), for their start values"])
@@ -1217,7 +1223,7 @@ class Vhdl(Language):
 
             def synth(kind: str) -> str:
                 res = subprocess.run(
-                    [tool("ghdl"), "--synth", *self._options(std, library), f"--out={kind}",
+                    [tool("ghdl"), "--synth", *ghdl_options(std, library), f"--out={kind}",
                      *gen, top], cwd=str(root), capture_output=True, check=False)
                 said = res.stderr.decode("utf-8", "replace")
                 print(said, end="", file=sys.stderr)

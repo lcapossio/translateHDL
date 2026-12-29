@@ -126,8 +126,10 @@ def _top(text: str, top: str) -> tuple[rtlil.Module | None, dict[str, str]]:
                  if known.get(m.name, m.name).lstrip("\\") == top), None), known
 
 
-def problems(tmp: Path, tag: str, top: str, language: str = "") -> tuple[str, str]:
-    """(why no verdict can be trusted, why only a counterexample can); "" if fine."""
+def problems(tmp: Path, tag: str, top: str,
+             vhdl: frozenset[str] | None = None) -> tuple[str, str]:
+    """(why no verdict can be trusted, why only a counterexample can); "" if fine.
+    `vhdl`: languages.vhdl_net_names of a VHDL side."""
     f = _files(tmp, tag)
     try:
         text = {k: p.read_text(encoding="utf-8", errors="replace") for k, p in f.items()}
@@ -158,7 +160,7 @@ def problems(tmp: Path, tag: str, top: str, language: str = "") -> tuple[str, st
         return "tri-state (`z`) logic", ""
     if any(_LOOP.match(w) for w in _WARNING.findall(text["loops"])):
         return "combinational loop (through logic, a latch or an async reset)", ""
-    why = sim_check.problem(main, known, _top(text["before"], top)[0], language == "vhdl")
+    why = sim_check.problem(main, known, _top(text["before"], top)[0], vhdl)
     if why:
         return why, ""
     # Anything else `check` says is a problem this module does not know.
@@ -167,6 +169,15 @@ def problems(tmp: Path, tag: str, top: str, language: str = "") -> tuple[str, st
             return f"yosys warns: {w}", ""
     nets = [n for w in _WARNING.findall(text["used"]) for n in _UNDRIVEN.findall(w)]
     return "", f"no driver for {_some(nets)}" if nets else ""
+
+
+def top_module(tmp: Path, tag: str, top: str) -> tuple[rtlil.Module, dict[str, str]]:
+    """The recorded netlist of a design that `problems` could read, and the names in it."""
+    text = _files(tmp, tag)["rtlil"].read_text(encoding="utf-8", errors="replace")
+    mod, known = _top(text, top)
+    if mod is None:
+        raise KeyError(top)
+    return mod, known
 
 
 def undriven(tmp: Path, tag: str, top: str) -> list[str]:

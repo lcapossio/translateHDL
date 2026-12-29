@@ -120,7 +120,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         hdl_toplevel_lang = "verilog"
         # Look beside the including file first, then in the side's
-        # include_dirs, as languages._icarus_include_args gives the other
+        # include_dirs, as languages.icarus_include_args gives the other
         # layers. The sources reach iverilog forward-slashed through a
         # command file, not as cocotb `sources`: cocotb turns those into
         # Path objects, which print with backslashes on Windows, and

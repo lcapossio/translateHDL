@@ -270,7 +270,8 @@ def _verdict(out: str, mode: str, depth: int) -> tuple[str, str]:
 
 def _check_module(root: Path, script: str, mode: str, depth: int, timeout: float,
                   stat_json: Path, expect: int, top: str,
-                  yosys_args: tuple[str, ...] = (), language: str = "") -> tuple[str, str]:
+                  yosys_args: tuple[str, ...] = (),
+                  vhdl: frozenset[str] | None = None) -> tuple[str, str]:
     """Run one property check and gate the verdict on property ingestion."""
     try:
         _, out = run_output([tool("yosys"), *yosys_args, "-"], root,
@@ -307,7 +308,7 @@ def _check_module(root: Path, script: str, mode: str, depth: int, timeout: float
         return FAIL, (f"property ingestion mismatch: expected {expect} $assert cell(s), "
                       f"prepared design has {found} - {why}")
 
-    broken, unsure = netlist_check.problems(stat_json.parent, stat_json.stem, top, language)
+    broken, unsure = netlist_check.problems(stat_json.parent, stat_json.stem, top, vhdl)
     if broken:
         return SKIP, f"cannot model the design: {broken} (see rules/proof_discipline.md)"
     status, detail = _verdict(said, mode, depth)
@@ -449,7 +450,8 @@ def check(manifest_path: str) -> LayerResult:
                                         _sat_cmd(mode, depth, _sat_log(stat_json))]) + "\n"
                     status, detail = _check_module(root, script, mode, depth, timeout,
                                                    stat_json, expect, top, yosys_args,
-                                                   side_spec["language"].lower())
+                                                   languages.vhdl_net_names(root, [*sources, *props])
+                                                   if lang.name == "vhdl" else None)
                     res.add(tag, status, detail)
 
     res.status = res.rollup()
