@@ -167,7 +167,10 @@ def main() -> int:
               "(a contract result about each side, NOT an equivalence result).")
 
     # Natural verdict (independent of --strict / --expect).
-    if any_fail:
+    if any_fail and not any(r.rollup() == FAIL for tag, r in equiv if tag not in (*errors, "L4")):
+        verdict, msg = "fail", ("the cell counts differ by more than synth.tolerance_pct (L4). "
+                                "That is a difference in size and says nothing about behaviour.")
+    elif any_fail:
         verdict, msg = "fail", "a divergence was found. Translation is NOT equivalent."
     elif errors:
         # Its own verdict, so that `--expect fail` is not content with it.
@@ -203,7 +206,9 @@ def main() -> int:
     if props is not None and props.rollup() == FAIL:
         print(f"\n  EQUIVALENCE: {verdict.upper()} - {msg}")
         if props.is_error():
-            verdict, msg = "error", "L2b could not run (see the layer detail)."
+            # It takes nothing away from a divergence that another layer found.
+            if verdict != "fail":
+                verdict, msg = "error", "L2b could not run (see the layer detail)."
         else:
             verdict, msg = "fail", ("a stated property was violated (see L2b). That localizes "
                                     "a broken contract to one side; it is not by itself an "
@@ -222,6 +227,12 @@ def main() -> int:
     if strict and props is not None and props.rollup() in (SKIP, BOUNDED):
         print(f"RESULT: FAIL (--strict) - L2b {props.rollup()}: {props.detail}")
         return EXIT[FAIL]
+    # Nor does it take a pass from a `formal` section that proves nothing
+    # (switched off, or without a module), whatever is expected.
+    if strict and verdict == "pass" and formal is not None and formal.rollup() == N_A \
+            and "formal" in load_manifest(manifest_path):
+        print("RESULT: FAIL (--strict) - not a full proof: the `formal` section proves nothing.")
+        return EXIT[FAIL]
 
     # --expect: assert the verdict (lets CI demand e.g. a BOUNDED module, or a
     # deliberately property-only run, without shell exit-code logic). Takes
@@ -231,11 +242,8 @@ def main() -> int:
         print(f"EXPECT {expect.upper()}: {'OK' if ok else 'MISMATCH (got ' + verdict.upper() + ')'}")
         return EXIT[PASS] if ok else EXIT[FAIL]
 
-    # --strict turns BOUNDED / INCOMPLETE into failures, and a `formal` section
-    # that proves nothing (switched off, or without a module).
-    if strict and (verdict in ("bounded", "incomplete") or (
-            verdict == "pass" and formal is not None and formal.rollup() == N_A
-            and "formal" in load_manifest(manifest_path))):
+    # --strict turns BOUNDED / INCOMPLETE into failures.
+    if strict and verdict in ("bounded", "incomplete"):
         print("RESULT: FAIL (--strict) - not a full proof.")
         return EXIT[FAIL]
     return {"fail": EXIT[FAIL], "error": EXIT[FAIL], "bounded": EXIT[BOUNDED],

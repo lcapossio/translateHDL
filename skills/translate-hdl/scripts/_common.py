@@ -304,6 +304,23 @@ def top_params(man: dict, side: str, top: str | None) -> dict:
     return (spec.get("params") or {}) if top == spec.get("top") else {}
 
 
+def unproven_params(man: dict) -> str:
+    """Why the `params` of a side are in no proof, though there are some; "" if they are.
+    A module that is not the top, or a wrapper, says itself what it is proven with."""
+    formal = man.get("formal") or {}
+    modules = formal.get("modules") or []
+    if not formal.get("enabled", True) or not modules:
+        return ""
+    for side in ("golden", "candidate"):
+        own = (man.get(side) or {}).get("params") or {}
+        at = ("golden", "candidate").index(side)
+        if own and not any(set(own.items()) <= set(config[at].items())
+                           for mod in modules for config in formal_configs(mod, man)):
+            return (f"no proof has the `params` of the {side} ({own}): give them to a module in "
+                    "`param_sets` or `configs`")
+    return ""
+
+
 def formal_configs(mod: dict, man: dict | None = None) -> list[tuple[dict, dict]]:
     """The golden and candidate parameters of each proof of a `formal` module.
 

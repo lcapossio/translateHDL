@@ -23,7 +23,17 @@ import parity
 import pytest
 import synth_compare
 import yaml
-from _common import FAIL, PASS, SKIP, ToolMissing, have, load_manifest, tool
+from _common import (
+    COULD_NOT_RUN,
+    FAIL,
+    PASS,
+    SKIP,
+    LayerResult,
+    ToolMissing,
+    have,
+    load_manifest,
+    tool,
+)
 from test_parity import needs_slang
 
 needs_yosys = pytest.mark.skipif(not have("yosys"), reason="needs yosys")
@@ -534,8 +544,9 @@ def test_strict_wants_a_formal_section_to_prove_something(tmp_path, monkeypatch,
         data = load_manifest(man)
         data["formal"] = formal
         man.write_text(yaml.safe_dump(data), encoding="utf-8")
-        code, out = _parity(monkeypatch, capsys, str(man), "--only", "L2,L3a", "--strict")
-        assert code != 0, out
+        for expected in ([], ["--expect", "pass"]):
+            code, out = _parity(monkeypatch, capsys, str(man), "--only", "L2,L3a", "--strict", *expected)
+            assert code != 0, out
 
 
 @pytest.mark.parametrize("args", ([], ["--strict"], ["--expect", "fail"]))
@@ -583,3 +594,112 @@ def test_both_sides_get_the_same_random_numbers(tmp_path, monkeypatch):
     monkeypatch.setenv("COCOTB_RANDOM_SEED", "7")
     assert _cocotb_run.main(args) == 0
     assert given == [1, None]       # then cocotb reads the variable, on both sides
+
+
+def test_parameters_that_no_proof_has_are_refused(tmp_path):
+    """Those of the top, if only another module is proven, or a wrapper that hides them."""
+    inner = ADD_VERILOG % 1 + "module sub(input a, output y); assign y = a; endmodule\n"
+    wrapped = {"name": "w", "golden_top": "w", "candidate_top": "cnt", "wrapper": "w.v"}
+    (tmp_path / "w.v").write_text("module w(input clk, input [3:0] a, output [3:0] q);\n"
+                                  "cnt u(clk, a, q); endmodule\n", encoding="utf-8")
+    for module, ok in (({"name": "sub"}, False), (wrapped, False), ({"name": "cnt"}, True),
+                       ({"name": "cnt", "param_sets": [{"W": 8}, {"W": 2}]}, True)):
+        man = Path(_manifest(tmp_path, inner, inner))
+        data = load_manifest(man)
+        data["golden"]["params"] = {"W": 8}
+        data["formal"]["modules"] = [module]
+        man.write_text(yaml.safe_dump(data), encoding="utf-8")
+        res = manifest_mod.run(str(man))
+        assert (res.status == PASS) == ok and ("no proof has the `params`" in str(res.items)) != ok, res.items
+
+
+def test_simulation_of_the_other_side_is_refused(tmp_path):
+    """It would compare the golden with itself."""
+    (tmp_path / "tb.v").write_text(TB_VERILOG, encoding="utf-8")
+    for layer in ("trace", "waveform"):
+        for files, ok in ((["tb.v", "candidate.v"], True), (["tb.v", "golden.v"], False), (["tb.v"], False),
+                          (["tb.v", "./candidate.v"], True)):
+            sides = {side: {"language": "verilog", "top": "tb", "sources": sources} for side, sources in
+                     (("golden", ["tb.v", "golden.v"]), ("candidate", files))}
+            res = manifest_mod.run(_manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 2,
+                                             simulation={layer: sides}))
+            assert (res.status == PASS) == ok, (files, res.items)
+            assert ok or f"simulation.{layer}.candidate" in str(res.items), res.items
+
+
+ONE_HOT = """module cnt(input clk, rst, x, output o); reg [2:0] s = 1; assign o = s[2];
+always @(posedge clk) if (rst) s <= 1; else begin s[0] <= (s[0] | s[1] | s[2]) & !x;
+s[1] <= s[0] & x; s[2] <= (s[1] | s[2]) & x; end endmodule
+"""
+BINARY = """module cnt(input clk, rst, x, output o); reg [1:0] s = 0; assign o = s == 2;
+always @(posedge clk) if (rst) s <= 0; else case (s) 0: if (x) s <= 1; 1: s <= x ? 2 : 0;
+2: if (!x) s <= 0; default: s <= 0; endcase endmodule
+"""
+
+
+@needs_yosys
+def test_proof_that_does_not_close_is_no_difference(tmp_path, monkeypatch, capsys):
+    """The two are equivalent, but have their states in other registers."""
+    code, out = _parity(monkeypatch, capsys, _manifest(tmp_path, ONE_HOT, BINARY), "--only", "L2")
+    assert "RESULT: INCOMPLETE" in out and "NOT equivalent" not in out and code != 0, out
+    wrong = BINARY.replace("1: s <= x ? 2 : 0", "1: s <= x ? 2 : 1")
+    code, out = _parity(monkeypatch, capsys, _manifest(tmp_path, ONE_HOT, wrong), "--only", "L2")
+    assert "RESULT: FAIL" in out and "NOT equivalent" in out, out
+
+
+@needs_yosys
+def test_other_cell_count_is_a_difference_in_size_only(tmp_path, monkeypatch, capsys):
+    man = _manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % "~(~4'd1) + (a ^ a)", synth={"tolerance_pct": 0})
+    code, out = _parity(monkeypatch, capsys, man, "--only", "L2,L4")
+    if "L4   FAIL" not in out:          # this Yosys simplifies it
+        monkeypatch.setattr(synth_compare, "_stats", lambda *a: {"cells": 1 + ("c" in a[-1])})
+        code, out = _parity(monkeypatch, capsys, man, "--only", "L2,L4")
+    assert code != 0 and "NOT equivalent" not in out and "difference in size" in out, out
+    man = _manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % "(a ^ 3)", synth={"tolerance_pct": 0})
+    code, out = _parity(monkeypatch, capsys, man, "--only", "L2,L4")
+    assert code != 0 and "NOT equivalent" in out, out
+
+
+def test_property_layer_that_cannot_run_hides_no_divergence(tmp_path, monkeypatch, capsys):
+    def layer(name, detail):
+        def run(_):
+            res = LayerResult(name, FAIL)
+            res.add("m", FAIL, detail)
+            return res
+        return run
+
+    monkeypatch.setattr(parity, "LAYERS", [("L2", "formal SEC", layer("L2", "counterexample")),
+                                           ("L2b", "properties", layer("L2b", COULD_NOT_RUN + "no file"))])
+    man = _manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 2)
+    code, out = _parity(monkeypatch, capsys, man, "--only", "L2,L2b")
+    assert code != 0 and "RESULT: FAIL" in out and "NOT equivalent" in out, out
+
+
+PORT_LISTS = {
+    "start-value": ("module cnt(input clk, output reg q = 0, output reg [1:0] r = 2'd1); endmodule",
+                    "module cnt(clk, q, r); input clk; output q; output [1:0] r; reg q; reg [1:0] r; endmodule"),
+    "address-in-a-comment": ("// see http://x.y/*\nmodule cnt(input clk, output q); endmodule // */\n",
+                             "module cnt(input clk, output q); /* // */ endmodule"),
+    "names-like-directions": ("module cnt(input input_a, inout_b, output output_c); endmodule",
+                              "module cnt(input input_a, input inout_b, output output_c); endmodule"),
+    "a-direction-for-several": ("module cnt(input [3:0] a, b, output q); endmodule",
+                                "module cnt(input [3:0] a, input [3:0] b, output q); endmodule"),
+    "strings-and-attributes": ("module cnt((* keep = \"input z,\" *) input a, output q); endmodule",
+                               "module cnt(input a, output q); wire x = \"/*\"; endmodule"),
+}
+
+
+@pytest.mark.parametrize("name", PORT_LISTS)
+def test_ports_as_verilog_can_declare_them(name):
+    one, two = (iface_check.parse_verilog(text, "cnt")[0] for text in PORT_LISTS[name])
+    assert one == two and len(one) > 1
+    assert "input" in {p.direction for p in one.values()}, one
+
+
+def test_parameters_and_buffer_ports_are_read():
+    ports, params = iface_check.parse_verilog(
+        "module cnt #(parameter W = 8, D = (2), parameter [3:0] E = f(1, 2))(input a); endmodule", "cnt")
+    assert set(params) == {"W", "D", "E"} and set(ports) == {"a"}
+    ports, _ = iface_check.parse_vhdl(
+        "entity cnt is port(signal a: std_logic; q: buffer std_logic_vector(3 downto 0) := \"0--0\"); end;", "cnt")
+    assert (ports["a"].direction, ports["q"].direction, ports["q"].width) == ("in", "buffer", 4)

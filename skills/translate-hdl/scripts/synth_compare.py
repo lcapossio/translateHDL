@@ -14,6 +14,7 @@ divergence and documenting area parity. A delta beyond ``synth.tolerance_pct``
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -65,8 +66,9 @@ def _stats(root: Path, side: dict, params: dict, tmp: Path, tag: str) -> dict:
     # synth errored, refuse to report bogus stats.
     _, out = run_output([tool("yosys"), "-q", "-"], root,
                         input_text=scratch_script(script, root) + "\n")
-    if "ERROR" in out or not stats_path.exists():
-        tail = next((ln.strip() for ln in reversed(out.splitlines()) if "ERROR" in ln),
+    errors = [ln.strip() for ln in out.splitlines() if re.match(r"(?:\S+: )?ERROR: ", ln.strip())]
+    if errors or not stats_path.exists():
+        tail = next(reversed(errors),
                     "no stats produced")
         raise RuntimeError(f"yosys synth failed for {tag}: {tail}")
     data = json.loads(stats_path.read_text(encoding="utf-8"))

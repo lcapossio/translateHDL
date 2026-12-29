@@ -53,15 +53,15 @@ class Port:
 
 
 def _norm_dir(direction: str) -> str:
-    # Reconcile VHDL (in/out/inout) and Verilog (input/output/inout) vocab.
-    return {"in": "input", "out": "output"}.get(direction, direction)
+    # Reconcile VHDL (in/out/inout/buffer) and Verilog (input/output/inout) vocab.
+    return {"in": "input", "out": "output", "buffer": "output"}.get(direction, direction)
 
 
-def _strip_comments(text: str) -> str:
-    text = re.sub(r"//[^\n]*", "", text)
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    text = re.sub(r"--[^\n]*", "", text)        # VHDL line comments
-    return text
+def _strip_comments(text: str, line: str) -> str:
+    """Without comments; what a string holds is none, and nothing of it is kept.
+    `line`: how a comment up to the end of the line starts."""
+    return re.sub(rf'{line}[^\n]*|/\*.*?\*/|"(?:[^"\\\n]|\\.)*"',
+                  lambda m: '""' if m[0][0] == '"' else " ", text, flags=re.DOTALL)
 
 
 def _verilog_width(rng: str) -> int | None:
@@ -73,37 +73,82 @@ def _verilog_width(rng: str) -> int | None:
     return abs(hi - lo) + 1
 
 
+def _group(text: str) -> tuple[str, str]:
+    """What the parenthesis that `text` starts with holds, and what follows it."""
+    depth = 0
+    for i, c in enumerate(text):
+        depth += (c == "(") - (c == ")")
+        if depth == 0:
+            return text[1:i], text[i + 1:]
+    raise ValueError("a parenthesis is not closed")
+
+
+def _items(text: str) -> list[str]:
+    """A list, split at the commas that are in no bracket."""
+    out, depth = [""], 0
+    for c in text:
+        depth += (c in "([{") - (c in ")]}")
+        if c == "," and depth == 0:
+            out.append("")
+        else:
+            out[-1] += c
+    return [item.strip() for item in out if item.strip()]
+
+
+_VERILOG_PORT = re.compile(
+    r"(?:\b(input|output|inout)\b\s*)?((?:\b(?:wire|reg|logic|tri|integer|time|signed|unsigned)\b\s*)*)"
+    r"(\[[^\]]*\])?\s*(\\\S+|[A-Za-z_][\w$]*)\s*(?:=.*)?", re.DOTALL)
+
+
+def _verilog_ports(text: str) -> dict[str, Port]:
+    """The ports of a list of declarations; one without a direction is like that before it."""
+    ports: dict[str, Port] = {}
+    direction, width = "", None
+    for item in _items(text):
+        m = _VERILOG_PORT.fullmatch(item)
+        if not m:                       # such as a macro: Layer 2 sees what it stands for
+            continue
+        if m[1] or m[2] or m[3]:
+            direction = m[1] or direction
+            width = _verilog_width(m[3]) if m[3] else None if re.search("integer|time", m[2]) else 1
+        if direction:
+            ports[m[4]] = Port(m[4], direction, width)
+    return ports
+
+
 def parse_verilog(text: str, top: str) -> tuple[dict[str, Port], dict[str, str]]:
-    text = _strip_comments(text)
-    m = re.search(rf"\bmodule\s+{re.escape(top)}\b(.*?)\bendmodule\b", text, re.DOTALL)
+    text = re.sub(r"\(\*(?!\s*\)).*?\*\)", " ", _strip_comments(text, "//"), flags=re.DOTALL)
+    # Both arms of an `ifdef count, as only the front ends know what is defined.
+    text = re.sub(r"`(?:(?:ifn?def|elsif)\s+\w+|else\b|endif\b)", " ", text)
+    m = re.search(rf"\b(?:macro)?module\s+{re.escape(top)}(?![\w$])(.*?)\bendmodule\b", text, re.DOTALL)
     if not m:
         raise ValueError(f"verilog module '{top}' not found")
-    body = m.group(1)
-    # Function/task arguments are declared with input/output too; drop those
-    # bodies so they are not mistaken for module ports.
-    body = re.sub(r"\b(function|task)\b.*?\bend\1\b", "", body, flags=re.DOTALL)
+    body = m.group(1).lstrip()
 
     params: dict[str, str] = {}
-    pm = re.search(r"#\s*\((.*?)\)\s*\(", body, re.DOTALL)
-    if pm:
-        for pmatch in re.finditer(r"parameter\b[^,;=]*?(\w+)\s*=\s*([^,)\n]+)", pm.group(1)):
-            params[pmatch.group(1)] = pmatch.group(2).strip()
-
+    if body.startswith("#"):
+        head, body = _group(body[1:].lstrip())
+        for item in _items(head):
+            name, given, value = item.partition("=")
+            if given and not re.match(r"localparam\b", name):
+                params[re.findall(r"[\w$]+", name)[-1]] = value.strip()
+        body = body.lstrip()
+    head = ""
+    if body.startswith("("):
+        head, body = _group(body)
+    if re.match(r"\s*(?:input|output|inout)\b", head):
+        return _verilog_ports(head), params
+    # Function/task arguments are declared with input/output too; drop those
+    # bodies so they are not mistaken for module ports.
+    body = re.sub(r"\b(function|task)\b.*?\bend\1\b", ";", body, flags=re.DOTALL)
     ports: dict[str, Port] = {}
-    for d in re.finditer(
-        r"\b(input|output|inout)\b\s*(?:wire|reg|logic)?\s*(signed)?\s*(\[[^\]]*\])?\s*([\w\s,]+?)\s*(?=;|,|\)|input|output|inout|$)",
-        body,
-    ):
-        direction, _signed, rng, names = d.group(1), d.group(2), d.group(3) or "", d.group(4)
-        width = _verilog_width(rng) if rng else 1
-        for name in (n.strip() for n in names.split(",")):
-            if name and re.fullmatch(r"\w+", name):
-                ports[name] = Port(name, direction, width)
+    for d in re.finditer(r"\b(?:input|output|inout)\b[^;]*", body):
+        ports |= _verilog_ports(d[0])
     return ports, params
 
 
 def parse_vhdl(text: str, top: str) -> tuple[dict[str, Port], dict[str, str]]:
-    text = _strip_comments(text)
+    text = _strip_comments(text, "--")
     m = re.search(rf"\bentity\s+{re.escape(top)}\s+is\b(.*?)\bend\b", text, re.DOTALL | re.IGNORECASE)
     if not m:
         raise ValueError(f"vhdl entity '{top}' not found")
@@ -122,10 +167,12 @@ def parse_vhdl(text: str, top: str) -> tuple[dict[str, Port], dict[str, str]]:
     if pm:
         depth_text = pm.group(1)
         for decl in re.split(r";", depth_text):
-            dmatch = re.match(r"\s*([\w\s,]+?)\s*:\s*(in|out|inout)\b\s*(.*)", decl, re.DOTALL | re.IGNORECASE)
+            dmatch = re.match(r"\s*(?:signal\s+)?([\w\s,]+?)\s*:\s*(?:(in|out|inout|buffer)\b)?\s*([^:]*)",
+                              decl, re.DOTALL | re.IGNORECASE)
             if not dmatch:
                 continue
-            names, direction, typ = dmatch.group(1), dmatch.group(2).lower(), dmatch.group(3).strip()
+            names, typ = dmatch.group(1), dmatch.group(3).strip()
+            direction = (dmatch.group(2) or "in").lower()
             width = None
             wm = re.search(r"\(\s*(\d+)\s+downto\s+(\d+)\s*\)", typ, re.IGNORECASE)
             if wm:

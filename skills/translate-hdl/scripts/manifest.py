@@ -31,6 +31,7 @@ from _common import (
     manifest_root,
     resolve_include_dirs,
     resolve_sources,
+    unproven_params,
 )
 
 REQUIRED_SIDE_KEYS = {"language", "top", "sources"}
@@ -114,6 +115,9 @@ def validate(man: dict, root: Path) -> list[tuple[str, str, str]]:
                 issues.append((tag, PASS, str(p.name)))
             else:
                 issues.append((tag, FAIL, f"file not found: {p}"))
+    issues += [(f"simulation.{sect}.{side}", FAIL, why) for sect in ("trace", "waveform")
+               for side in ("golden", "candidate")
+               if (why := _simulates_other(man, root, sect, side))]
     # A simulation side's include_dirs (its own, or the top-level side's it
     # inherits) is checked like a top-level one: L3 reads it the same way.
     for sect in ("trace", "waveform"):
@@ -127,8 +131,30 @@ def validate(man: dict, root: Path) -> list[tuple[str, str, str]]:
             formal_configs(mod, man)
         except ValueError as exc:
             issues.append(("formal.modules", FAIL, str(exc)))
+            break
+    else:
+        if why := unproven_params(man):
+            issues.append(("formal.modules", FAIL, why))
     issues += validate_properties(man, root)
     return issues
+
+
+def _simulates_other(man: dict, root: Path, sect: str, side: str) -> str:
+    """Why this simulation says nothing about its side; "" if it does. With the sources
+    of the golden on both sides, it would compare the golden with itself."""
+    spec = ((man.get("simulation") or {}).get(sect) or {}).get(side)
+    if not isinstance(spec, dict) or not isinstance(spec.get("sources"), list):
+        return ""
+    other = "candidate" if side == "golden" else "golden"
+
+    def files(section: dict | None) -> set[Path]:
+        return {(root / str(s)).resolve() for s in (section or {}).get("sources") or ()}
+
+    own, theirs = files(man.get(side)), files(man.get(other))
+    if not own or files(spec) & (own - theirs or own):
+        return ""
+    return (f"has none of the {side}'s own `sources`"
+            + (f", but some of the {other}'s" if files(spec) & theirs else ""))
 
 
 def _check_include_dirs(spec: dict, root: Path, side: str) -> tuple[str, str, str]:
