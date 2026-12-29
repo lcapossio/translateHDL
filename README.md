@@ -66,7 +66,7 @@ it isn't required to run it.
   (`sat -tempinduct`) or bounded. Says what SEC cannot: *which* side broke the
   contract. A contract result, deliberately kept out of the equivalence verdict.
 - **Honest verdicts**: PASS (full unbounded proof) / FAIL / **BOUNDED**
-  (bounded-equivalent, proof limitation) / INCOMPLETE (tool missing) / **N/A**
+  (bounded-equivalent, proof limitation) / INCOMPLETE (a layer SKIPped) / **N/A**
   (an optional layer nothing was configured for — never counted as evidence).
   Decided by parsing tool *output*, not exit codes.
 - **Record-port support** via a golden-side wrapper (proven on spwlink).
@@ -105,8 +105,8 @@ cd skills/translate-hdl                   # the self-contained skill bundle
 python scripts/parity.py path/to/parity.yml --strict
 ```
 
-Verdict exit codes: `0` PASS · `1` FAIL (divergence) · `77` BOUNDED
-(bounded-equivalent, not fully proven) or INCOMPLETE (a tool was missing).
+Verdict exit codes: `0` PASS · `1` FAIL (divergence) or ERROR (could not run) · `77` BOUNDED
+(bounded-equivalent, not fully proven) or INCOMPLETE (a layer SKIPped).
 
 ## The parity ladder
 
@@ -122,7 +122,9 @@ Verdict exit codes: `0` PASS · `1` FAIL (divergence) · `77` BOUNDED
 
 **Certainty:** L2 PASS means *formally proven equivalent* — a closed
 `equiv_induct` proof, plus its base case checked from the declared initial
-values, is unbounded, not a sample. **L2 BOUNDED** means induction
+values, is unbounded, not a sample. The proof reads netlists, so L2 also simulates each
+side next to its netlist with random inputs (that part is a sample) and SKIPs if they
+differ. **L2 BOUNDED** means induction
 didn't close but no counterexample was found within `bounded_depth` solver steps
 (two per clock edge under the default `clk2fflogic` clock model, which also
 makes L2 catch registers placed on the wrong clock or edge)

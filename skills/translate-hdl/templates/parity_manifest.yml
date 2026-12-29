@@ -54,7 +54,8 @@ formal:
                              #   clock assignment is NOT checked (verdicts say so).
   induct_depth: 20           # equiv_induct -seq depth (solver steps)
   bounded_depth: 0           # >0: if induction can't close, run an N-step miter
-                             #     check -> BOUNDED (proof limitation) vs FAIL (real bug)
+                             #     check -> BOUNDED (proof limitation) vs FAIL (real bug).
+                             # 0: a short search only -> SKIP, or FAIL if it finds a bug
   modules:
     - name: mymod
       # Prove every configuration that is actually used (same params both sides;
@@ -126,7 +127,7 @@ formal:
 #         # - {WIDTH: 16}
 
 # ---- Layer 3: simulation parity (covers what formal can't) -------------------
-simulation:
+simulation:                  # each side must list its own design, not that of the other
   trace:                     # 3a: exact match of marker lines from matched benches
     marker: "TRACE "
     # OPTION A (default, native): mirrored VHDL+Verilog benches. Need both
@@ -180,6 +181,7 @@ simulation:
 # Counts the flattened `top` after `proc; flatten; memory; opt -full`. GHDL
 # lowers `case` to a one-hot decode, so FSM-heavy modules can sit 20-40% above
 # the Verilog in cells with identical flops; widen tolerance_pct and say why.
+# Beyond the tolerance L4 FAILs: a difference in size, which says nothing about behaviour.
 synth:
   enabled: true
   tolerance_pct: 5.0

@@ -51,7 +51,8 @@ Interfaces below the top are fine.
   builds include it; other builds load it as a plugin. Without it these layers
   SKIP. Yosys' own `read_verilog -sv` is not used: it rejects a package import
   in a module header, among others.
-- slang is part of what the proof trusts. Say so in the report.
+- The proof is about the netlist slang builds. L2 simulates the source next to it (a
+  sample, see [proof_discipline.md](proof_discipline.md)). Name slang in the report.
 - `unique` and `priority` are compared as they simulate: an uncovered value holds
   the register, the first matching arm wins. The harness removes the "don't care"
   marks slang derives from them. A translation that relies on such a don't-care
@@ -110,6 +111,7 @@ version SKIPs every SystemVerilog design. 0.72 is fine.
 | a recursive function without `automatic` | `function automatic` |
 | `ref` arguments, and `inout` ones on the slang in 0.72 | `input` and `output` arguments, or the return value |
 | an assignment to `{<<n{...}}` with n above 1 | one assignment per slice |
+| an assignment to `{>>{...}}` or `{<<{...}}` from a value of another width, or one the harness cannot tell | a value of the same width, or a plain `{p, q} = ...` |
 | a module with ports but no contents | its real source, or a model of it |
 | `fork` in an `initial` block | `begin ... end`, or a declaration initialiser |
 | `@(...)`, `wait` or `#` inside a statement or `initial` | a counter or extra registers |
@@ -136,7 +138,7 @@ both edges or, on 0.72, one with both an asynchronous set and reset. Code it fin
 wrong FAILs.
 A combinational loop FAILs L1 and SKIPs L2.
 A static variable inside a function called in an `assign` that keeps its value between
-calls is x in the netlist, so no translation can be proven: it FAILs or is BOUNDED,
+calls is x in the netlist, so no translation can be proven: it SKIPs, FAILs or is BOUNDED,
 which then says nothing.
 Code between `// synopsys translate_off` and `translate_on` is not compared.
 To support another construct, add it to `sv_ast.py` with a test that proves a

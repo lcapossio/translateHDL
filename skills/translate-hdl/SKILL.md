@@ -63,15 +63,20 @@ delayed clocks are compared only in simple forms known to be safe. Else L2 SKIPs
 Yosys with `rename -unescape` (0.63 tested); without it L2 SKIPs. SystemVerilog
 needs a newer one (0.72 tested): 0.63 misreads some of it, so it SKIPs.
 
+**Netlist check.** L2 also simulates each side next to the netlist that the proof reads, with
+random inputs, and SKIPs if they differ. That is a sample, not a proof. If a side
+could not be simulated (no Icarus or GHDL, for example), the verdict says "was not simulated
+next to its source": quote that.
+
 ## Verdicts
 
 | Verdict | Exit | Meaning |
 | --- | --- | --- |
 | **PASS** | 0 | every executed layer agrees. A *closed* `equiv_induct` plus its base case (checked from the initial values) is **unbounded** — holds for all time. |
 | **BOUNDED** | 77 | induction did not close, but no counterexample within `formal.bounded_depth` solver steps (2 steps per clock edge under the default `clk2fflogic` clock model). Strong evidence, **not a full proof**. |
-| **FAIL** | 1 | a real divergence, with a concrete counterexample (cycle + input vectors). |
+| **FAIL** | 1 | a real divergence: L2 has a counterexample (cycle + input vectors), or the ports, a trace or a waveform differ. If only L4 fails, the size differs, which says nothing about behaviour. |
 | **ERROR** | 1 | a layer could not run (a crash, a wrong manifest, a bench that stops with an error). Says nothing about equivalence. |
-| **INCOMPLETE** | 77 | a layer SKIPped (missing tool), or no layer that compares behaviour (L2, L3a, L3b) ran. Never a false PASS. |
+| **INCOMPLETE** | 77 | a layer SKIPped (a missing tool, a design it cannot judge, a proof that did not close without `formal.bounded_depth`), or no layer that compares behaviour (L2, L3a, L3b) ran. Never a false PASS. |
 | **N/A** | — | an *optional* layer had nothing configured. Carries no evidence, so it can never produce a PASS on its own. |
 
 `--strict` turns BOUNDED and SKIP into FAIL, and so does a `formal` section that proves

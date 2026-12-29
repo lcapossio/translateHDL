@@ -75,7 +75,8 @@ divergence into a silent one. Identify and match across sides:
   as in simulation: `integer range 3 to 12` at 3, `integer range 7 downto 0` at 7,
   `integer` at -2**31, `positive` at 1. L2 and L2b write that value into a copy of
   the source (the log lists the names) or SKIP. The translation needs the same start
-  value: without one it starts at 0, which FAILs, or is BOUNDED if no output shows it.
+  value: without one it starts at 0, which FAILs, or if no output shows it is BOUNDED (a SKIP
+  without `formal.bounded_depth`).
 - **Ports**: both sides must have the same port names (after unescaping, one
   to one) with the same directions, or L2 FAILs before proving anything.
   `inout` ports are not modelled (equiv_make leaves their external drive
@@ -104,8 +105,22 @@ divergence into a silent one. Identify and match across sides:
   assumed equal once it is paired by name; both sides are `rename -unescape`d
   so generate-scoped names (`gen.mem` vs GHDL's `gen_mem`) line up. State that
   still does not pair starts from independent values on each side.
-- **Front ends**: the proof compares what the readers elaborated, so
-  `ghdl --synth` (VHDL) and slang (SystemVerilog) are trusted. Name the ones used.
+- **Front ends**: the proof compares the netlists that Yosys (Verilog), `ghdl --synth` (VHDL)
+  and slang (SystemVerilog) build, and each of them builds some legal code wrong. Two wrong
+  netlists can agree, or two right designs can seem to differ. So L2 simulates each side next
+  to its own netlist, with the same random inputs, and SKIPs if they differ ("does not do what
+  its source does"), whatever the proof would say. Then rewrite the named logic, on a copy
+  for the golden. Limits of that check:
+  - It is a sample of a few hundred steps, not a proof: a difference that needs a rare input can
+    stay hidden. Name the front ends used in the report.
+  - A side that the simulator cannot run is not checked, and the verdict says so: "was not
+    simulated next to its source", with the reason. Quote it. Usual reasons are a missing
+    simulator, code that Icarus cannot compile, and a VHDL port of a type of its own.
+  - Outputs that are x are not compared, nor is what happens at time 0.
+  - L2b has no such check.
+  Known cases: a negative VHDL constant next to a signed vector of more than 32 bits, signed
+  `rem` and `mod`, a rotation by more than the length, and a Verilog literal without a size
+  whose bit 31 is set (`32'h80000000` is fine) in an expression of more than 32 bits.
   A SystemVerilog `unique`/`priority` is compared as it simulates, never as a
   don't-care. A construct slang is not known to represent SKIPs.
 - A Verilog latch read in the block that holds it
@@ -219,7 +234,9 @@ unreachable or don't-care space. **Record it, don't hide it.**
 
 - **Formal SEC** covers synthesizable RTL with mappable state. Timer- or
   counter-gated FSMs and differing state encodings may not close under
-  `equiv_induct`; set `formal.bounded_depth` to triage BOUNDED vs a real bug.
+  `equiv_induct`. Without a counterexample that is a SKIP, neither proven nor refuted; set
+  `formal.bounded_depth` for a BOUNDED result.
+- **L4** compares sizes. A FAIL there says nothing about behaviour.
 - **Record-flattened interfaces** need a wrapper — see
   [interface_contract.md](interface_contract.md).
 - **`eqy` engine** is disabled: every proof SKIPs until it is verified.
@@ -267,7 +284,8 @@ encodings.
 
 Properties attach through a harness module wrapping the unmodified DUT, named
 by `<side>_top`. Cross-language use means **two** harnesses, and nothing proves
-they state the same contract — review them side by side.
+they state the same contract — review them side by side. The `params` of a side reach its
+harness, but not the design inside unless the harness passes them on.
 
 Its real hazard is proving *nothing* and reporting success: an unread property
 file, PSL outside the supported subset, a `<side>_top` with no properties under
