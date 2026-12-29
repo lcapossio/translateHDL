@@ -46,7 +46,8 @@ divergence into a silent one. Identify and match across sides:
   over a wire from inputs and one register bit), from registers on one clock edge, or is the
   clock, plain or safely gated. What the latch holds may not change before that enable closes
   it. So all registers of the enable, and of a reset of the latch, are set the same way: all
-  with `<=` and the same `#` delay, or in one block with `=`. An asynchronous reset of theirs
+  with `<=` and the same `#` delay (a delay with a name in it, `#D`, only counts as the same
+  within one instance), or in one block with `=`. An asynchronous reset of theirs
   comes from an input, or from a chain of registers that the clock can only release. Else
   L2 SKIPs.
 - **Clocks that arrive late**: every VHDL signal assignment on the way of a clock

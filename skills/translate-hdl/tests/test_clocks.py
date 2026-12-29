@@ -9,7 +9,7 @@ import formal_equiv
 import pytest
 import races
 from _common import BOUNDED, FAIL, PASS, SKIP, have
-from test_parity import _sv_manifest, needs_slang
+from test_parity import SOUND_SLANG, _sv_manifest, needs_slang
 
 needs_yosys = pytest.mark.skipif(not have("yosys"), reason="needs yosys")
 
@@ -578,12 +578,14 @@ def test_delay_in_another_instance_counts(tmp_path):
 @pytest.mark.parametrize("name", RACES)
 def test_race_that_no_random_run_meets_is_refused(tmp_path, name):
     clock, body, why, ordinary = RACES[name]
+    # Yosys 0.63 builds this one so that an older rule refuses it first.
+    other = LATCH if name == "enable-and-reset-of-a-divided-clock" and not SOUND_SLANG else ""
     for folder, logic, want in (("race", body, SKIP), ("ordinary", ordinary, PASS)):
         text = RARE % (clock, logic)
         work = tmp_path / folder
         work.mkdir()
         res = formal_equiv.prove(_sv_manifest(work, ("g.v", text), ("c.v", text)))
-        assert res.status == want and (want == PASS or why in str(res.items) or LATCH in str(res.items)), (folder, res.items)
+        assert res.status == want and (want == PASS or why in str(res.items) or other and other in str(res.items)), (folder, res.items)
 
 
 SET_BELOW = """module at_once(input c, d, output reg o); initial o = 0; always @(posedge c) o = d; endmodule
