@@ -1828,8 +1828,9 @@ def test_verilog_logic_shared_with_a_latch_keeps_its_constants(tmp_path, name):
     for man in (_sv_manifest(tmp_path, ("g.v", golden), ("c.v", wrong)),
                 _sv_manifest(tmp_path, ("g.v", wrong), ("c.v", golden))):
         res = formal_equiv.prove(man)
-        assert res.status == SKIP, res.items
-        assert "a latch whose multiplexers something else reads" in res.items[0][2]
+        # Yosys 0.63 makes no reset of them, and so sees that the two differ.
+        assert res.status in (SKIP, FAIL), res.items
+        assert res.status == FAIL or "a latch whose multiplexers something else reads" in res.items[0][2]
 
 
 @pytest.mark.skipif(not have("yosys"), reason="needs yosys")
