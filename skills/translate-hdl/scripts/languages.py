@@ -614,6 +614,9 @@ def _yosys_incdirs(root: Path, include_dirs: list[str] | None) -> str:
     return out
 
 
+SIM_TIMEOUT = 3600      # seconds for a testbench: one without a `$finish` never ends
+
+
 class Verilog(Language):
     name = "verilog"
     default_std = "2001"
@@ -634,7 +637,8 @@ class Verilog(Language):
         with tempfile.TemporaryDirectory(prefix=".sim_", dir=root) as tmp:
             out = Path(tmp) / "bench.vvp"
             self._compile(root, top, sources, out, include_dirs, std or self.default_std)
-            return run_capture([tool("vvp"), str(out), *(plusargs or [])], root)
+            # -n: `$stop` would wait for a command.
+            return run_capture([tool("vvp"), "-n", str(out), *(plusargs or [])], root, timeout=SIM_TIMEOUT)
 
     def simulate_vcd(self, root, top, sources, vcd, *, std=None, include_dirs=None) -> str:
         # The bench must honour +WAVE=<path>. Give the receiving reg room
@@ -1162,7 +1166,7 @@ class Vhdl(Language):
             run([tool("ghdl"), "-e", *options, "-o", str(program), top], root)
             # A GHDL that compiles makes a program, the others run the library.
             start = [str(program)] if program.exists() else [tool("ghdl"), "-r", *options, top]
-            return run_capture([*start, "--assert-level=error", *args], root)
+            return run_capture([*start, "--assert-level=error", *args], root, timeout=SIM_TIMEOUT)
 
     def simulate(self, root, top, sources, *, std="08", plusargs=None,
                  include_dirs=None) -> str:

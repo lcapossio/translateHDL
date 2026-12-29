@@ -47,6 +47,7 @@ from _common import (
     LayerResult,
     ToolMissing,
     load_manifest,
+    manifest_root,
 )
 
 # Tags whose result is a CONTRACT claim about one side, not an equivalence
@@ -116,9 +117,17 @@ def _arguments() -> argparse.Namespace:
         man = load_manifest(args.manifest)
     except (OSError, ValueError, yaml.YAMLError) as exc:
         parser.error(f"cannot read the manifest {args.manifest}: {exc}")
-    # A misspelt key does nothing, which only the manifest layer would say.
-    if args.only and "MAN" not in args.only and (wrong := manifest_mod.unknown_keys(man)):
-        parser.error("; ".join(f"{where}: {what}" for where, _, what in wrong))
+    # A misspelt key does nothing, which only the manifest layer would say. Nor would
+    # another layer say that it compares something else than the two sides.
+    if args.only:
+        root = manifest_root(args.manifest)
+        wrong = manifest_mod.misleading(man, root, args.only)
+        if "MAN" in args.only:          # the rest is for that layer to say
+            wrong = [w for w in wrong if w not in manifest_mod.misleading(man, root)]
+        else:
+            wrong = manifest_mod.unknown_keys(man) or wrong
+        if wrong:
+            parser.error("; ".join(f"{where}: {what}" for where, _, what in wrong))
     return args
 
 

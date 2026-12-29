@@ -917,6 +917,8 @@ ASSERTS = {
     "word-out-of-range": (
         "reg [3:0] mem [0:4]; integer i; initial for (i = 0; i < 5; i = i + 1) mem[i] = 0;\n"
         "assign y = mem[a]; always @* assert (y == 0);", FAIL),
+    "assumed": ("assign y = a; always @* assume (a == b); always @* assert (y == b);", PASS),
+    "undriven": ("wire u; assign y = u; always @* assert ((a & b) <= a);", SKIP),
     "misleading-name": ("wire ERROR = a[0]; assign y = ERROR; always @* assert (y[0] == ERROR);", PASS),
     "display": ("assign y = a; always @(posedge clk) $display(\"FAIL! ERROR\");\n"
                 "always @* assert (y == a);", PASS),

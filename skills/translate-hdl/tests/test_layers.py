@@ -20,12 +20,15 @@ import languages
 import lint
 import manifest as manifest_mod
 import parity
+import properties
 import pytest
 import synth_compare
 import yaml
 from _common import (
+    BOUNDED,
     COULD_NOT_RUN,
     FAIL,
+    N_A,
     PASS,
     SKIP,
     LayerResult,
@@ -344,6 +347,12 @@ def test_waveform_of_an_event(tmp_path):
 
 
 @needs_icarus
+def test_waveform_of_an_event_and_a_level_are_not_compared(tmp_path):
+    event, level = BENCH % ("event e;", "initial begin #20 -> e; #20 $finish; end"), BENCH % ("reg e = 0;", "initial #40 $finish;")
+    assert _waves(tmp_path, event, level, {"e": ("tb.e", "tb.e")})[0]["e"] == SKIP
+
+
+@needs_icarus
 def test_waveform_that_compares_nothing_is_no_pass(tmp_path):
     bench = BENCH % ("reg e = 0;", "initial begin #%d e = 1; #50 $finish; end")
     for window in ({"start_ps": 5, "end_ps": 5}, {"end_ps": 0}):
@@ -377,6 +386,29 @@ def test_cocotb_run_without_a_test_is_no_success(tmp_path, results):
         path.write_text(results, encoding="utf-8")
     with pytest.raises((OSError, ValueError)):
         _cocotb_run._has_failures(path)
+
+
+@pytest.mark.parametrize(("inside", "code"), (("", 0), ("<failure/>", 1), ("<error/>", 1)))
+def test_cocotb_test_that_fails_fails_the_run(tmp_path, monkeypatch, inside, code):
+    """Also where the runner itself reports success."""
+    class Runner:
+        def build(self, **_):
+            pass
+
+        def test(self, build_dir, **_):
+            Path(build_dir, "results.xml").write_text(
+                f"<testsuites><testsuite><testcase/><testcase>{inside}</testcase></testsuite></testsuites>",
+                encoding="utf-8")
+
+    runner = types.ModuleType("cocotb_tools.runner")
+    runner.get_runner = lambda _: Runner()
+    monkeypatch.setitem(sys.modules, "cocotb_tools", types.ModuleType("cocotb_tools"))
+    monkeypatch.setitem(sys.modules, "cocotb_tools.runner", runner)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(_cocotb_run.shutil, "which", lambda name: name)
+    (tmp_path / "bench.py").write_text("", encoding="utf-8")
+    assert _cocotb_run.main(["--sim", "icarus", "--lang", "verilog", "--top", "m", "--bench", str(tmp_path / "bench.py"),
+                             "--build-dir", str(tmp_path / "build"), "--sources", "m.v"]) == code
 
 
 @needs_icarus
@@ -703,3 +735,414 @@ def test_parameters_and_buffer_ports_are_read():
     ports, _ = iface_check.parse_vhdl(
         "entity cnt is port(signal a: std_logic; q: buffer std_logic_vector(3 downto 0) := \"0--0\"); end;", "cnt")
     assert (ports["a"].direction, ports["q"].direction, ports["q"].width) == ("in", "buffer", 4)
+
+
+# --- what the manifest layer says of other layers' verdicts ---------------------
+def _changed(work: Path, change, golden=ADD_VERILOG % 1, candidate=ADD_VERILOG % 1, **sections) -> str:
+    """A manifest that `change` has edited."""
+    path = Path(_manifest(work, golden, candidate, **sections))
+    data = load_manifest(path)
+    change(data)
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    return str(path)
+
+
+def _refused_without_man(monkeypatch, man: str, only: str) -> bool:
+    monkeypatch.setattr(sys, "argv", ["parity.py", man, "--only", only])
+    try:
+        parity._arguments()
+    except SystemExit as exc:
+        assert exc.code == 2
+        return True
+    return False
+
+
+def test_design_compared_with_itself_is_refused(tmp_path, monkeypatch):
+    def same(data):
+        data["candidate"] = dict(data["golden"], sources=["./golden.v"])
+
+    def same_with(**more):
+        def change(data):
+            same(data)
+            data["candidate"].update(more)
+        return change
+
+    def two_modules(data):
+        same(data)
+        data["formal"]["modules"] = [{"name": "cnt", "candidate_top": "other"}]
+
+    def two_configs(data):
+        same(data)
+        data["formal"]["modules"] = [{"name": "cnt", "configs": [{"golden": {"W": 4}, "candidate": {"W": 5}}]}]
+
+    for change, ok in ((lambda _: None, True), (same, False), (same_with(top="other"), True),
+                       (same_with(params={"W": 5}), True), (two_modules, True), (two_configs, True)):
+        man = _changed(tmp_path, change)
+        res = manifest_mod.run(man)
+        assert ("compared with itself" not in str(res.items)) == ok, res.items
+        assert ok or (res.status == FAIL and _refused_without_man(monkeypatch, man, "L2")), res.items
+
+
+def test_entity_in_two_files_is_refused(tmp_path, monkeypatch):
+    """The last one is used, which may be the golden's."""
+    one, two = ADD_VHDL % 1, ADD_VHDL % 2
+    (tmp_path / "again.vhd").write_text(one.replace("entity cnt", "ENTITY Cnt"), encoding="utf-8")
+    (tmp_path / "uses.vhd").write_text("-- entity cnt is\nentity x is end; architecture a of x is begin\n"
+                                       "u: entity work.cnt port map(clk, a, q); end;", encoding="utf-8")
+    for more, ok in (("uses.vhd", True), ("again.vhd", False)):
+        man = _changed(tmp_path, lambda data, more=more: data["candidate"]["sources"].append(more), candidate=two)
+        res = manifest_mod.run(man)
+        assert (res.status == PASS) == ok and ("twice" in str(res.items)) != ok, res.items
+        assert _refused_without_man(monkeypatch, man, "L2") != ok
+
+
+def _traced(*benches: str) -> dict:
+    return {"trace": {side: {"language": "verilog", "top": "tb", "sources": [*benches, f"{side}.v"]}
+                      for side in ("golden", "candidate")}}
+
+
+def test_simulation_with_a_file_of_the_other_side_is_refused(tmp_path, monkeypatch):
+    """Also where it has one of its own."""
+    (tmp_path / "tb.v").write_text(TB_VERILOG, encoding="utf-8")
+    (tmp_path / "defs.v").write_text("`define X 1\n", encoding="utf-8")
+    for shared, foreign, ok in ((False, "golden.v", False), (False, "candidate.v", True), (True, "candidate.v", True)):
+        def change(data, shared=shared, foreign=foreign):
+            data["candidate"]["sources"].append("defs.v")
+            if shared:                  # a file of both sides
+                data["golden"]["sources"].append("defs.v")
+            data["simulation"]["trace"]["candidate"]["sources"] = ["tb.v", "defs.v", foreign]
+        man = _changed(tmp_path, change, simulation=_traced("tb.v"))
+        res = manifest_mod.run(man)
+        assert (res.status == PASS) == ok and ("only in the `sources` of the golden" in str(res.items)) != ok, res.items
+        assert _refused_without_man(monkeypatch, man, "L3a") != ok
+
+
+def test_parameters_that_no_simulation_sets_are_refused(tmp_path, monkeypatch):
+    """The sides differ for W = 8, and a bench that does not say so simulates W = 4."""
+    (tmp_path / "tb.v").write_text("// W\n" + TB_VERILOG, encoding="utf-8")
+    (tmp_path / "tb8.v").write_text(TB_VERILOG.replace("cnt u", "cnt #(.W(8)) u"), encoding="utf-8")
+
+    def params(proven):
+        def change(data):
+            for side in ("golden", "candidate"):
+                data[side]["params"] = {"W": 8}
+            if not proven:
+                del data["formal"]
+        return change
+
+    other = ADD_VERILOG % "(W == 8 ? 2 : 1)"
+    for bench, proven, ok in (("tb.v", False, False), ("tb8.v", False, True), ("tb.v", True, True)):
+        man = _changed(tmp_path, params(proven), candidate=other, simulation=_traced(bench))
+        res = manifest_mod.run(man)
+        assert (res.status == PASS) == ok and ("does not set the `params`" in str(res.items)) != ok, res.items
+        # With the proof left out, the simulation stands alone.
+        for only in ("L3a", "MAN,L3a"):
+            refused = not ok and only == "L3a" or proven
+            assert _refused_without_man(monkeypatch, man, only) == refused, (bench, proven, only)
+        assert not (proven and _refused_without_man(monkeypatch, man, "L2,L3a"))
+
+
+def test_manifest_without_what_it_needs_fails(tmp_path):
+    def drop(*keys):
+        def change(data):
+            for key in keys[:-1]:
+                data = data[key]
+            del data[keys[-1]]
+        return change
+
+    def put(section, **more):
+        return lambda data: data[section].update(more)
+
+    for change, what in ((drop("candidate"), "missing required top-level section"),
+                         (drop("golden", "top"), "missing keys: ['top']"),
+                         (put("golden", language="verilog95"), "unknown language 'verilog95'"),
+                         (put("golden", sources=["no.v"]), "no.v")):
+        res = manifest_mod.run(_changed(tmp_path, change))
+        assert res.status == FAIL and what in str(res.items), res.items
+    res = manifest_mod.run(_manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 1,
+                                     simulation={"trace": {**_traced()["trace"], "cocotb_bench": "no.py"}}))
+    assert res.status == FAIL and "no.py" in str(res.items), res.items
+    for wrong in ({"modules": [{"nam": "x"}]}, {"depth": 0, "modules": [{"name": "cnt"}]}):
+        res = manifest_mod.run(_manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 1,
+                                         properties={"single_clock": True, "expect_asserts": 1, **wrong}))
+        assert res.status == FAIL, res.items
+
+
+def test_keys_that_no_layer_reads_are_found_at_any_depth(tmp_path):
+    def put(value):
+        return lambda data: data["formal"].update(value)
+
+    module = {"name": "cnt"}
+    for change, unknown in ((put({"modules": [{**module, "param_set": []}]}), "param_set"),
+                            (put({"modules": [module, {**module, "x-more": 1}]}), "x-more"),
+                            (put({"modules": [module], "x-more": 1}), "x-more"),
+                            (lambda data: data.update({"x-more": 1}), None)):
+        res = manifest_mod.run(_changed(tmp_path, change))
+        assert (f"unknown key '{unknown}'" in str(res.items)) == bool(unknown), res.items
+        assert res.status == (FAIL if unknown else PASS), res.items
+    res = manifest_mod.run(_manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 1,
+                                     properties={"single_clock": True, "expect_assert": 1, "modules": []}))
+    assert res.status == FAIL and "unknown key 'expect_assert'" in str(res.items), res.items
+    res = manifest_mod.run(_manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 1,
+                                     simulation={"testbenches": [{"name": "tb"}, {"nam": "tb"}]}))
+    assert res.status == FAIL and "unknown key 'nam'" in str(res.items), res.items
+
+
+def test_params_that_a_proof_replaces_are_refused(tmp_path):
+    """The proof is of a submodule, and W has another value there."""
+    for value, ok in ((8, True), (5, False)):
+        def change(data, value=value):
+            for side in ("golden", "candidate"):
+                data[side]["params"] = {"W": 8}
+            data["formal"]["modules"] = [{"name": "sub", "param_sets": [{"W": value}]}]
+        res = manifest_mod.run(_changed(tmp_path, change))
+        assert (res.status == PASS) == ok and ("no proof has the `params`" in str(res.items)) != ok, res.items
+
+
+def test_marker_of_a_bench_must_be_on_both_sides(tmp_path):
+    (tmp_path / "one.v").write_text("// Test 1\n// Test 2\n", encoding="utf-8")
+    (tmp_path / "two.v").write_text("// Test 1\n", encoding="utf-8")
+    for marker, want in (("Test 1", PASS), ("Test 2", FAIL)):
+        bench = {"name": "tb", "class": "stimulus-isomorphic", "stimulus": [marker],
+                 "golden": {"sources": ["one.v"]}, "candidate": {"sources": ["two.v"]}}
+        res = manifest_mod.run(_manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 1,
+                                         simulation={"testbenches": [bench]}))
+        assert res.status == want and (want == PASS or "missing in" in str(res.items)), res.items
+
+
+# --- ports ----------------------------------------------------------------------
+def _l0(work, golden: str, candidate: str, **sections) -> LayerResult:
+    return iface_check.check(_manifest(work, golden, candidate, **sections))
+
+
+VHDL_PORTS = ("library ieee; use ieee.std_logic_1164.all; use work.p.all;\nentity cnt is port(%s); end;\n"
+              "architecture r of cnt is begin end;\n")
+
+
+def test_ports_that_differ_fail(tmp_path):
+    one = "module cnt(input clk, input [3:0] a, output q); endmodule"
+    for two, item in (("input clk, output [3:0] a, output q", ("a", "direction")),
+                      ("input clk, input [4:0] a, output q", ("a", "width 4 vs 5")),
+                      ("input clk, output q", ("a", "missing in candidate")),
+                      ("input clk, input [3:0] a, output q, output r", ("r", "missing in golden")),
+                      ("input clk, input [0:3] a, output q", None)):
+        res = _l0(tmp_path, one, f"module cnt({two}); endmodule")
+        assert [(n, item[1] in d) for n, s, d in res.items if s == FAIL] == ([(item[0], True)] if item else []), res.items
+        assert res.status == (FAIL if item else PASS), res.items
+
+
+def test_what_only_looks_like_a_port_or_a_parameter_is_left_out(tmp_path):
+    plain = "module cnt #(parameter W = 4) (input a, output q); endmodule"
+    for text, want in (
+        ("module cnt #(parameter W = 4, localparam X = 1) (input a, output q); endmodule", PASS),
+        ("module cnt #(parameter X = 4) (input a, output q); endmodule", SKIP),
+        ("module cnt(a, q); parameter W = 4; input a; output q;\n"
+         "function f; input b; f = b; endfunction\ntask t; output c; c = 1; endtask endmodule", PASS),
+        ("module cnt #(parameter W = 4) (input a,\n`ifdef SOME\n`else\n`endif\noutput q); endmodule", PASS)):
+        res = _l0(tmp_path, plain, text)
+        assert res.status == want, (text, res.items)
+
+
+def test_names_of_ports_are_compared_as_the_language_does(tmp_path):
+    for one, two, want in (
+        ("module cnt(input \\clk , output q); endmodule", "module cnt(input clk, output q); endmodule", PASS),
+        ("module cnt(input Clk, output q); endmodule", "module cnt(input clk, output q); endmodule", FAIL),
+        (VHDL_PORTS % "Clk: in std_logic; Q: out std_logic", VHDL_PORTS % "clk: in std_logic; q: out std_logic", PASS),
+        (VHDL_PORTS % "Clk: in std_logic; Q: out std_logic", "module cnt(input CLK, output q); endmodule", PASS),
+        (VHDL_PORTS % "Clk: in std_logic; Q: out std_logic", VHDL_PORTS % "clk: in std_logic; q: in std_logic", FAIL)):
+        res = _l0(tmp_path, one, two)
+        assert res.status == want, res.items
+
+
+def test_vhdl_array_port_has_no_width_here(tmp_path):
+    """`bytes(3 downto 0)` has four elements, not four bits."""
+    verilog = "module cnt(input [%d:0] a, output q); endmodule"
+    for typ, n, want in (("bytes(3 downto 0)", 32, PASS), ("std_logic_vector(3 downto 0)", 32, FAIL),
+                         ("ieee.numeric_std.unsigned(3 downto 0)", 32, FAIL), ("signed (3 downto 0)", 4, PASS)):
+        res = _l0(tmp_path, VHDL_PORTS % f"a: in {typ}; q: out std_logic", verilog % (n - 1))
+        assert res.status == want, (typ, res.items)
+
+
+def test_port_map_names_ports_and_fields_of_records(tmp_path):
+    golden = VHDL_PORTS % "Clk: in std_logic; busi: in rc; q: out std_logic"
+    candidate = "module cnt(input clk, input busi_valid, output busi_ready, output q); endmodule"
+    for more, wrong in (({}, None), ({"busi.valid": "busi_valid"}, None), ({"busi.ready": "busi_ready"}, "direction"),
+                        ({"clk.x": "busi_valid"}, "golden port not found"), ({"d": "q"}, "golden port not found"),
+                        ({"busi.valid": "none"}, "candidate port not found")):
+        res = _l0(tmp_path, golden, candidate, interface={"port_map": {"clk": "clk", "q": "q", **more}})
+        assert res.status == (FAIL if wrong else PASS) and (wrong or "") in str(res.items), res.items
+        assert "busi.valid" not in more or wrong or "only the direction" in str(res.items), res.items
+
+
+@needs_yosys
+@needs_ghdl
+def test_vhdl_ports_with_other_letters_are_proven(tmp_path):
+    text = ("library ieee; use ieee.std_logic_1164.all;\nentity cnt is port(%s, %s: in std_logic; %s: out std_logic); end;\n"
+            "architecture r of cnt is begin process(clk) begin if rising_edge(clk) then q <= %s; end if; end process; end;\n")
+    verilog = "module cnt(input Clk, input d, output reg q); always @(posedge Clk) q <= d; endmodule\n"
+    for candidate, want in ((text % ("clk", "d", "q", "d"), PASS), (text % ("CLK", "d", "q", "not d"), FAIL), (verilog, PASS)):
+        res = formal_equiv.prove(_manifest(tmp_path, text % ("Clk", "D", "Q", "D"), candidate))
+        assert res.status == want, res.items
+
+
+# --- simulation -----------------------------------------------------------------
+@needs_icarus
+def test_bench_that_stops_does_not_wait_for_a_command(tmp_path):
+    (tmp_path / "tb.v").write_text(TB_VERILOG.replace("$finish", "$stop"), encoding="utf-8")
+    for candidate, want in ((ADD_VERILOG % 1, PASS), (ADD_VERILOG % 2, FAIL)):
+        man = _manifest(tmp_path, ADD_VERILOG % 1, candidate, simulation=_traced("tb.v"))
+        # Somebody at a terminal: the input stays open.
+        with subprocess.Popen([sys.executable, compare_traces.__file__, man], stdin=subprocess.PIPE,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
+            try:
+                assert (proc.wait(30) == 0) == (want == PASS)
+            finally:
+                proc.stdin.close()      # which ends one that waits
+
+
+@needs_icarus
+def test_bench_that_never_ends_is_an_error(tmp_path, monkeypatch):
+    (tmp_path / "tb.v").write_text(TB_VERILOG.replace("$finish", "forever #5 clk = ~clk"), encoding="utf-8")
+    monkeypatch.setattr(languages, "SIM_TIMEOUT", 1)
+    man = _manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 1, simulation=_traced("tb.v"))
+    res = parity._run_layer(compare_traces.compare, man, "trace")
+    assert res.status == FAIL and res.is_error() and "TimeoutExpired" in res.detail, res.detail
+
+
+@needs_icarus
+def test_trace_without_a_line_is_an_error(tmp_path):
+    (tmp_path / "tb.v").write_text(TB_VERILOG.replace("TRACE", "SAYS"), encoding="utf-8")
+    res = compare_traces.compare(_manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 1, simulation=_traced("tb.v")))
+    assert res.status == FAIL and res.is_error(), res.items
+
+
+@needs_icarus
+def test_waveform_that_is_never_known_is_no_evidence(tmp_path):
+    known, unknown, late = (BENCH % (f"reg [1:0] q; reg r = 0; initial begin {sets} end", "initial #100 $finish;")
+                            for sets in ("q = 1;", "q = 2'bx;", "#40 q = 2'bx1;"))
+    signals = {"q": ("tb.q", "tb.q"), "r": ("tb.r", "tb.r")}
+    for one, two, window, want in ((unknown, unknown, {}, SKIP), (known, known, {}, PASS), (late, late, {}, PASS),
+                                   (late, late, {"end_ps": 30}, SKIP), (known, unknown, {}, FAIL)):
+        found, res = _waves(tmp_path, one, two, signals, **window)
+        assert found["q"] == want and found["r"] == PASS, res.items
+
+
+def test_cocotb_that_fails_is_an_error(tmp_path, monkeypatch):
+    side = {"language": "verilog", "top": "cnt", "sources": []}
+    for code, error in ((77, ToolMissing), (1, RuntimeError)):
+        done = subprocess.CompletedProcess([], code, "", "")
+        for module, args in ((compare_traces, ()), (compare_waveforms, (tmp_path / "w.vcd",))):
+            monkeypatch.setattr(module.subprocess, "run", lambda *_, done=done, **__: done)
+            start = compare_traces._run_cocotb if not args else compare_waveforms._build
+            with pytest.raises(error):
+                start(tmp_path, side, *args, tmp_path / "b.py", tmp_path / "build", "golden")
+
+
+# --- the verdict ----------------------------------------------------------------
+@pytest.mark.parametrize(("layers", "says", "strict"), (
+    ({"L2": PASS}, "PASS", 0), ({"L2": BOUNDED}, "BOUNDED", 1), ({"L2": SKIP}, "INCOMPLETE", 1),
+    ({"L2": FAIL}, "FAIL", 1), ({"L2": PASS, "L3a": SKIP}, "INCOMPLETE", 1),
+    ({"L2": BOUNDED, "L3a": SKIP}, "BOUNDED", 1), ({"L2": PASS, "L0": FAIL}, "FAIL", 1),
+    ({"L2": PASS, "MAN": FAIL}, "ERROR", 1), ({"L2": PASS, "L1": FAIL}, "ERROR", 1),
+    ({"L2": FAIL, "MAN": FAIL}, "FAIL", 1), ({"L2": N_A}, "INCOMPLETE", 1), ({"L0": PASS}, "INCOMPLETE", 1),
+    ({"L2": PASS, "L2b": SKIP}, "PASS", 1), ({"L2": PASS, "L2b": BOUNDED}, "PASS", 1),
+    ({"L2": PASS, "L2b": FAIL}, "FAIL", 1), ({"L2b": PASS}, "INCOMPLETE", 1), ({"L2": [PASS, BOUNDED]}, "BOUNDED", 1),
+    ({"L2": [PASS, SKIP]}, "INCOMPLETE", 1), ({"L2": [BOUNDED, SKIP]}, "BOUNDED", 1),
+    ({"L2": [PASS, N_A]}, "PASS", 0), ({"L2": [N_A, N_A]}, "INCOMPLETE", 1)), ids=str)
+def test_only_a_full_proof_is_strictly_a_pass(tmp_path, monkeypatch, capsys, layers, says, strict):
+    def layer(statuses):
+        def run(_):
+            many = statuses if isinstance(statuses, list) else [statuses]
+            res = LayerResult("x", many[0])
+            for n, status in enumerate(many):
+                res.add(f"m{n}", status, "")
+            return res
+        return run
+
+    monkeypatch.setattr(parity, "LAYERS", [(tag, tag, layer(status)) for tag, status in layers.items()])
+    man = _manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 2)
+    code, out = _parity(monkeypatch, capsys, man)
+    assert f"RESULT: {says} " in out and (code == 0) == (says == "PASS"), out
+    code, out = _parity(monkeypatch, capsys, man, "--strict")
+    assert code == strict, out
+
+
+def test_error_beside_a_divergence_is_a_divergence():
+    could_not = f"{COULD_NOT_RUN}: x"
+    for details, error in (((could_not,), True), ((could_not, "count differs"), False), (("count differs",), False)):
+        res = LayerResult("x", FAIL)
+        for n, detail in enumerate(details):
+            res.add(f"m{n}", FAIL, detail)
+        assert res.is_error() == error
+
+
+def test_design_that_nests_too_deeply_is_skipped():
+    def deep(_):
+        raise RecursionError
+    assert parity._run_layer(deep, "m.yml", "x").status == SKIP
+
+
+@pytest.mark.parametrize(("golden", "candidate", "want"), ((100, 106, FAIL), (100, 94, FAIL), (100, 104, PASS), (100, 96, PASS)))
+def test_fewer_cells_count_as_more_do(tmp_path, monkeypatch, golden, candidate, want):
+    monkeypatch.setattr(synth_compare, "have", lambda _: True)
+    monkeypatch.setattr(synth_compare, "_stats", lambda *a: {"cells": golden if a[-1][0] == "g" else candidate})
+    res = synth_compare.compare(_manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 1, synth={"tolerance_pct": 5}))
+    assert res.status == want, res.items
+
+
+def test_cells_are_counted_with_the_parameters_of_each_side(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(synth_compare, "have", lambda _: True)
+    monkeypatch.setattr(synth_compare, "_stats", lambda *a: seen.append(a[2]) or {"cells": 1})
+    sides = {side: {"params": {"W": n}} for side, n in (("golden", 8), ("candidate", 9))}
+    man = Path(_manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 1, synth={}))
+    data = load_manifest(man)
+    for side, more in sides.items():
+        data[side].update(more)
+    data["synth"] = {"enabled": True}
+    man.write_text(yaml.safe_dump(data), encoding="utf-8")
+    synth_compare.compare(str(man))
+    assert seen == [{"W": 8}, {"W": 9}]
+
+
+def test_cells_of_an_earlier_or_a_broken_run_are_not_counted(tmp_path, monkeypatch):
+    side = {"language": "verilog", "top": "cnt", "sources": ["golden.v"]}
+    (tmp_path / "golden.v").write_text(ADD_VERILOG % 1, encoding="utf-8")
+    stats = tmp_path / "g.json"
+    one = '{"modules": {"cnt": {"num_cells": 1}}}'
+
+    def run(writes, says):
+        def fake(*_, **__):
+            if writes:
+                stats.write_text(one, encoding="utf-8")
+            return 0, says
+        monkeypatch.setattr(synth_compare, "run_output", fake)
+        return synth_compare._stats(tmp_path, side, {}, tmp_path, "g")
+
+    assert run(True, "")["cells"] == 1
+    for writes, says in ((True, "ERROR: x"), (False, "")):      # g.json is there from before
+        with pytest.raises(RuntimeError):
+            run(writes, says)
+
+
+def test_lint_that_does_not_end_is_not_clean(tmp_path, monkeypatch):
+    (tmp_path / "golden.v").write_text(ADD_VERILOG % 1, encoding="utf-8")
+    for says, clean in (("Found and reported 0 problems.", True), ("Found and reported 2 problems.", False),
+                        ("ERROR: x", False), ("", False)):
+        monkeypatch.setattr(lint, "run_output", lambda *_, says=says, **__: (0, says))
+        got = lint._yosys_check(tmp_path, languages.get("verilog"), "cnt", ["golden.v"], {}, "2001")
+        assert got[0] == clean, got
+
+
+def test_property_check_without_a_verdict_is_no_proof(tmp_path, monkeypatch):
+    for said, mode, want in (("SAT proof finished - no model found: SUCCESS!", "prove", PASS),
+                             ("Induction step proven: SUCCESS!", "prove", PASS),
+                             ("SAT proof finished - no model found: SUCCESS!", "bmc", BOUNDED),
+                             ("Reached maximum number of time steps -> proof failed.", "prove", SKIP), ("", "bmc", SKIP),
+                             ("SAT proof finished - model found: FAIL!", "prove", FAIL)):
+        assert properties._verdict(said + "\n", mode, 5)[0] == want, said
+
+    def slow(*_, **__):
+        raise subprocess.TimeoutExpired("yosys", 1)
+    monkeypatch.setattr(properties, "run_output", slow)
+    assert properties._check_module(tmp_path, "", "prove", 5, 1, tmp_path / "s.json", 1, "m")[0] == SKIP

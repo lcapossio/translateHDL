@@ -112,7 +112,8 @@ def _verilog_ports(text: str) -> dict[str, Port]:
             direction = m[1] or direction
             width = _verilog_width(m[3]) if m[3] else None if re.search("integer|time", m[2]) else 1
         if direction:
-            ports[m[4]] = Port(m[4], direction, width)
+            name = re.sub(r"^\\(?=[A-Za-z_][\w$]*$)", "", m[4])     # `\clk ` is `clk`
+            ports[name] = Port(name, direction, width)
     return ports
 
 
@@ -147,6 +148,10 @@ def parse_verilog(text: str, top: str) -> tuple[dict[str, Port], dict[str, str]]
     return ports, params
 
 
+# With one element for each bit. Of another type `x(3 downto 0)` has 4 elements of any size.
+_VECTOR = r"(?:\w+\s*\.\s*)*(?:std_u?logic_vector|(?:u_|unresolved_)?(?:un)?signed|bit_vector)"
+
+
 def parse_vhdl(text: str, top: str) -> tuple[dict[str, Port], dict[str, str]]:
     text = _strip_comments(text, "--")
     m = re.search(rf"\bentity\s+{re.escape(top)}\s+is\b(.*?)\bend\b", text, re.DOTALL | re.IGNORECASE)
@@ -174,7 +179,7 @@ def parse_vhdl(text: str, top: str) -> tuple[dict[str, Port], dict[str, str]]:
             names, typ = dmatch.group(1), dmatch.group(3).strip()
             direction = (dmatch.group(2) or "in").lower()
             width = None
-            wm = re.search(r"\(\s*(\d+)\s+downto\s+(\d+)\s*\)", typ, re.IGNORECASE)
+            wm = re.match(rf"{_VECTOR}\s*\(\s*(\d+)\s+downto\s+(\d+)\s*\)", typ, re.IGNORECASE)
             if wm:
                 width = abs(int(wm.group(1)) - int(wm.group(2))) + 1
             elif re.search(r"\bstd_u?logic\b", typ, re.IGNORECASE) and "(" not in typ:
@@ -202,6 +207,31 @@ def _read_top(root: Path, side: dict, params: dict) -> tuple[dict[str, Port], di
     return ports, params, lang
 
 
+def _as_golden(golden: dict, candidate: dict) -> dict:
+    """The candidate's names, spelled as in the golden: VHDL ignores the case of letters."""
+    def alike(name: str, names: dict) -> list[str]:
+        return [n for n in names if n.lower() == name.lower()]
+
+    return {(alike(n, golden)[0] if n not in golden and len(alike(n, golden)) == 1
+             and len(alike(n, candidate)) == 1 else n): what for n, what in candidate.items()}
+
+
+def _find(ports: dict[str, Port], name: str, lang: str) -> tuple[Port | None, str]:
+    """The port of this name in a `port_map`, and what to say of it: `rec.field` is a
+    part of the port `rec`, which has one direction."""
+    def one(wanted: str) -> Port | None:
+        found = [p for n, p in ports.items() if n.lower() == wanted.lower()] if lang == "vhdl" else []
+        return ports.get(wanted) or (found[0] if len(found) == 1 else None)
+
+    if port := one(name):
+        return port, ""
+    record, dot, _ = name.partition(".")
+    port = one(record) if dot and lang == "vhdl" else None
+    if port and not re.match(rf"std_u?logic\b|{_VECTOR}", port.typ, re.IGNORECASE):
+        return port, f" (a field of '{record}': only the direction is compared here)"
+    return None, ""
+
+
 def check(manifest_path: str) -> LayerResult:
     man = load_manifest(manifest_path)
     root = manifest_root(manifest_path)
@@ -216,6 +246,8 @@ def check(manifest_path: str) -> LayerResult:
 
     if glang == clang or not port_map:
         # Direct name-based comparison.
+        if "vhdl" in (glang, clang):
+            cp, cpar = _as_golden(gp, cp), _as_golden(gpar, cpar)
         missing = sorted(set(gp) - set(cp))
         extra = sorted(set(cp) - set(gp))
         if glang != clang and (missing or extra):
@@ -240,16 +272,15 @@ def check(manifest_path: str) -> LayerResult:
     else:
         # Mixed languages with an explicit map (records expanded on candidate).
         for gname, cname in port_map.items():
-            if gname not in gp:
+            (g, field), (c, other) = _find(gp, gname, glang), _find(cp, cname, clang)
+            if g is None:
                 res.add(gname, FAIL, "mapped golden port not found")
-            elif cname not in cp:
+            elif c is None:
                 res.add(f"{gname}->{cname}", FAIL, "mapped candidate port not found")
+            elif _norm_dir(g.direction) != _norm_dir(c.direction):
+                res.add(f"{gname}->{cname}", FAIL, f"direction {g.direction}/{c.direction}")
             else:
-                g, c = gp[gname], cp[cname]
-                if _norm_dir(g.direction) != _norm_dir(c.direction):
-                    res.add(f"{gname}->{cname}", FAIL, f"direction {g.direction}/{c.direction}")
-                else:
-                    res.add(f"{gname}->{cname}", PASS, _norm_dir(c.direction))
+                res.add(f"{gname}->{cname}", PASS, _norm_dir(c.direction) + (field or other))
 
     # Parameters: names should correspond (values/types may legitimately differ,
     # e.g. VHDL real generics -> precomputed Verilog integers).

@@ -196,6 +196,12 @@ def value_at(changes: list[tuple[int, Value]], t: int) -> Value:
     return value
 
 
+def ever_known(changes: list[tuple[int, Value]], start: int, end: int) -> bool:
+    """Whether any bit has a value at any time of the window."""
+    values = [value_at(changes, start), *(v for t, v in changes if start < t <= end)]
+    return any(not isinstance(v, str) or set(v) & {"0", "1"} for v in values)
+
+
 def _include_args(root: Path, side: dict) -> list[str]:
     incs = resolve_include_dirs(root, side)
     return ["--include-dirs", *incs] if incs else []
@@ -299,7 +305,12 @@ def compare(manifest_path: str) -> LayerResult:
                             for t, _ in ch if start_ps < t <= end_ps} | {start_ps})
             diff = next((t for t in times if not same_value(
                 value_at(golden[name], t), value_at(candidate[name], t))), None)
-            if diff is None:
+            unknown = [side for side, ch in (("golden", golden[name]), ("candidate", candidate[name]))
+                       if not ever_known(ch, start_ps, end_ps)]
+            if diff is None and unknown:
+                res.add(name, SKIP, f"never known (x) in the {' and the '.join(unknown)}: nothing to compare "
+                                    "(does the bench reset the design?)")
+            elif diff is None:
                 res.add(name, PASS)
             elif diff > start_ps and any(
                     stop == diff and all(t != diff for t, _ in ch) for stop, ch in

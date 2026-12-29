@@ -18,6 +18,7 @@ Two jobs:
 from __future__ import annotations
 
 import difflib
+import re
 from pathlib import Path
 
 import languages
@@ -84,6 +85,87 @@ def unknown_keys(node, where: str = "") -> list[tuple[str, str, str]]:
     return issues
 
 
+def misleading(man: dict, root: Path, layers: set[str] | None = None) -> list[tuple[str, str, str]]:
+    """What makes a verdict of other layers say something else than it seems to, so that
+    it counts also where this layer does not run. `layers`: those that run; None: all."""
+    issues = [(f"simulation.{sect}.{side}", FAIL, why) for sect in ("trace", "waveform")
+              for side in ("golden", "candidate") if (why := _simulates_other(man, root, sect, side))]
+    try:
+        if why := unproven_params(man):
+            issues.append(("formal.modules", FAIL, why))
+        if why := _same_design(man, root):
+            issues.append(("candidate", FAIL, why))
+    except ValueError:
+        pass                            # of a formal module: `validate` tells it
+    issues += [(side, FAIL, why) for side in ("golden", "candidate") if (why := _entity_twice(man, root, side))]
+    formal = man.get("formal") or {}
+    if not formal.get("enabled", True) or not formal.get("modules") or layers and "L2" not in layers:
+        issues += [(f"simulation.{sect}.{side}", FAIL, why) for sect in ("trace", "waveform")
+                   for side in ("golden", "candidate") if (why := _unset_params(man, root, sect, side))]
+    return issues
+
+
+def _side_of(man: dict, side: str) -> dict:
+    return man[side] if isinstance(man.get(side), dict) else {}
+
+
+def _files(root: Path, section: object) -> list[Path]:
+    given = section.get("sources") if isinstance(section, dict) else None
+    return [(root / str(s)).resolve() for s in given] if isinstance(given, list) else []
+
+
+def _text(path: Path, comment: str) -> str:
+    """A source without comments and strings; "" if there is none."""
+    text = path.read_text(encoding="utf-8", errors="ignore") if path.is_file() else ""
+    return re.sub(rf'{comment}[^\n]*|/\*.*?\*/|"(?:[^"\\\n]|\\.)*"', " ", text, flags=re.DOTALL)
+
+
+def _same_design(man: dict, root: Path) -> str:
+    """Why the two sides are one design, which is always equal to itself; "" if they are not."""
+    one, two = ({**{"params": {}, "include_dirs": []}, **_side_of(man, side)} for side in ("golden", "candidate"))
+    own = set(_files(root, one))
+    if not own or own != set(_files(root, two)) or any(
+            one.get(key) != two.get(key) for key in ("top", "params", "include_dirs", "std")):
+        return ""
+    if not {"formal", "simulation", "synth"} & man.keys():
+        return ""
+    for mod in (man.get("formal") or {}).get("modules") or []:
+        if mod.get("wrapper") or mod.get("golden_top", mod.get("name")) != mod.get("candidate_top", mod.get("name")) \
+                or any(g != c for g, c in formal_configs(mod, man)):
+            return ""
+    return "has the same `sources` and `top` as the golden, so it would be compared with itself"
+
+
+def _entity_twice(man: dict, root: Path, side: str) -> str:
+    """Why it depends on the order of the files which design a VHDL side is; "" if it does not."""
+    spec = _side_of(man, side)
+    seen: dict[str, Path] = {}
+    for path in dict.fromkeys(_files(root, spec)) if str(spec.get("language")).lower() == "vhdl" else ():
+        for name in re.findall(r"(?i)\bentity\s+(\w+)\s+is\b", _text(path, "--")):
+            if name.lower() in seen:
+                return (f"declares the entity '{name}' twice, in {seen[name.lower()].name} and {path.name}: "
+                        "only the last one would be used")
+            seen[name.lower()] = path
+    return ""
+
+
+def _unset_params(man: dict, root: Path, sect: str, side: str) -> str:
+    """Why this simulation, with no proof beside it, does not have the `params` of its side."""
+    simulation = (man.get("simulation") or {}).get(sect) or {}
+    spec, own = simulation.get(side), _side_of(man, side).get("params") or {}
+    if not own or not isinstance(spec, dict):
+        return ""
+    if simulation.get("cocotb_bench"):
+        unset = sorted(own)
+    else:
+        design = set(_files(root, man.get(side)))
+        comment, ignore = ("--", "(?i)") if str(spec.get("language")).lower() == "vhdl" else ("//", "")
+        bench = "\n".join(_text(p, comment) for p in _files(root, spec) if p not in design)
+        unset = sorted(k for k in own if not re.search(rf"{ignore}\b{re.escape(str(k))}\b", bench))
+    return (f"does not set the `params` {unset} of the {side}: its bench must do that, or a wrapper"
+            if unset else "")
+
+
 def validate(man: dict, root: Path) -> list[tuple[str, str, str]]:
     issues = unknown_keys({k: v for k, v in man.items() if k != "properties"})
     for side in ("golden", "candidate"):
@@ -115,9 +197,7 @@ def validate(man: dict, root: Path) -> list[tuple[str, str, str]]:
                 issues.append((tag, PASS, str(p.name)))
             else:
                 issues.append((tag, FAIL, f"file not found: {p}"))
-    issues += [(f"simulation.{sect}.{side}", FAIL, why) for sect in ("trace", "waveform")
-               for side in ("golden", "candidate")
-               if (why := _simulates_other(man, root, sect, side))]
+    issues += misleading(man, root)
     # A simulation side's include_dirs (its own, or the top-level side's it
     # inherits) is checked like a top-level one: L3 reads it the same way.
     for sect in ("trace", "waveform"):
@@ -132,29 +212,26 @@ def validate(man: dict, root: Path) -> list[tuple[str, str, str]]:
         except ValueError as exc:
             issues.append(("formal.modules", FAIL, str(exc)))
             break
-    else:
-        if why := unproven_params(man):
-            issues.append(("formal.modules", FAIL, why))
     issues += validate_properties(man, root)
     return issues
 
 
 def _simulates_other(man: dict, root: Path, sect: str, side: str) -> str:
-    """Why this simulation says nothing about its side; "" if it does. With the sources
-    of the golden on both sides, it would compare the golden with itself."""
+    """Why this simulation says nothing about its side, or may not; "" if it does. With the
+    sources of the golden on both sides, it would compare the golden with itself."""
     spec = ((man.get("simulation") or {}).get(sect) or {}).get(side)
     if not isinstance(spec, dict) or not isinstance(spec.get("sources"), list):
         return ""
     other = "candidate" if side == "golden" else "golden"
 
-    def files(section: dict | None) -> set[Path]:
-        return {(root / str(s)).resolve() for s in (section or {}).get("sources") or ()}
-
-    own, theirs = files(man.get(side)), files(man.get(other))
-    if not own or files(spec) & (own - theirs or own):
+    own, theirs, here = (set(_files(root, s)) for s in (man.get(side), man.get(other), spec))
+    if not own:
         return ""
-    return (f"has none of the {side}'s own `sources`"
-            + (f", but some of the {other}'s" if files(spec) & theirs else ""))
+    if not here & (own - theirs or own):
+        return f"has none of the {side}'s own `sources`" + (f", but some of the {other}'s" if here & theirs else "")
+    if foreign := sorted(p.name for p in here & (theirs - own)):
+        return f"has {', '.join(foreign)}, which is only in the `sources` of the {other}"
+    return ""
 
 
 def _check_include_dirs(spec: dict, root: Path, side: str) -> tuple[str, str, str]:
