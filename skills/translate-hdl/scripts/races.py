@@ -29,7 +29,7 @@ import itertools
 import re
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import rtlil
 import sv_ast
@@ -100,6 +100,9 @@ class Source:
     instances: frozenset[str] = frozenset()     # without indexes, if the netlist lacks them
     inputs: frozenset[str] = frozenset()        # and their ports; an interface is an instance too
     outputs: frozenset[str] = frozenset()
+    peeked: frozenset[str] = frozenset()        # read as `u.q` from outside
+    # name without scopes -> the delays of the `<=` that set it, "" for none
+    delays: dict[str, set[str]] = field(default_factory=dict)
 
 
 _A_LATCH = re.compile(r"(?m)^ +cell \$(?:ad|d)latch")
@@ -143,6 +146,13 @@ class _Races:
 
     def _in_source(self, bit: Bit) -> tuple[str, int]:
         return self.name(bit[0].removeprefix("memory ")), bit[1]
+
+    def _set_in_source(self, bit: Bit) -> tuple[str, int]:
+        """Where the source sets it: a register of a submodule has the name of the wire
+        at its port too, which no block sets."""
+        i = self.net.driver.get(bit)
+        own = self.written(i) if i in self.net.flops or i is not None and LATCH.match(self.net.kinds[i]) else ()
+        return self._in_source(next((b for b in own if self.net.root(b) == bit), self.named.get(bit, [bit])[0]))
 
     # --- events ---------------------------------------------------------------
     def edge(self, bit, level: bool) -> _Edge:
@@ -209,7 +219,7 @@ class _Races:
             enable = net.pins[i]["EN"][0]
             for bit in sorted(net.cone([enable], through_latches=False)):
                 if net.driver.get(bit) in net.flops:
-                    place = self._in_source(self.named.get(bit, [bit])[0])
+                    place = self._set_in_source(bit)
                     # With `<=` the enable is later than what its block sets with `=`.
                     owner = self.source.owner(*place) if self.source.at_once(*place) else None
                     for edge in self.events(net.driver[bit]):
@@ -274,7 +284,7 @@ class _Races:
         if any(sv_ast.without_indexes(self.name(wire)) in self.source.inputs for wire, _ in self.named[bit]):
             return True
         above = {self.unit(wire).rpartition(".")[0] for wire, _ in self.named[source]
-                 if sv_ast.without_indexes(self.name(wire)) in self.source.outputs}
+                 if self.name(wire) not in self.source.peeked and sv_ast.without_indexes(self.name(wire)) in self.source.outputs}
         return bool(above & {self.unit(wire) for wire, _ in self.named[bit]})
 
     def read_over_a_wire(self, start: Iterable, own: set[Bit]) -> bool:
@@ -394,7 +404,7 @@ class _Races:
                 continue
             for edge, written in writers.items():
                 cone = net.cone([reset], net.settled(dict(edge.known)))
-                others = {self.source.owner(*self._in_source(self.named.get(b, [b])[0]))
+                others = {self.source.owner(*self._set_in_source(b))
                           for b in cone if net.driver.get(b) in net.flops}
                 for name, owner, bit in written:
                     if bit in cone and (others != {owner} or edge.net in net.cone([reset])):
@@ -473,6 +483,97 @@ class _Races:
                         for i in (net.driver.get(b),) if i is not None) \
             and len({net.domain(i) for i in made_of}) < 2 and net.sources_are_apart(bit)
 
+    def late_gate(self) -> str:
+        """A clock gate that reads a later copy of the clock than what makes its enable,
+        so that the enable may change before the gate has closed. After a `<=` it does not."""
+        net, out = self.net, ""
+        for i in range(len(net.kinds)):
+            for bit in net.pins[i].get("CLK", ()) if i in net.flops else self._controls(i) \
+                    if LATCH.match(net.kinds[i]) else ():
+                net.event(bit, True)
+        for gate, clock in net._gated.items():
+            i = net.driver[gate]
+            here = net._delays([b for sig in net.mod.cells[i][1].values() for b in net.mod.bits(sig)
+                                if net.root(b) == clock], self._is_later_copy)
+            for bit in net.cone([b for b in net.inputs(i) if b != clock], net.fixed,
+                                through_latches=False) if here else ():
+                s = net.driver.get(bit)
+                if s not in net._state():
+                    continue
+                latch = bool(LATCH.match(net.kinds[s]))
+                place = self._set_in_source(bit)
+                if _plain(place[0]) in self.source.delayed if latch else not self.source.at_once(*place):
+                    continue
+                pin = net.mod.bits(net.mod.cells[s][1].get("EN" if latch else "CLK", ""))
+                if not here <= net._delays(pin, self._is_later_copy):
+                    out = place[0]
+        return out
+
+    def _is_later_copy(self, bit: Bit, source: Bit | None) -> bool:
+        """Whether this net is set by an `assign` or a block, and not by a port alone."""
+        net = self.net
+        if bit[0] not in net.mod.source:
+            return False
+        if source is None:
+            i = net.driver.get(bit)
+            if i is None or not net.combinational(i):
+                return False
+            if net.kinds[i] != "$buf":
+                return True
+            pins = net.mod.cells[i][1]
+            source = dict(zip(net.mod.bits(pins["Y"]), net.mod.bits(pins["A"]), strict=False)).get(bit, "x")
+        if isinstance(source, str):
+            return False
+        return source[0] not in net.mod.source or self.unit(bit[0]) == self.unit(source[0]) \
+            or not self._is_port(net.root(bit), net.root(source))
+
+    def uneven_latch(self) -> str:
+        """A latch whose enable and resets come from registers that do not all change
+        at one moment, or that change later than what the latch holds."""
+        net = self.net
+        for i, kind in enumerate(net.kinds):
+            controls = [b for b in self._controls(i)] if LATCH.match(kind) else []
+            by: dict[int, set] = defaultdict(set)
+            for bit in controls:
+                if net.driver.get(net.edge(bit, True)[0]) in net.flops or not net.event(bit, True):
+                    for b in net.cone([bit], net.fixed, through_latches=False):
+                        if net.driver.get(b) in net.flops:
+                            by[net.driver[b]].add(b)
+            if not by:
+                continue
+            places = {self._set_in_source(b) for bits in by.values() for b in bits}
+            now = {self.source.owner(*p) if self.source.at_once(*p) else "<=" for p in places}
+            if len({net.domain(f) for f in by}) > 1 or len(places) > 1 and (len(now) > 1 or None in now):
+                return self._latch_name(i)
+            if any(reset[0] in net.driver and not self._comes_free(reset) for f in by for reset in net._resets(f)):
+                return self._latch_name(i)
+            events = {net.domain(f)[0] for f in by} | {(net.event(*net.domain(f)) or net.domain(f))[0] for f in by}
+            held = {b for b in net.cone(net.pins[i].get("D", ()), net.fixed) if net.driver.get(b) in net.flops
+                    and {net.domain(net.driver[b])[0], (net.event(*net.domain(net.driver[b])) or ("",))[0]} & events}
+            closes = self._delays_of(b for bits in by.values() for b in bits)
+            if closes != {""} and len(closes | self._delays_of(held)) > 1:
+                return self._latch_name(i)
+            # `#D` may be another time in another instance.
+            if any(re.search(r"[A-Za-z_]", d) for d in closes) and len({
+                    self.unit(wire) for b in held.union(*by.values()) for wire in self._set_as(b)}) > 1:
+                return self._latch_name(i)
+        return ""
+
+    def _comes_free(self, reset: tuple[Bit, bool]) -> bool:
+        """Whether the clock can only end this reset, so that nothing changes by it."""
+        net, (bit, active) = self.net, reset
+        flops = [b for b in net.cone([bit], net.fixed) if net.driver.get(b) in net.flops]
+        return bool(flops) and all(net._only_released(b, bit, active) for b in flops)
+
+    def _set_as(self, bit: Bit) -> list[str]:
+        """The wires of a register by whose names a `<=` sets it; a port gives it others."""
+        wires = [b[0] for b in self.named.get(bit, [bit])]
+        return [w for w in wires if _plain(self.name(w)) in self.source.delays] or wires[:1]
+
+    def _delays_of(self, bits: Iterable[Bit]) -> set[str]:
+        names = {_plain(self.name(wire)) for b in bits for wire in self._set_as(b)}
+        return set().union(*(self.source.delays.get(n) or {""} for n in names))
+
     def overtaken_latch(self) -> str:
         """A latch that something else reaches before its enable closes it."""
         net = self.net
@@ -513,10 +614,15 @@ def _check(netlist: str, source: Source, raw: str) -> str:
     """Why this netlist (flat, after `proc`) is only one of several meanings, or "".
     `raw`: before Yosys took out logic such as `a & ~a`, which may give a pulse."""
     races = _Races(netlist, source)
-    if latch := _Races(raw, source).pulsing_latch() if _A_LATCH.search(raw) else "":
+    simplest = _Races(raw, source)
+    if latch := simplest.pulsing_latch() if _A_LATCH.search(raw) else "":
         return (f"one meaning for '{latch}': logic makes the enable or reset of this latch, and may "
                 "give it a pulse while its sources change (compute it in the block of the latch, from "
                 "registers on one clock edge and inputs that are no clock")
+    if enable := simplest.late_gate():
+        return (f"one meaning for '{enable}': it enables a clock gate that reads a later copy of the "
+                "clock, so it may change before the gate has closed (let both read the same signal, or "
+                "set the enable with `<=`")
     if clock := races.late_clock():
         return (f"one meaning for '{clock}': its clock is set with `<=` or after a delay, so it "
                 "samples what others changed at that edge (use `=` or `assign`, without a delay")
@@ -535,7 +641,7 @@ def _check(netlist: str, source: Source, raw: str) -> str:
         return (f"one meaning for '{clock}': a block may give this clock or reset two values in one "
                 "run, and simulation takes the first for an edge (give it one value")
     # Last: most of these are races too, which the messages above explain better.
-    if latch := races.overtaken_latch():
+    if latch := races.overtaken_latch() or races.uneven_latch():
         return (f"one meaning for '{latch}': what this latch holds may change before its enable "
                 "closes it (let both come from registers on one clock edge, and compute the enable in "
                 "the block of the latch")
@@ -645,6 +751,7 @@ def _constant(node) -> bool | None:
 _DELAY = r"#\s*(?:\((?:[^()]|\([^()]*\))*\)|[\w.`']+)"
 _DELAYED_NET = re.compile(rf"\b(?:assign|wire|tri|tri0|tri1|triand|trior|wand|wor|uwire)\b[^;#]*{_DELAY}"
                           r"([^;]*)")
+_DELAYED_WIRE = re.compile(rf"\b(?:wire|tri|tri0|tri1|triand|trior|wand|wor|uwire)\b[^;#=]*{_DELAY}([^;]*)")
 _DELAYED_GATE = re.compile(rf"\b(?:and|nand|or|nor|xor|xnor|buf|not)\b[^;#]*{_DELAY}([^;]*)")
 _DELAYED_SET = re.compile(rf"([^;=<>!]*)(?<![<>=!])=\s*{_DELAY}|{_DELAY}([^;=<>!]*)=(?!=)")
 # What a delay may follow; before a `#(` of parameters stands the name of a module.
@@ -678,14 +785,66 @@ def _without_parameters(text: str) -> str:
     return out + text[at:]
 
 
+_BLOCK = re.compile(r"\balways\b(.*?)(?=\b(?:always|initial|endmodule|assign|generate|endgenerate|task|"
+                    r"function|specify|wire|tri[01]?|triand|trior|wand|wor|uwire|and|nand|x?or|x?nor|buf|not|bufif[01]|notif[01]|trireg)\b"
+                    r"|\Z)", re.DOTALL)
+_TARGET = re.compile(r"(\{[^{}]*\}|[A-Za-z_][\w$]*)\s*(?:\[[^\]]*\]\s*)*<?=(?!=)")
+_TOKEN = re.compile(rf"\\\S+|[A-Za-z_][\w$]*|<=|{_DELAY}|\S")
+
+
+def _blocks_that_wait(text: str) -> Iterator[str]:
+    """The `always` blocks with a delay that is not a part of an assignment."""
+    for m in _BLOCK.finditer(text):
+        if any(not m[1][:d.start()].rstrip().endswith("=") for d in re.finditer(_DELAY, m[1])):
+            yield m[1]
+
+
+def _code(preprocessed: str) -> str:
+    """Verilog text without comments, strings and parameters, with `,` for `or` in `@(a or b)`:
+    elsewhere `or` is a gate."""
+    text = _without_parameters(re.sub(r'//[^\n]*|/\*.*?\*/|"(?:[^"\\]|\\.)*"', " ", preprocessed,
+                                      flags=re.DOTALL))
+    return re.sub(r"@\s*\((?:[^()]|\([^()]*\))*\)", lambda m: re.sub(r"\bor\b", ",", m[0]), text)
+
+
+def samples_late(preprocessed: str) -> str:
+    """What a clocked block sets that waits before it reads: `@(posedge clk) #1 q <= d;`."""
+    return next((_NAME.findall(t[1])[0] for block in _blocks_that_wait(_code(preprocessed))
+                 if re.search(r"@\s*\([^)]*\b(?:pos|neg)edge\b", block)
+                 for t in _TARGET.finditer(block)), "")
+
+
+def non_blocking_delays(preprocessed: str) -> dict[str, set[str]]:
+    """Name -> the delays of the `<=` that set it, "" for none."""
+    out: dict[str, set[str]] = defaultdict(set)
+    tokens, depth = _TOKEN.findall(_code(preprocessed)), 0
+    for at, token in enumerate(tokens):
+        depth += (token == "(") - (token == ")")
+        if token != "<=" or depth > 0:          # in parentheses it compares
+            continue
+        wait = tokens[at + 1] if tokens[at + 1:] and tokens[at + 1][0] == "#" else ""
+        inside = braces = 0
+        for back in reversed(tokens[:at]):      # `{a, b[i[0]]} <=`: the names in no index
+            inside += (back == "]") - (back == "[")
+            braces += (back == "}") - (back == "{")
+            if inside == 0 and re.match(r"\\|[A-Za-z_]", back):
+                out[_plain(back)].add(re.sub(r"\s", "", wait))
+            if inside == 0 and braces == 0 and back != "[":
+                break
+    return out
+
+
 def delayed_nets(preprocessed: str) -> set[str]:
     """Names that Verilog text, after the preprocessor, sets after a delay. Yosys
-    ignores delays; that of a `<=` in a clocked block is harmless and left out."""
-    text = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:[^"\\]|\\.)*"', " ", preprocessed, flags=re.DOTALL)
+    ignores delays; that of a `<=` in a clocked block is left out (see uneven_latch)."""
     out: set[str] = set()
-    text = _without_parameters(text)
+    text = _code(preprocessed)
     if "#" not in text:
         return out
+    for block in _blocks_that_wait(text):
+        out |= {n for t in _TARGET.finditer(block) for n in _NAME.findall(t[1])}
+    for m in _DELAYED_WIRE.finditer(text):      # `wire #1 a;` delays every `assign` to it
+        out |= {n for part in m[1].split(",") for n in re.findall(r"^\s*([A-Za-z_][\w$]*)[^=]*$", part)}
     for m in _DELAYED_NET.finditer(text):
         for part in re.findall(r"([^=]*)=(?!=)", m[1]):
             out |= set(_NAME.findall(part.rpartition(",")[2] if "}" not in part else part))
@@ -702,8 +861,11 @@ def in_verilog(before: str, raw: str, after: str, parsed: str) -> str:
     """Why this design has several meanings, or "". The netlist is flat, `before`
     and `after` `proc` (`raw`: see _check); `parsed`: a `read_verilog -dump_ast1 -ppdump` output."""
     text = _Text(parsed)
-    delayed = delayed_nets(parsed.partition("-- Verilog code after preprocessor --")[2]
-                           .partition("-- END OF DUMP --")[0])
+    code = parsed.partition("-- Verilog code after preprocessor --")[2].partition("-- END OF DUMP --")[0]
+    delayed = delayed_nets(code)
+    if late := samples_late(code):
+        return (f"one meaning for '{late}': a clocked block waits (`#`) before it reads, so it samples "
+                "what others changed at that edge (delay only the assignment: `q <= #1 d`")
     at_once: dict[str, set[str]] = defaultdict(set)     # place of a block -> names
     passing: dict[str, set] = defaultdict(set)
     for place, clocked, body in text.blocks():
@@ -746,7 +908,7 @@ def in_verilog(before: str, raw: str, after: str, parsed: str) -> str:
         owner=lambda *bit: next(iter(owners[bit])) if len(owners.get(bit, ())) == 1 else None,
         at_once=set_with_equals, passing=passing,
         writers=lambda name: len(owners.get((name, 0), ())),
-        late=lambda *bit: bit in late, delayed=frozenset(delayed)), raw)
+        late=lambda *bit: bit in late, delayed=frozenset(delayed), delays=non_blocking_delays(code)), raw)
 
 
 def _is_clocked(process: list[str]) -> bool:
@@ -796,5 +958,6 @@ def in_systemverilog(raw: str, netlist: str, writes: sv_ast.Writes) -> str:
     return _check(netlist, Source(
         owner=owner, at_once=at_once, passing=passing, delayed=frozenset(writes.delayed),
         instances=frozenset(writes.instances - {""}),
-        inputs=frozenset(writes.inputs), outputs=frozenset(writes.outputs),
+        inputs=frozenset(writes.inputs), outputs=frozenset(writes.outputs), delays=writes.delays,
+        peeked=frozenset(n for n, found in writes.exact.items() if found & writes.peeked),
         writers=lambda name: max((len(writes.blocks.get(s, ())) for s in signals(name)), default=0)), raw)

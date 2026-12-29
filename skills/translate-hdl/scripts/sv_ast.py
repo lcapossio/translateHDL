@@ -441,6 +441,9 @@ class Writes:
     instances: set[str] = field(default_factory=set)    # u.v, without indexes
     inputs: set[str] = field(default_factory=set)       # u.v.port, of instances only
     outputs: set[str] = field(default_factory=set)
+    peeked: set[int] = field(default_factory=set)       # read as `u.q`
+    # name -> the delays of the `<=` that set it, "" for none
+    delays: dict[str, set[str]] = field(default_factory=dict)
 
 
 class _Checker:
@@ -975,6 +978,13 @@ class _Checker:
 
         name(root, ())
         for at, node in enumerate(_nodes(root)):
+            if node.get("kind") == "HierarchicalValue":
+                out.peeked.add(_addr(node.get("symbol")))
+            elif node.get("kind") == "Assignment" and node.get("isNonBlocking"):
+                wait = json.dumps(node["timingControl"], sort_keys=True) if node.get("timingControl") else ""
+                for n in _nodes(node.get("left")):
+                    if n.get("kind") in ("NamedValue", "HierarchicalValue"):
+                        out.delays.setdefault(str(n.get("symbol")).rpartition(" ")[2], set()).add(wait)
             if node.get("delay") and node.get("kind") in ("ContinuousAssign", "Net", "PrimitiveInstance"):
                 out.delayed |= {str(node.get("name"))} | {
                     str(var) for part in ("assignment", "ports")

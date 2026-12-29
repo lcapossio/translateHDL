@@ -741,8 +741,8 @@ class Netlist:
 
     def _only_released(self, bit, reset, active: bool) -> bool:
         """Whether a clock edge can only end this reset, as in a synchronizer: registers
-        in a row, which the same reset sets and a constant clears."""
-        first, seen = self.driver[bit], set()
+        in a row, which the same reset gives one value and a constant the other."""
+        first, seen, given = self.driver[bit], set(), set()
         while bit not in seen:
             seen.add(bit)
             i = self.driver.get(bit)
@@ -752,7 +752,8 @@ class Netlist:
             at = -1 - self.place[bit]
             on = self.level(self.pins[i]["AD"][at], self.fixed) if "ALOAD" in self.pins[i] else \
                 re.sub(r".*'", "", self.mod.params[i].get("ARST_VALUE", ""))[at:][:1] == "1"
-            if on is None or len(seen) == 1 and self.level(reset, self.settled({bit: on})) != active:
+            given.add(on)
+            if on is None or len(given) > 1 or len(seen) == 1 and self.level(reset, self.settled({bit: on})) != active:
                 return False
             source = self.pins[i]["D"][at]
             level = self.level(source, self.fixed)

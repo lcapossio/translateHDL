@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import formal_equiv
 import pytest
+import races
 from _common import BOUNDED, FAIL, PASS, SKIP, have
 from test_parity import _sv_manifest, needs_slang
 
@@ -466,3 +467,172 @@ def test_latch_enable_from_another_instance(tmp_path, name):
     res = formal_equiv.prove(_sv_manifest(tmp_path, ("g.sv", text), ("c.sv", text)))
     assert res.status == want, res.items
     assert want == PASS or LATCH in str(res.items) or "what this latch holds may change" in str(res.items), res.items
+
+
+# Races that no random run may meet: `late` stays 0 for 200 clocks. Only a rule finds them.
+RARE = """module m(input clk, clk2, a, b, d, rst, output reg q);
+reg [7:0] n = 0; always @(%s) n <= n + 1; wire late = n >= 200;
+initial q = 0;
+%s
+endmodule
+"""
+MAY_CHANGE, LATER_COPY, SAMPLES = ("what this latch holds may change", "a later copy of the clock",
+                                   "samples what others changed")
+GATE = "wire g = %s & e; always @(posedge g) q <= d;"
+RACES = {       # clock of `late`, body, reason; and a body that has no race
+    "enable-cleared-by-a-register-of-another-clock": (
+        "posedge clk2", "reg r = 0, en = 0, dd = 0; always @(posedge clk2) begin r <= a & late; dd <= d; end\n"
+        "always @(posedge clk or posedge r) if (r) en <= 0; else en <= b; always @* if (en) q = dd;", MAY_CHANGE,
+        "reg en = 0; always @(posedge clk or posedge rst) if (rst) en <= 0; else en <= b & late;\n"
+        "always @* if (en) q = d;"),
+    "enable-cleared-at-the-other-edge": (
+        "negedge clk", "reg r = 0, en = 0, dd = 0; always @(negedge clk) begin r <= a & late; dd <= d; end\n"
+        "always @(posedge clk or posedge r) if (r) en <= 0; else en <= b; always @* if (en) q = dd;", MAY_CHANGE,
+        "reg en = 0, dd = 0; always @(negedge clk) dd <= d;\n"
+        "always @(posedge clk) en <= b & late; always @* if (en) q = dd;"),
+    "enable-and-reset-of-a-divided-clock": (
+        "posedge clk", "reg r = 0, v = 0, en = 0, dd = 0; always @(posedge clk) begin r <= a; v <= ~v; end\n"
+        "always @(posedge clk) dd <= d & late; always @(posedge v) en <= b;\n"
+        "always @* begin if (en) q = dd; if (r) q = 0; end", MAY_CHANGE,
+        "reg r = 0, en = 0, dd = 0; always @(posedge clk) begin r <= a; en <= b; dd <= d & late; end\n"
+        "always @* begin if (en) q = dd; if (r) q = 0; end"),
+    "enable-with-a-delay": (
+        "posedge clk", "reg en = 0, dd = 0; always @(posedge clk) en <= #1 a;\n"
+        "always @(posedge clk) dd <= b & late; always @* if (en) q = dd;", MAY_CHANGE,
+        "reg en = 0, dd = 0; always @(posedge clk) en <= #1 a;\n"
+        "always @(posedge clk) dd <= #1 b & late; always @* if (en) q = dd;"),
+    "enable-half-with-equals": (
+        "posedge clk", "reg r1 = 0, r2 = 0; always @(posedge clk) r1 = a & late;\n"
+        "always @(posedge clk) r2 <= b; always @* if (r1 & r2) q = d;", MAY_CHANGE,
+        "reg r1 = 0, r2 = 0; always @(posedge clk) r1 <= a & late;\n"
+        "always @(posedge clk) r2 <= b; always @* if (r1 & r2) q = d;"),
+    "gate-behind-two-inverters": (
+        "posedge clk", "reg e = 0; wire cn = ~clk; wire c1 = ~cn; always @(negedge clk) e = a & late;\n"
+        + GATE % "c1", LATER_COPY,
+        "reg e = 0; wire cn = ~clk; wire c1 = ~cn; always @(negedge c1) e = a & late;\n" + GATE % "c1"),
+    "gate-behind-two-blocks": (
+        "posedge clk", "reg e = 0, c0, c1; always @(negedge clk) e = a & late; always @* c1 = c0;\n"
+        "always @* c0 = clk; " + GATE % "c1", LATER_COPY,
+        "reg e = 0; always @(negedge clk) e = a & late; " + GATE % "clk"),
+    "gate-with-a-latch-behind-two-blocks": (
+        "posedge clk", "reg e = 0, c0, c1; always @* if (!clk) e = a & late; always @* c1 = c0;\n"
+        "always @* c0 = clk; " + GATE % "c1", LATER_COPY,
+        "reg e = 0; wire c1 = clk; always @* if (!c1) e = a & late; " + GATE % "c1"),
+    "block-that-waits": (
+        "posedge clk", "reg r = 0; always @(posedge clk) r <= d & late; always @(posedge clk) #1 q <= r;", SAMPLES,
+        "reg r = 0; always @(posedge clk) r <= #1 d & late; always @(posedge clk) q <= #1 r;"),
+    "clock-set-in-a-block-that-waits": (
+        "posedge clk", "reg r = 0, c2, x; always @(clk or a) #1 begin x = a; c2 = clk; end\n"
+        "always @(posedge clk) r <= d & late; always @(posedge c2) q <= r;", SAMPLES,
+        "reg r = 0, c2, x; always @(clk or a) begin x = a; c2 = clk; end\n"
+        "always @(posedge c2) r <= d & late; always @(posedge c2) q <= r;"),
+    "clock-set-in-an-if-that-waits": (
+        "posedge clk", "reg r = 0, c2; always @(clk) #1 if (clk == 1) c2 = 1; else c2 = 0;\n"
+        "always @(posedge clk) r <= d & late; always @(posedge c2) q <= r;", SAMPLES,
+        "wire r; wire #1 y = a; wire c2; assign c2 = clk; reg s = 0; assign r = s;\n"
+        "always @(posedge c2) s <= d & late; always @(posedge c2) q <= r;"),
+    "clock-on-a-wire-with-a-delay": (
+        "posedge clk", "reg r = 0; wire #1 c2; assign c2 = clk;\n"
+        "always @(posedge clk) r <= d & late; always @(posedge c2) q <= r;", SAMPLES,
+        "reg r = 0; wire #1 c2; assign c2 = clk; always @(posedge clk) r <= d & late;\n"
+        "always @(posedge clk) q <= r;"),
+    "reset-chain-with-two-values": (
+        "posedge clk", "reg s0 = 1, s1 = 0, en = 0; always @(posedge clk or negedge rst)\n"
+        "if (!rst) {s1, s0} <= 2'b01; else {s1, s0} <= {s0, 1'b0};\n"
+        "always @(posedge clk or negedge s1) if (!s1) en <= 0; else en <= a & late; always @* if (en) q = d;",
+        LATCH, "reg s0 = 0, s1 = 0, en = 0; always @(posedge clk or negedge rst)\n"
+        "if (!rst) {s1, s0} <= 2'b00; else {s1, s0} <= {s0, 1'b1};\n"
+        "always @(posedge clk or negedge s1) if (!s1) en <= 0; else en <= a & late; always @* if (en) q = d;"),
+}
+
+
+def test_delays_are_read_from_any_target():
+    text = """module m; always @(posedge clk) begin : blk a <= #1 x; end
+    always @* if (a <= b) {c, d[i[0]]} <= # (2) y; else \\e+n <= #D z; assign o = (p <= q);
+    always @(posedge clk) begin f[i[1]][3:0] <= #1.5 a; g.h <= 0; f[0] <= 1; end bufif1 #1 (w, a, b); endmodule"""
+    assert races.non_blocking_delays(text) == {
+        "a": {"#1"}, "c": {"#(2)"}, "d": {"#(2)"}, "e+n": {"#D"}, "f": {"#1.5", ""}, "h": {""}}
+    assert races.samples_late(text) == ""
+
+
+DELAYED = """module r(input clk, d, output reg o = 0); parameter D = 1; always @(posedge clk) o <= #D d; endmodule
+module m(input clk, a, b, output reg q); wire en, dd; r #(.D(%d)) u(clk, a, en); r #(.D(%d)) v(clk, b, dd);
+always @* if (en) q = dd; endmodule
+"""
+
+
+@pytest.mark.skipif(not have("yosys"), reason="needs yosys")
+def test_delay_in_another_instance_counts(tmp_path):
+    """`#D` may be another time there."""
+    same = DELAYED.replace("#D", "#1") % (1, 1)
+    one_only = same.replace("module m", "module p(input clk, d, output reg o = 0); always @(posedge clk) o <= d;"
+                            "\nendmodule\nmodule m").replace("r #(.D(1)) v", "p v")
+    for name, text, want in (("param", DELAYED % (3, 1), SKIP), ("one", one_only, SKIP), ("same", same, PASS)):
+        work = tmp_path / name
+        work.mkdir()
+        res = formal_equiv.prove(_sv_manifest(work, ("g.v", text), ("c.v", text)))
+        assert res.status == want and (want == PASS or MAY_CHANGE in str(res.items)), (name, res.items)
+
+
+@pytest.mark.skipif(not have("yosys"), reason="needs yosys")
+@pytest.mark.parametrize("name", RACES)
+def test_race_that_no_random_run_meets_is_refused(tmp_path, name):
+    clock, body, why, ordinary = RACES[name]
+    for folder, logic, want in (("race", body, SKIP), ("ordinary", ordinary, PASS)):
+        text = RARE % (clock, logic)
+        work = tmp_path / folder
+        work.mkdir()
+        res = formal_equiv.prove(_sv_manifest(work, ("g.v", text), ("c.v", text)))
+        assert res.status == want and (want == PASS or why in str(res.items)), (folder, res.items)
+
+
+SET_BELOW = """module at_once(input c, d, output reg o); initial o = 0; always @(posedge c) o = d; endmodule
+module later(input c, d, output reg o); initial o = 0; always @(posedge c) o <= d; endmodule
+"""
+BELOW = {
+    "latch": ("wire r; reg s = 0; %s u(clk, a & late, r); always @(posedge clk) s <= b;\n"
+              "always @* if (r & s) q = d;", "one meaning for"),
+    "gate": ("wire e; wire cn = ~clk; wire c1 = ~cn; %s u(~clk, a & late, e);\n" + GATE % "c1", LATER_COPY)}
+
+
+@pytest.mark.parametrize("ext", [pytest.param(".v", marks=pytest.mark.skipif(
+    not have("yosys"), reason="needs yosys")), pytest.param(".sv", marks=needs_slang)])
+@pytest.mark.parametrize("name", BELOW)
+def test_race_counts_when_a_submodule_sets_the_register(tmp_path, name, ext):
+    """The wire at its output has another name, which no block sets."""
+    body, why = BELOW[name]
+    for how, want in (("at_once", SKIP), ("later", PASS)):
+        text = SET_BELOW + RARE % ("posedge clk", body % how)
+        work = tmp_path / how
+        work.mkdir()
+        res = formal_equiv.prove(_sv_manifest(work, ("g" + ext, text), ("c" + ext, text)))
+        # For a latch that may see an x, SystemVerilog only gets to BOUNDED.
+        ok = {want, BOUNDED} if (want, name, ext) == (PASS, "latch", ".sv") else {want}
+        assert res.status in ok and (want == PASS or why in str(res.items)), (how, res.items)
+
+
+@needs_slang
+def test_sv_race_that_no_random_run_meets_is_refused(tmp_path):
+    late = ("module m(input logic clk, clk2, a, b, d, rst, output logic q);\nlogic [7:0] n = 0;\n"
+            "always_ff @(posedge clk) n <= n + 1;\nwire late = n >= 200; %s endmodule\n")
+    leaf = ("module c(input logic clk, a, output logic o); initial o = 0;\n"
+            "always_ff @(posedge clk) o <= a; endmodule\n")
+    latch = "always_latch if (w) q = dd;"
+    for name, text, why in (
+        ("delay", late % ("logic en = 0, dd = 0; always_ff @(posedge clk) en <= #1 a;\n"
+                          "always_ff @(posedge clk) dd <= b & late; always_latch if (en) q = dd;"), MAY_CHANGE),
+        ("no-delay", late % ("logic en = 0, dd = 0; always_ff @(posedge clk) en <= #1 a;\n"
+                             "always_ff @(posedge clk) dd <= #1 b & late; always_latch if (en) q = dd;"), ""),
+        ("gate", late % ("logic e = 0; initial q = 0; wire cn = ~clk; wire c1 = ~cn; wire g = c1 & e;\n"
+                         "always_ff @(negedge clk) e = a & late; always_ff @(posedge g) q <= d;"), LATER_COPY),
+        ("no-gate", late % ("logic e = 0; initial q = 0; wire c1 = clk; wire g = c1 & e;\n"
+                            "always_ff @(negedge c1) e = a & late; always_ff @(posedge g) q <= d;"), ""),
+        ("output-by-name", leaf + late % (
+            "logic x, w, dd = 0; c u(.clk, .a, .o(x)); always_comb w = u.o;\n"
+            "always_ff @(posedge clk) dd <= d & late; " + latch), MAY_CHANGE),
+        ("output", leaf + late % ("logic w, dd = 0; c u(.clk, .a, .o(w));\n"
+                                  "always_ff @(posedge clk) dd <= d & late; " + latch), "")):
+        work = tmp_path / name
+        work.mkdir()
+        res = formal_equiv.prove(_sv_manifest(work, ("g.sv", text), ("c.sv", text)))
+        assert res.status == (SKIP if why else PASS) and why in str(res.items), (name, res.items)
