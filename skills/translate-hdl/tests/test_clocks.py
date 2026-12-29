@@ -430,3 +430,39 @@ def test_vhdl_expression_in_a_port_map_takes_a_delta(tmp_path):
         work.mkdir()
         res = formal_equiv.prove(_sv_manifest(work, ("g.vhd", text), ("c.v", verilog)))
         assert res.status == want and (want == PASS or "a delta cycle late" in res.items[0][2]), res.items
+
+
+BUS = "interface bus; logic we; modport o(output we); modport i(input we); endinterface\n"
+ENABLED = ("%smodule m(input logic clk, x, e, output logic q); logic a = 0, d = 0;\n"
+           "always_ff @(posedge clk) begin a <= e; d <= x; end %s endmodule\n")
+OPENS = "always_latch if (%s) q = d;"
+LEAF = "module l(%s, input logic d, output logic q); always_latch if (%s) q = d; endmodule\n"
+OVER_AN_INSTANCE = {        # modules, body, verdict
+    "interface-set-by-a-block": (BUS, "bus b(); always_comb b.we = a; " + OPENS % "b.we", SKIP),
+    "interface-set-by-an-assign": (BUS, "bus b(); assign b.we = a; " + OPENS % "b.we", SKIP),
+    "interface-set-in-a-submodule": (
+        BUS + "module s(input logic a, bus.o p); always_comb p.we = a; endmodule\n",
+        "bus b(); s u(.a(a), .p(b)); " + OPENS % "b.we", SKIP),
+    "interface-read-in-a-submodule": (
+        BUS + LEAF % ("bus.i p", "p.we"), "bus b(); assign b.we = a; l u(.p(b), .d(d), .q(q));", SKIP),
+    "array-of-interfaces": (BUS, "bus b[2](); assign b[1].we = a; " + OPENS % "b[1].we", SKIP),
+    "interface-in-an-interface": (
+        BUS + "interface big; bus n(); endinterface\n", "big b(); assign b.n.we = a; " + OPENS % "b.n.we", SKIP),
+    # A port is one net with what it is connected to.
+    "port-of-an-interface": (
+        "interface bus(input logic we); endinterface\n", "bus b(.we(a)); " + OPENS % "b.we", PASS),
+    "port-of-a-module": (LEAF % ("input logic we", "we"), "l u(.we(a), .d(d), .q(q));", PASS),
+    "ports-of-two-modules": (
+        LEAF % ("input logic we", "we") + "module k(input logic g, d, output logic q);\n"
+        "l v(.we(g), .*); endmodule\n", "k u(.g(a), .d(d), .q(q));", PASS),
+}
+
+
+@needs_slang
+@pytest.mark.parametrize("name", OVER_AN_INSTANCE)
+def test_latch_enable_from_another_instance(tmp_path, name):
+    modules, body, want = OVER_AN_INSTANCE[name]
+    text = ENABLED % (modules, body)
+    res = formal_equiv.prove(_sv_manifest(tmp_path, ("g.sv", text), ("c.sv", text)))
+    assert res.status == want, res.items
+    assert want == PASS or LATCH in str(res.items) or "what this latch holds may change" in str(res.items), res.items

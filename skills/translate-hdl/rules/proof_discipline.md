@@ -116,7 +116,12 @@ divergence into a silent one. Identify and match across sides:
   - A side that the simulator cannot run is not checked, and the verdict says so: "was not
     simulated next to its source", with the reason. Quote it. Usual reasons are a missing
     simulator, code that Icarus cannot compile, and a VHDL port of a type of its own.
-  - Outputs that are x are not compared, nor is what happens at time 0.
+  - Outputs that are x are not compared.
+  - How a simulation starts is mostly left out, as the proof does not model it. A difference
+    that stays can still SKIP a correct design: one reset pin used as `posedge` and as
+    `negedge` is active for one of the two from the start.
+  - A simulator can be the odd one out: Icarus calls a function in an `assign` only when its
+    arguments change, so one that reads another signal SKIPs, right or wrong.
   - L2b has no such check.
   Known cases: a negative VHDL constant next to a signed vector of more than 32 bits, signed
   `rem` and `mod`, a rotation by more than the length, and a Verilog literal without a size
@@ -189,7 +194,8 @@ divergence into a silent one. Identify and match across sides:
 - A Verilog name that leads into an instance (`u.count`) SKIPs: Yosys does not look inside,
   but makes a wire of that name that nothing drives. Use a port. Names into a generate
   block are fine.
-- **Verilog that simulates differently from its synthesis** is compared as
+- **Verilog that simulates differently from its synthesis** SKIPs if the netlist check above
+  sees the difference. If it does not, or the side could not be simulated, the design is compared as
   synthesised: an incomplete sensitivity list, a signal read before the same
   combinational block assigns it, a function called in an `assign` that reads a
   signal it is not given, an `always @*` that reads nothing that changes (`always @* y = 1;`

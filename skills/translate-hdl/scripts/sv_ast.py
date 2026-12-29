@@ -439,6 +439,8 @@ class Writes:
     bodies: list[list[tuple]] = field(default_factory=list)     # of all blocks, see races.Statement
     delayed: set[str] = field(default_factory=set)      # set after a delay, or see races.Source
     instances: set[str] = field(default_factory=set)    # u.v, without indexes
+    inputs: set[str] = field(default_factory=set)       # u.v.port, of instances only
+    outputs: set[str] = field(default_factory=set)
 
 
 class _Checker:
@@ -956,6 +958,9 @@ class _Checker:
                 index = next((n.get("value") for n in node.get("members") or ()
                               if n.get("kind") == "Parameter"), "")
                 path = (*path[:-1], f"{path[-1]}[{index}]")
+            elif node.get("kind") == "Port" and len(path) > 1:
+                ways = {"In": out.inputs, "Out": out.outputs}
+                ways.get(node.get("direction"), set()).add(without_indexes(".".join((*path[1:], str(node.get("name"))))))
             elif node.get("kind") in ("Variable", "FormalArgument") and "addr" in node:
                 if node.get("lifetime") == "Automatic":
                     automatic.add(node["addr"])

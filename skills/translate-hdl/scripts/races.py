@@ -98,6 +98,8 @@ class Source:
     delayed: frozenset[str] = frozenset()   # nets set with `<=` in a block without a clock,
                                             # or after a delay (names without scopes)
     instances: frozenset[str] = frozenset()     # without indexes, if the netlist lacks them
+    inputs: frozenset[str] = frozenset()        # and their ports; an interface is an instance too
+    outputs: frozenset[str] = frozenset()
 
 
 _A_LATCH = re.compile(r"(?m)^ +cell \$(?:ad|d)latch")
@@ -247,7 +249,7 @@ class _Races:
             if net.kinds[i] != "$buf":
                 return True
             source = net.pins[i]["A"][-1 - net.place[bit]]      # slang's `assign w = e;`
-            return bool(units(bit) & units(source)) or computed(source)
+            return bool(units(bit) & units(source)) or not self._is_port(bit, source) or computed(source)
 
         def units(bit) -> set[str]:
             return {self.unit(wire) for wire, _ in self.named.get(bit, ())}
@@ -258,7 +260,22 @@ class _Races:
     def renamed(self, bit: Bit) -> bool:
         """Whether a module has two names for it: one is a wire, set a little later."""
         names = self.named.get(bit, ())
-        return len(names) > len({self.unit(wire) for wire, _ in names})
+        if len(names) > len({self.unit(wire) for wire, _ in names}):
+            return True
+        return bool(self.source and self.source.instances) and 1 < sum(
+            sv_ast.without_indexes(self.name(wire)) not in self.source.inputs | self.source.outputs
+            for wire, _ in names)
+
+    def _is_port(self, bit: Bit, source: Bit | str) -> bool:
+        """Whether `source` reaches `bit`, a net of another instance, through a port. If
+        not, it is an assignment to a signal of an interface."""
+        if not self.source or not self.source.instances or source not in self.named:
+            return True
+        if any(sv_ast.without_indexes(self.name(wire)) in self.source.inputs for wire, _ in self.named[bit]):
+            return True
+        above = {self.unit(wire).rpartition(".")[0] for wire, _ in self.named[source]
+                 if sv_ast.without_indexes(self.name(wire)) in self.source.outputs}
+        return bool(above & {self.unit(wire) for wire, _ in self.named[bit]})
 
     def read_over_a_wire(self, start: Iterable, own: set[Bit]) -> bool:
         """The same in a netlist from before `proc`, for a block that decides on `start`
@@ -779,4 +796,5 @@ def in_systemverilog(raw: str, netlist: str, writes: sv_ast.Writes) -> str:
     return _check(netlist, Source(
         owner=owner, at_once=at_once, passing=passing, delayed=frozenset(writes.delayed),
         instances=frozenset(writes.instances - {""}),
+        inputs=frozenset(writes.inputs), outputs=frozenset(writes.outputs),
         writers=lambda name: max((len(writes.blocks.get(s, ())) for s in signals(name)), default=0)), raw)
