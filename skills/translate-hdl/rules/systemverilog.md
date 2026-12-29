@@ -132,7 +132,8 @@ version SKIPs every SystemVerilog design. 0.72 is fine.
 | `$info` and similar outside a procedural block | an `initial` block |
 
 `#` delays on a continuous assignment, and `q <= #1 d` in a clocked block, are
-accepted and ignored, as in Verilog. `$display` and similar are ignored.
+accepted and ignored, as in Verilog. They SKIP where they decide what a register or a latch
+samples: on a clock, or on some registers of a latch only. `$display` and similar are ignored.
 Legal code that the slang in use cannot build SKIPs, such as a register clocked on
 both edges or, on 0.72, one with both an asynchronous set and reset. Code it finds
 wrong FAILs.

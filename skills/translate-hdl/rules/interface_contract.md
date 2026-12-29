@@ -35,7 +35,8 @@ interface:
     # ... one line per leaf field ...
 ```
 
-Layer 0 uses this to check directions/presence. Layer 2 matches ports by name;
+Layer 0 uses this to check directions/presence; of a record field it knows only the direction
+of the record. VHDL names match in any letter case. Layer 2 matches ports by name;
 when the two sides already agree (the recommended flattened-on-both-sides case,
 or std_logic-port VHDL) no map is needed and SEC is push-button.
 

@@ -118,7 +118,7 @@ Verdict exit codes: `0` PASS · `1` FAIL (divergence) or ERROR (could not run) �
 | **L2b properties** *(optional)* | **proof** that stated properties hold on each side — a contract claim, not an equivalence claim |
 | L3a trace | matched deterministic benches emit identical `TRACE` lines |
 | L3b waveform | normalized VCDs of observables agree |
-| L4 synth | matched cell/wire/mem counts (sanity, not proof) |
+| L4 synth | similar cell counts (sanity, not proof) |
 
 **Certainty:** L2 PASS means *formally proven equivalent* — a closed
 `equiv_induct` proof, plus its base case checked from the declared initial

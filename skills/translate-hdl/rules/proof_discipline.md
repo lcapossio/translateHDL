@@ -30,7 +30,9 @@ divergence into a silent one. Identify and match across sides:
 - **Clocks that are compared**: an input clock, also inverted; a register as the clock (a
   divider, a ripple counter); and a clock gated by an AND or OR whose enable changes while
   the clock is held (set at the other edge, or through a latch that opens on the very net
-  the gate reads), and that reads each input once, over all gates. Logic counts as written, also where Yosys takes it out: `clk | (e & ~e)` is not
+  the gate reads), and that reads each input once, over all gates. The gate may not read a
+  later copy of the clock (`c1 = ~cn`, `always @* c1 = c0;`) than the block that sets the
+  enable with `=`. Logic counts as written, also where Yosys takes it out: `clk | (e & ~e)` is not
   `clk`, as it may pulse. Constants and parameters are followed. Any other clock made by
   logic SKIPs, with "is made by logic": simulation may see an edge there that the netlist
   lacks, or the reverse. Some of those are correct designs, such as a clock multiplexer or
@@ -43,12 +45,16 @@ divergence into a silent one. Identify and match across sides:
 - **Latches that are compared**: the enable is computed in the block of the latch (or comes
   over a wire from inputs and one register bit), from registers on one clock edge, or is the
   clock, plain or safely gated. What the latch holds may not change before that enable closes
-  it. Else L2 SKIPs.
+  it. So all registers of the enable, and of a reset of the latch, are set the same way: all
+  with `<=` and the same `#` delay, or in one block with `=`. An asynchronous reset of theirs
+  comes from an input, or from a chain of registers that the clock can only release. Else
+  L2 SKIPs.
 - **Clocks that arrive late**: every VHDL signal assignment on the way of a clock
   (`clk2 <= clk;`, `nclk <= not clk;`, `gclk <= clk and en;`) delays it by a delta cycle, and
-  in Verilog so does `<=` in a block without an edge, or a `#` delay. A register on such a
+  in Verilog so does `<=` in a block without an edge, or a `#` delay (also `wire #1 c2;`). A register on such a
   clock that samples one on the original clock gets the new value in simulation, so L2
-  SKIPs. Two groups of registers that do not read each other are fine.
+  SKIPs. Two groups of registers that do not read each other are fine. A clocked block that
+  waits before it reads (`@(posedge clk) #1 q <= d;`) SKIPs too; `q <= #1 d` is fine.
 - **Inputs at a clock edge**: an input, a reset included, is taken not to change in the
   very instant of a clock edge, and an input that gates a clock to change only while the
   clock is held. Inputs that together make a reset, a clock or the enable of a latch are
@@ -111,10 +117,12 @@ divergence into a silent one. Identify and match across sides:
   to its own netlist, with the same random inputs, and SKIPs if they differ ("does not do what
   its source does"), whatever the proof would say. Then rewrite the named logic, on a copy
   for the golden. Limits of that check:
-  - It is a sample of a few hundred steps, not a proof: a difference that needs a rare input can
-    stay hidden. Name the front ends used in the report.
+  - It is a sample, not a proof: some hundred steps in which everything changes, then runs of
+    some hundred clocks without a reset. A difference that needs a rare input, or a longer
+    run, can stay hidden. Name the front ends used in the report.
   - A side that the simulator cannot run is not checked, and the verdict says so: "was not
-    simulated next to its source", with the reason. Quote it. Usual reasons are a missing
+    simulated next to its source", with the reason. A FAIL says it too, as a wrong netlist may
+    differ from a right one. Quote it. Usual reasons are a missing
     simulator, code that Icarus cannot compile, and a VHDL port of a type of its own.
   - Outputs that are x are not compared.
   - How a simulation starts is mostly left out, as the proof does not model it. A difference
@@ -149,7 +157,9 @@ divergence into a silent one. Identify and match across sides:
   the very instant where the other stops, the signal SKIPs too: a simulator that stops on an
   edge may not have applied it. Set `end_ps` to end before it.
 - In L3b `z` is not `x`, a weak `H` or `L` is 1 or 0, and `U` agrees with `x` and `z`. Reals
-  are compared to 9 digits.
+  are compared to 9 digits. A signal that is x all the time SKIPs.
+- **L3** stops at `$stop` as at `$finish`, and a bench that runs for more than an hour is an
+  error. Without a proof beside it, the bench must set the `params` of each side itself.
 - A Verilog memory that Yosys turns into registers (one with an async reset, for
   example) SKIPs if an index has more bits than it needs: Yosys cuts the index, so a
   write past the end would hit another word. Write `m[a[1:0]]` on a copy.
@@ -242,7 +252,8 @@ unreachable or don't-care space. **Record it, don't hide it.**
   counter-gated FSMs and differing state encodings may not close under
   `equiv_induct`. Without a counterexample that is a SKIP, neither proven nor refuted; set
   `formal.bounded_depth` for a BOUNDED result.
-- **L4** compares sizes. A FAIL there says nothing about behaviour.
+- **L4** compares the number of cells, not of wires or memories, and a cell counts as one
+  however wide it is. A FAIL there says nothing about behaviour.
 - **Record-flattened interfaces** need a wrapper — see
   [interface_contract.md](interface_contract.md).
 - **`eqy` engine** is disabled: every proof SKIPs until it is verified.

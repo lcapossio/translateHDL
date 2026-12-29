@@ -51,7 +51,7 @@ Triggers: *"translate/port/convert this VHDL to Verilog"* (or the reverse),
 | L2b properties *(optional)* | `properties.py` | **proof**: stated properties hold on *each side* — a **contract** claim, outside the equivalence verdict |
 | L3a trace | `compare_traces.py` | matched benches emit identical `TRACE` lines |
 | L3b waveform | `compare_waveforms.py` | normalized VCDs of observables agree |
-| L4 synth | `synth_compare.py` | matched cell/wire/mem counts (sanity, not proof) |
+| L4 synth | `synth_compare.py` | similar cell counts (sanity, not proof) |
 
 **Clock model.** L2 defaults to `formal.clock_model: clk2fflogic`: clocks and
 async resets become solver inputs, so a register on the wrong clock, edge or
@@ -84,7 +84,9 @@ nothing (use in CI). `--expect
 pass|fail|bounded|incomplete` asserts a specific verdict; `--only L0,L2` runs a
 subset. An unknown or repeated option, an unknown layer or a manifest that cannot
 be read is an error (exit 2). A manifest key that no layer reads or that is given twice,
-and `params` of a side that no proven configuration has, are errors too. A
+and `params` of a side that no proven configuration has, are errors too. So are two sides
+that are the same files and top, a simulation with the other side's files, a simulation
+without a proof whose bench does not set the `params`, and an entity in two files. A
 property-only run (`--only L2b`) is INCOMPLETE by construction - assert it with
 `--expect incomplete --strict`, which still fails if L2b itself proved nothing.
 
