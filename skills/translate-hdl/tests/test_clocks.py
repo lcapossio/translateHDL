@@ -8,6 +8,7 @@ from __future__ import annotations
 import formal_equiv
 import pytest
 import races
+import yaml
 from _common import BOUNDED, FAIL, PASS, SKIP, have
 from test_parity import SOUND_SLANG, _sv_manifest, needs_slang
 
@@ -543,6 +544,38 @@ RACES = {       # clock of `late`, body, reason; and a body that has no race
         LATCH, "reg s0 = 0, s1 = 0, en = 0; always @(posedge clk or negedge rst)\n"
         "if (!rst) {s1, s0} <= 2'b00; else {s1, s0} <= {s0, 1'b1};\n"
         "always @(posedge clk or negedge s1) if (!s1) en <= 0; else en <= a & late; always @* if (en) q = d;"),
+    "reset-chain-that-starts-half-off": (
+        "posedge clk", "reg s0 = 0, s1 = 1, en = 0; always @(posedge clk or negedge rst)\n"
+        "if (!rst) {s1, s0} <= 2'b00; else {s1, s0} <= {s0, 1'b1};\n"
+        "always @(posedge clk or negedge s1) if (!s1) en <= 0; else en <= a & late; always @* if (en) q = d;",
+        LATCH, "reg s0 = 1, s1 = 0, en = 0; always @(posedge clk or negedge rst)\n"
+        "if (!rst) {s1, s0} <= 2'b00; else {s1, s0} <= {s0, 1'b1};\n"
+        "always @(posedge clk or negedge s1) if (!s1) en <= 0; else en <= a & late; always @* if (en) q = d;"),
+    "enable-on-a-clock-with-a-delay": (
+        "posedge clk", "reg en = 0, dd = 0; wire #1 c2 = clk; always @(posedge c2) en <= a;\n"
+        "always @(posedge clk) dd <= b & late; always @* if (en) q = dd;", MAY_CHANGE,
+        "reg en = 0, dd = 0; wire #1 c2 = clk; always @(posedge c2) en <= a;\n"
+        "always @(posedge c2) dd <= b; always @* if (en) q = dd;"),
+    "enable-on-an-assigned-clock-with-a-delay": (
+        "posedge clk", "reg en = 0, dd = 0; wire c2; assign #1 c2 = clk; always @(posedge c2) en <= a;\n"
+        "always @(posedge clk) dd <= b & late; always @* if (en) q = dd;", MAY_CHANGE,
+        "reg en = 0, dd = 0; wire c2, x; assign c2 = clk; assign #1 x = b; always @(posedge c2) en <= a;\n"
+        "always @(posedge clk) dd <= b & late; always @* if (en) q = dd;"),
+    "task-that-waits": (
+        "posedge clk", "reg r = 0; task s; #1 q <= r; endtask\n"
+        "always @(posedge clk) r <= d & late; always @(posedge clk) s;", SAMPLES,
+        "reg r = 0; task s; q <= #1 r; endtask\n"
+        "always @(posedge clk) r <= #1 d & late; always @(posedge clk) s;"),
+    "task-that-calls-one-that-waits": (
+        "posedge clk", "reg r = 0; task s(input i); #1 q <= i; endtask task t; begin s(r); end endtask\n"
+        "always @(posedge clk) r <= d & late; always @(posedge clk) begin t; end", SAMPLES,
+        "reg r = 0; task s(input i); q <= i; endtask task t; begin s(r); end endtask\n"
+        "always @(posedge clk) r <= d & late; always @(posedge clk) begin t; end"),
+    "clock-from-a-task-that-waits": (
+        "posedge clk", "reg r = 0, c2; task s(input i, output o); #1 o = i; endtask always @(clk) s(clk, c2);\n"
+        "always @(posedge clk) r <= d & late; always @(posedge c2) q <= r;", SAMPLES,
+        "reg r = 0, c2; task s(input i, output o); o = i; endtask always @(clk) s(clk, c2);\n"
+        "always @(posedge c2) r <= d & late; always @(posedge c2) q <= r;"),
 }
 
 
@@ -586,6 +619,91 @@ def test_race_that_no_random_run_meets_is_refused(tmp_path, name):
         work.mkdir()
         res = formal_equiv.prove(_sv_manifest(work, ("g.v", text), ("c.v", text)))
         assert res.status == want and (want == PASS or why in str(res.items) or other and other in str(res.items)), (folder, res.items)
+
+
+def _several_files(work, golden: dict, candidate: dict, ext=".v") -> str:
+    """A manifest where each side has these files, name -> text, read in this order."""
+    sides = {}
+    for side, files in (("golden", golden), ("candidate", candidate)):
+        (work / side).mkdir(parents=True)
+        for name, text in files.items():
+            (work / side / (name + ext)).write_text(text, encoding="utf-8")
+        sides[side] = {"language": "verilog" if ext == ".v" else "systemverilog", "top": "m",
+                       "sources": [f"{side}/{name}{ext}" for name in files]}
+    path = work / "m.yml"
+    path.write_text(yaml.safe_dump({**sides, "formal": {
+        "induct_depth": 6, "bounded_depth": 12, "modules": [{"name": "m"}]}}), encoding="utf-8")
+    return str(path)
+
+
+@pytest.mark.skipif(not have("yosys"), reason="needs yosys")
+@pytest.mark.parametrize("name", RACES)
+def test_race_in_the_second_file_is_refused(tmp_path, name):
+    """Yosys prints each file by itself, and the race may be in any."""
+    clock, body, why, ordinary = RACES[name]
+    other = LATCH if name == "enable-and-reset-of-a-divided-clock" and not SOUND_SLANG else ""
+    for folder, logic, want in (("race", body, SKIP), ("ordinary", ordinary, PASS)):
+        files = {"p": "module p(input a, output y); assign y = a; endmodule\n", "m": RARE % (clock, logic),
+                 "z": "module z(input a, output y); assign y = ~a; endmodule\n"}
+        res = formal_equiv.prove(_several_files(tmp_path / folder, files, files))
+        assert res.status == want and (want == PASS or why in str(res.items) or other and other in str(res.items)), (folder, res.items)
+
+
+# A counter, its register with a delay, a latch and a synchronized reset, each in a file.
+APART = {
+    "sync": "module sync(input clk, rst_n, output ok); reg [1:0] s = 0; assign ok = s[1];\n"
+            "always @(posedge clk or negedge rst_n) if (!rst_n) s <= 0; else s <= #1 {s[0], 1'b1}; endmodule\n",
+    "count": "module count(input clk, ok, up, output reg [3:0] n = 0);\n"
+             "always @(posedge clk or negedge ok) if (!ok) n <= #1 0; else if (up) n <= #1 n + 1; endmodule\n",
+    "hold": "module hold(input clk, en, input [3:0] d, output reg [3:0] q = 0); reg e = 0; reg [3:0] dd = 0;\n"
+            "always @(posedge clk) begin e <= #1 en; dd <= #1 d; end always @* if (e) q = dd; endmodule\n",
+    "m": "module m(input clk, rst_n, up, en, output [3:0] q); wire ok; wire [3:0] n;\n"
+         "sync a(clk, rst_n, ok); count b(clk, ok, up, n); hold c(clk, en, n, q); endmodule\n"}
+
+
+@pytest.mark.parametrize("ext", [pytest.param(".v", marks=pytest.mark.skipif(
+    not have("yosys"), reason="needs yosys")), pytest.param(".sv", marks=needs_slang)])
+def test_design_in_several_files(tmp_path, ext):
+    """In any order of the files; and a difference in any of them is found."""
+    def text(files: dict) -> dict:
+        return {name: file if ext == ".v" else file.replace("always @*", "always_latch").replace("q = 0)", "q)")
+                for name, file in files.items()}
+
+    for name, change, want in (
+            ("same", {}, PASS), ("count", {"count": APART["count"].replace("n + 1", "n + 1 + (n == 1)")}, FAIL),
+            ("hold", {"hold": APART["hold"].replace("q = dd", "q = dd ^ (dd == 2)")}, FAIL)):
+        candidate = {**APART, **change}
+        res = formal_equiv.prove(_several_files(
+            tmp_path / name, text(APART), text({n: candidate[n] for n in reversed(candidate)}), ext))
+        assert res.status == want, (name, res.items)
+
+
+@pytest.mark.skipif(not have("yosys"), reason="needs yosys")
+def test_delays_in_files_with_other_time_units(tmp_path):
+    """`#1` is another time after another `timescale, which Yosys drops."""
+    reg = "module r(input clk, d, output reg o = 0); always @(posedge clk) o <= #1 d; endmodule\n"
+    top = "module m(input clk, a, b, output reg q); wire en; reg dd = 0; r u(clk, a, en);\n" \
+          "always @(posedge clk) dd <= #1 b; always @* if (en) q = dd; endmodule\n"
+    ns, ps = "`timescale 1ns/1ps\n", "`timescale 1ps/1ps\n"
+    for name, files, want in (
+            ("other", {"r": ns + reg, "m": ps + top}, SKIP), ("one-file", {"m": ns + reg + ps + top}, SKIP),
+            ("none-first", {"r": reg, "m": ps + top}, SKIP), ("same", {"r": ns + reg, "m": ns + top}, PASS),
+            ("none", {"r": reg, "m": top}, PASS), ("only-first", {"r": ns + reg, "m": top}, PASS)):
+        res = formal_equiv.prove(_several_files(tmp_path / name, files, files))
+        assert res.status == want and (want == PASS or MAY_CHANGE in str(res.items)), (name, res.items)
+
+
+def test_time_units_are_read_in_the_order_of_yosys():
+    unit, mod = "`timescale 1ns/1ps\n", "module m; endmodule\n"
+    for files, one in (
+            ([("a", unit + mod), ("b", mod)], True), ([("a", mod), ("b", unit + mod)], False),
+            ([("a.v", '`include "ts.v"\n' + mod), ("inc/ts.v", unit), ("b", unit + mod)], True),
+            ([("a.v", '`include "d.v"\n' + mod), ("d.v", "`define X\n"), ("b", unit + mod)], False),
+            ([("a", f"`ifdef A\n{unit}`else\n`timescale 1ps/1ps\n`endif\n" + mod)], False),
+            ([("a", f"// `timescale 1ps/1ps\n{unit}/* `resetall */" + mod)], True),
+            ([("a", unit + mod + "`resetall\n" + mod)], False),
+            ([("a", "`timescale  1 ns / 1ps\n" + mod), ("b", unit + mod)], True)):
+        assert races.one_time_unit(files) == one, files
 
 
 SET_BELOW = """module at_once(input c, d, output reg o); initial o = 0; always @(posedge c) o = d; endmodule

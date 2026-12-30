@@ -149,6 +149,36 @@ def _entity_twice(man: dict, root: Path, side: str) -> str:
     return ""
 
 
+def _number(text: object) -> int | None:
+    """The value of a plain number, as VHDL, Verilog or YAML have it."""
+    text = str(text).strip().replace("_", "").lower()
+    if based := re.fullmatch(r"\d*'s?([bodh])([0-9a-f]+)", text):
+        base = {"b": 2, "o": 8, "d": 10, "h": 16}[based[1]]
+        return int(based[2], base) if all(int(c, 16) < base for c in based[2]) else None
+    return int(text) if re.fullmatch(r"-?\d+", text) else {"true": 1, "false": 0}.get(text)
+
+
+def _given_values(bench: str, name: str, ignore: str) -> list[int | None] | None:
+    """The values a bench gives this parameter by its name, None for one that is no plain
+    number; None for all if it gives some by their place, which this does not follow."""
+    word = re.escape(name)
+    given = re.findall(rf"{ignore}\.\s*{word}\s*(?:\(\s*([^()]*?)\s*\)|=\s*([^;,]*?)\s*[;,])", bench) \
+        if not ignore else [(v, "") for v in re.findall(rf"{ignore}\b{word}\s*=>\s*([^,()]*?)\s*[,)]", bench)]
+    others = re.search(rf"\.\s*{word}\s*\(" if not ignore else rf"{ignore}\b{word}\s*=>", bench)
+    if not given:
+        by_place = re.search(r"#\s*\(\s*[^.\s]" if not ignore else r"(?i)\bgeneric\s+map\s*\((?![^;]*?=>)", bench)
+        return None if others or by_place else []
+    out = []
+    for value in (a or b for a, b in given):
+        set_to = [value]
+        if re.fullmatch(r"[A-Za-z_]\w*", value) and _number(value) is None:
+            # A constant of the bench.
+            set_to = re.findall(rf"{ignore}\b(?:parameter|localparam|constant)\b[^;=]*\b{value}\s*(?::[^:=;]*:)?=\s*"
+                                r"([^;,)]*)", bench)
+        out.append(_number(set_to[0]) if len(set_to) == 1 else None)
+    return out
+
+
 def _unset_params(man: dict, root: Path, sect: str, side: str) -> str:
     """Why this simulation, with no proof beside it, does not have the `params` of its side."""
     simulation = (man.get("simulation") or {}).get(sect) or {}
@@ -162,6 +192,13 @@ def _unset_params(man: dict, root: Path, sect: str, side: str) -> str:
         comment, ignore = ("--", "(?i)") if str(spec.get("language")).lower() == "vhdl" else ("//", "")
         bench = "\n".join(_text(p, comment) for p in _files(root, spec) if p not in design)
         unset = sorted(k for k in own if not re.search(rf"{ignore}\b{re.escape(str(k))}\b", bench))
+        for name, value in own.items() if not unset else ():
+            given = _given_values(bench, str(name), ignore)
+            if given == []:
+                unset.append(name)
+            elif given and _number(value) is not None and None not in given and _number(value) not in given:
+                return (f"gives '{name}' the value {given[0]}, and the `params` of the {side} say {value}: "
+                        "it simulates another configuration")
     return (f"does not set the `params` {unset} of the {side}: its bench must do that, or a wrapper"
             if unset else "")
 

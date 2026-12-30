@@ -46,16 +46,18 @@ divergence into a silent one. Identify and match across sides:
   over a wire from inputs and one register bit), from registers on one clock edge, or is the
   clock, plain or safely gated. What the latch holds may not change before that enable closes
   it. So all registers of the enable, and of a reset of the latch, are set the same way: all
-  with `<=` and the same `#` delay (a delay with a name in it, `#D`, only counts as the same
-  within one instance), or in one block with `=`. An asynchronous reset of theirs
-  comes from an input, or from a chain of registers that the clock can only release. Else
-  L2 SKIPs.
+  with `<=` and the same `#` delay, or in one block with `=`. A delay with a name in it
+  (`#D`), or any delay if the files have more than one `` `timescale ``, only counts as the
+  same within one instance. Their clock may not have a `#` delay that the clock of what the
+  latch holds lacks. An asynchronous reset of theirs comes from an input, or from a chain of
+  registers that the clock can only release, also from its start values. Else L2 SKIPs.
 - **Clocks that arrive late**: every VHDL signal assignment on the way of a clock
   (`clk2 <= clk;`, `nclk <= not clk;`, `gclk <= clk and en;`) delays it by a delta cycle, and
   in Verilog so does `<=` in a block without an edge, or a `#` delay (also `wire #1 c2;`). A register on such a
   clock that samples one on the original clock gets the new value in simulation, so L2
   SKIPs. Two groups of registers that do not read each other are fine. A clocked block that
-  waits before it reads (`@(posedge clk) #1 q <= d;`) SKIPs too; `q <= #1 d` is fine.
+  waits before it reads (`@(posedge clk) #1 q <= d;`), also in a task that it calls, SKIPs
+  too; `q <= #1 d` is fine.
 - **Inputs at a clock edge**: an input, a reset included, is taken not to change in the
   very instant of a clock edge, and an input that gates a clock to change only while the
   clock is held. Inputs that together make a reset, a clock or the enable of a latch are
@@ -159,8 +161,13 @@ divergence into a silent one. Identify and match across sides:
   edge may not have applied it. Set `end_ps` to end before it.
 - In L3b `z` is not `x`, a weak `H` or `L` is 1 or 0, and `U` agrees with `x` and `z`. Reals
   are compared to 9 digits. A signal that is x all the time SKIPs.
+- L3b compares times in steps of 1 ps, or finer if both files are. A side with a coarser
+  `` `timescale `` had to round its own times.
+- L3a compares the trace lines byte by byte, blanks at the end included.
 - **L3** stops at `$stop` as at `$finish`, and a bench that runs for more than an hour is an
-  error. Without a proof beside it, the bench must set the `params` of each side itself.
+  error. Without a proof beside it, the bench must set the `params` of each side itself, on an
+  instance (`#(.W(8))`, `generic map (W => 8)`, `defparam`) and to the value in the manifest.
+  A value given by its place, or computed, is not checked.
 - A Verilog memory that Yosys turns into registers (one with an async reset, for
   example) SKIPs if an index has more bits than it needs: Yosys cuts the index, so a
   write past the end would hit another word. Write `m[a[1:0]]` on a copy.

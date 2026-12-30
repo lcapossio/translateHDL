@@ -931,8 +931,12 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
     if status in (PASS, BOUNDED, FAIL):         # a wrong netlist may differ from a right one
         for side, (_, why) in simulated.items():
             if why:
-                detail += f"; the {side}'s netlist was not simulated next to its source: {why}"
+                detail += f"; {_unsimulated(side)}: {why}"
     return status, detail
+
+
+def _unsimulated(side: str) -> str:
+    return f"the {side}'s netlist was not simulated next to its source"
 
 
 def _vhdl_names(root: Path, side: dict, wrapper: str | None) -> frozenset[str] | None:
@@ -1208,7 +1212,14 @@ def _prove_views(root: Path, man: dict, gold_top: str, gate_top: str, gparams: d
         if len(views) > 1:
             detail = f"with{'' if synthesis else 'out'} SYNTHESIS defined: {detail}"
         found.append((status, detail))
-    return min(found, key=lambda f: (FAIL, SKIP, BOUNDED, PASS).index(f[0]))
+    status, detail = min(found, key=lambda f: (FAIL, SKIP, BOUNDED, PASS).index(f[0]))
+    if status in (PASS, BOUNDED):
+        for _, other in found:          # what the other one could not check
+            for side in ("golden", "candidate"):
+                if _unsimulated(side) in other and _unsimulated(side) not in detail:
+                    where = other.partition(":")[0]
+                    detail += f"; {where}, {_unsimulated(side)}" + other.partition(_unsimulated(side))[2].partition("; the ")[0]
+    return status, detail
 
 
 def _yosys_has_unescape(root: Path) -> bool:

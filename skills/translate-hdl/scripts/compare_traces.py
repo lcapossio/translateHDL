@@ -32,6 +32,7 @@ from _common import (
     cli_main,
     load_manifest,
     manifest_root,
+    printable,
     resolve_include_dirs,
     resolve_sources,
     simulation_side,
@@ -57,7 +58,8 @@ def _cocotb_interp() -> str:
 
 
 def _trace_lines(stdout: str, marker: str) -> list[str]:
-    return [ln.strip() for ln in stdout.splitlines() if ln.startswith(marker)]
+    # Not splitlines() or strip(): a bench may print any character of a value.
+    return [ln.removesuffix("\r") for ln in stdout.split("\n") if ln.startswith(marker)]
 
 
 def _include_args(root: Path, side: dict) -> list[str]:
@@ -83,9 +85,9 @@ def _run_cocotb(root: Path, side: dict, bench: Path, build_dir: Path,
     ]
     print("+ " + " ".join(cmd), flush=True)
     proc = subprocess.run(cmd, cwd=str(root), capture_output=True, check=False,
-                          encoding="utf-8", errors="replace")
-    sys.stdout.write(proc.stdout)
-    sys.stderr.write(proc.stderr)
+                          encoding="utf-8", errors="surrogateescape")
+    sys.stdout.write(printable(proc.stdout))
+    sys.stderr.write(printable(proc.stderr))
     if proc.returncode == 77:
         raise ToolMissing(["cocotb and its simulator (see the message above)"])
     if proc.returncode != 0:
@@ -142,8 +144,8 @@ def compare(manifest_path: str) -> LayerResult:
         if tmp is not None:
             shutil.rmtree(tmp, ignore_errors=True)
 
-    print("\n-- golden trace --\n" + "\n".join(golden))
-    print("\n-- candidate trace --\n" + "\n".join(candidate))
+    print("\n-- golden trace --\n" + printable("\n".join(golden)))
+    print("\n-- candidate trace --\n" + printable("\n".join(candidate)))
 
     if not golden:
         res.add("trace", FAIL, f"{COULD_NOT_RUN}golden produced no '{marker.strip()}' lines")

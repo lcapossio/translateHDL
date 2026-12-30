@@ -401,8 +401,10 @@ def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | No
             why = re.findall(r"(?m)^ERROR: .*", parsed)
             raise ToolMissing([f"a Yosys that can build '{top}': "
                                f"{why[-1] if why else parsed[-300:]}"])
+        one_unit = races.one_time_unit((f, (Path(root) / f).read_text(encoding="utf-8", errors="replace"))
+                                       for f in races.files_read(parsed))
         _refuse_race(races.in_verilog(*(f.read_text(encoding="utf-8", errors="surrogateescape")
-                                        for f in names[2:]), parsed))
+                                        for f in names[2:]), parsed, one_unit))
         if stale := sv_feedback.stale_locals(live):
             name = re.sub(r"\$(?:func|task)\$.*?\$\d+\.", ".", stale[0]).replace(".$result", "")
             raise ToolMissing([f"a Yosys that keeps what an earlier call left in '{name}': this "
@@ -638,7 +640,8 @@ class Verilog(Language):
             out = Path(tmp) / "bench.vvp"
             self._compile(root, top, sources, out, include_dirs, std or self.default_std)
             # -n: `$stop` would wait for a command.
-            return run_capture([tool("vvp"), "-n", str(out), *(plusargs or [])], root, timeout=SIM_TIMEOUT)
+            return run_capture([tool("vvp"), "-n", str(out), *(plusargs or [])], root, timeout=SIM_TIMEOUT,
+                               errors="surrogateescape")
 
     def simulate_vcd(self, root, top, sources, vcd, *, std=None, include_dirs=None) -> str:
         # The bench must honour +WAVE=<path>. Give the receiving reg room
@@ -1166,7 +1169,8 @@ class Vhdl(Language):
             run([tool("ghdl"), "-e", *options, "-o", str(program), top], root)
             # A GHDL that compiles makes a program, the others run the library.
             start = [str(program)] if program.exists() else [tool("ghdl"), "-r", *options, top]
-            return run_capture([*start, "--assert-level=error", *args], root, timeout=SIM_TIMEOUT)
+            return run_capture([*start, "--assert-level=error", *args], root, timeout=SIM_TIMEOUT,
+                               errors="surrogateescape")
 
     def simulate(self, root, top, sources, *, std="08", plusargs=None,
                  include_dirs=None) -> str:

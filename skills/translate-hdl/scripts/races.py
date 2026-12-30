@@ -103,6 +103,7 @@ class Source:
     peeked: frozenset[str] = frozenset()        # read as `u.q` from outside
     # name without scopes -> the delays of the `<=` that set it, "" for none
     delays: dict[str, set[str]] = field(default_factory=dict)
+    one_unit: bool = True               # whether `#1` is the same time in every module
 
 
 _A_LATCH = re.compile(r"(?m)^ +cell \$(?:ad|d)latch")
@@ -553,11 +554,34 @@ class _Races:
             closes = self._delays_of(b for bits in by.values() for b in bits)
             if closes != {""} and len(closes | self._delays_of(held)) > 1:
                 return self._latch_name(i)
-            # `#D` may be another time in another instance.
-            if any(re.search(r"[A-Za-z_]", d) for d in closes) and len({
+            if self._closes_late(by, held):
+                return self._latch_name(i)
+            # `#D` may be another time in another instance, and `#1` with another `timescale.
+            if any(re.search(r"[A-Za-z_]", d) or d and not self.source.one_unit for d in closes) and len({
                     self.unit(wire) for b in held.union(*by.values()) for wire in self._set_as(b)}) > 1:
                 return self._latch_name(i)
         return ""
+
+    def _closes_late(self, enables: Iterable[int], held: set[Bit]) -> bool:
+        """Whether an edge gets to a register that makes the enable by a net with a delay,
+        and to one that makes what the latch holds without it."""
+        net = self.net
+
+        def arrives(i: int) -> dict[Event, frozenset[Bit]]:
+            """What changes a register -> the nets with a delay on its way there."""
+            out = {}
+            for port in ("CLK", *RESETS):
+                # Not `pins`, which has the nets behind all that is only connected.
+                for bit in net.mod.bits(net.mod.cells[i][1].get(port, "")):
+                    root = net.edge(net.root(bit), self._level(i, port))
+                    out[net.event(*root) or root] = net._delays([bit], self._is_delayed)
+            return out
+
+        if not self.source.delayed:
+            return False
+        data = [arrives(net.driver[b]) for b in held]
+        return any(not late <= other[event] for i in enables for event, late in arrives(i).items()
+                   for other in data if event in other)
 
     def _comes_free(self, reset: tuple[Bit, bool]) -> bool:
         """Whether the clock can only end this reset, so that nothing changes by it."""
@@ -794,9 +818,11 @@ _TOKEN = re.compile(rf"\\\S+|[A-Za-z_][\w$]*|<=|{_DELAY}|\S")
 
 def _blocks_that_wait(text: str) -> Iterator[str]:
     """The `always` blocks with a delay that is not a part of an assignment."""
-    for m in _BLOCK.finditer(text):
-        if any(not m[1][:d.start()].rstrip().endswith("=") for d in re.finditer(_DELAY, m[1])):
-            yield m[1]
+    yield from (m[1] for m in _BLOCK.finditer(text) if _waits(m[1]))
+
+
+def _waits(statements: str) -> bool:
+    return any(not statements[:d.start()].rstrip().endswith("=") for d in re.finditer(_DELAY, statements))
 
 
 def _code(preprocessed: str) -> str:
@@ -807,11 +833,46 @@ def _code(preprocessed: str) -> str:
     return re.sub(r"@\s*\((?:[^()]|\([^()]*\))*\)", lambda m: re.sub(r"\bor\b", ",", m[0]), text)
 
 
+def _tasks_that_wait(text: str) -> dict[str, str]:
+    """Name -> text of the tasks with such a delay, also in a task that they call: see _late_text."""
+    tasks = {m[1]: m[2] for m in re.finditer(
+        r"\btask\b\s*(?:automatic\b\s*)?(\\\S+|[A-Za-z_][\w$]*)(.*?)\bendtask\b", text, re.DOTALL)}
+    found = {name: body for name, body in tasks.items() if _waits(body)}
+    while more := {name: late for name, body in tasks.items() if name not in found
+                   and (late := _late_text(body, found))}:
+        found |= more
+    return found
+
+
+def _late_text(text: str, tasks: dict[str, str]) -> str:
+    """These statements with the tasks that they call, "" if none of those is in `tasks`."""
+    called = {name: call for name in tasks if (call := _calls(text, name))}
+    # An argument may be an output.
+    return "\n".join([text, *(tasks[name] for name in called), *(
+        f"; {arg} = 0;" for call in called.values() for arg in _NAME.findall(call)[1:])]) if called else ""
+
+
+def _calls(text: str, task: str) -> str:
+    """The call of a task with its arguments, "" if there is none."""
+    call = re.search(rf"(?<![\w$\\]){re.escape(task)}(?![\w$])\s*(?:\([^;]*)?;", text)
+    return call[0] if call else ""
+
+
+def _late_blocks(text: str) -> Iterator[tuple[str, str]]:
+    """The `always` blocks that wait, themselves or in a task, and the text of what they then set."""
+    for block in _blocks_that_wait(text):
+        yield block, block
+    tasks = _tasks_that_wait(text)
+    for m in _BLOCK.finditer(text) if tasks else ():
+        if late := _late_text(m[1], tasks):
+            yield m[1], late
+
+
 def samples_late(preprocessed: str) -> str:
     """What a clocked block sets that waits before it reads: `@(posedge clk) #1 q <= d;`."""
-    return next((_NAME.findall(t[1])[0] for block in _blocks_that_wait(_code(preprocessed))
+    return next((_NAME.findall(t[1])[0] for block, late in _late_blocks(_code(preprocessed))
                  if re.search(r"@\s*\([^)]*\b(?:pos|neg)edge\b", block)
-                 for t in _TARGET.finditer(block)), "")
+                 for t in _TARGET.finditer(late)), "")
 
 
 def non_blocking_delays(preprocessed: str) -> dict[str, set[str]]:
@@ -841,8 +902,8 @@ def delayed_nets(preprocessed: str) -> set[str]:
     text = _code(preprocessed)
     if "#" not in text:
         return out
-    for block in _blocks_that_wait(text):
-        out |= {n for t in _TARGET.finditer(block) for n in _NAME.findall(t[1])}
+    for _, late in _late_blocks(text):
+        out |= {n for t in _TARGET.finditer(late) for n in _NAME.findall(t[1])}
     for m in _DELAYED_WIRE.finditer(text):      # `wire #1 a;` delays every `assign` to it
         out |= {n for part in m[1].split(",") for n in re.findall(r"^\s*([A-Za-z_][\w$]*)[^=]*$", part)}
     for m in _DELAYED_NET.finditer(text):
@@ -857,11 +918,48 @@ def delayed_nets(preprocessed: str) -> set[str]:
     return out
 
 
-def in_verilog(before: str, raw: str, after: str, parsed: str) -> str:
+_DUMPED = re.compile(r"-- Verilog code after preprocessor --\n(.*?)-- END OF DUMP --", re.DOTALL)
+
+
+def files_read(parsed: str) -> list[str]:
+    """The files that `read_verilog -ppdump` read, also by an `include, in their order."""
+    return [name for text in _DUMPED.findall(parsed) for name in re.findall(r'`file_push "([^"\n]*)"', text)]
+
+
+_OF_UNITS = re.compile(r"""//[^\n]*|/\*.*?\*/|`include\s*"(?P<file>[^"\n]*)"|"(?:[^"\\\n]|\\.)*"|"""
+                       r"`timescale(?P<unit>[^/\n]*)|(?P<reset>`resetall\b)|(?P<module>\b(?:macro)?module\b)", re.DOTALL)
+
+
+def one_time_unit(files: Iterable[tuple[str, str]]) -> bool:
+    """Whether all modules count their delays in one unit: Yosys drops each `timescale.
+    `files`: the name and text of each, in the order in which they are read. A `timescale
+    that an `ifdef may leave out counts too."""
+    units, todo, now = set(), list(files), None
+
+    def read(text: str) -> None:
+        nonlocal now
+        for m in _OF_UNITS.finditer(text):
+            if m["unit"] is not None:
+                now = "".join(m["unit"].split())
+                units.add(now)
+            elif m["reset"]:
+                now = None
+            elif m["module"]:
+                units.add(now)
+            elif m["file"] and todo and todo[0][0].replace("\\", "/").endswith(m["file"].rpartition("../")[2]):
+                read(todo.pop(0)[1])
+
+    while todo:
+        read(todo.pop(0)[1])
+    return len(units) < 2
+
+
+def in_verilog(before: str, raw: str, after: str, parsed: str, one_unit: bool = True) -> str:
     """Why this design has several meanings, or "". The netlist is flat, `before`
-    and `after` `proc` (`raw`: see _check); `parsed`: a `read_verilog -dump_ast1 -ppdump` output."""
+    and `after` `proc` (`raw`: see _check); `parsed`: a `read_verilog -dump_ast1 -ppdump` output,
+    with a text for each file; `one_unit`: see one_time_unit."""
     text = _Text(parsed)
-    code = parsed.partition("-- Verilog code after preprocessor --")[2].partition("-- END OF DUMP --")[0]
+    code = "\n".join(_DUMPED.findall(parsed))
     delayed = delayed_nets(code)
     if late := samples_late(code):
         return (f"one meaning for '{late}': a clocked block waits (`#`) before it reads, so it samples "
@@ -908,7 +1006,8 @@ def in_verilog(before: str, raw: str, after: str, parsed: str) -> str:
         owner=lambda *bit: next(iter(owners[bit])) if len(owners.get(bit, ())) == 1 else None,
         at_once=set_with_equals, passing=passing,
         writers=lambda name: len(owners.get((name, 0), ())),
-        late=lambda *bit: bit in late, delayed=frozenset(delayed), delays=non_blocking_delays(code)), raw)
+        late=lambda *bit: bit in late, delayed=frozenset(delayed), delays=non_blocking_delays(code),
+        one_unit=one_unit), raw)
 
 
 def _is_clocked(process: list[str]) -> bool:

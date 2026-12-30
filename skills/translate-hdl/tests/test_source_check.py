@@ -25,6 +25,41 @@ VHDL = (USE + "entity m is port(a: in std_logic_vector(%d downto 0); y: out std_
         "end; architecture r of m is begin y <= %s; end;\n")
 VERILOG = "module m(input [%d:0] a, output [%d:0] y); assign y = %s; endmodule\n"
 
+# With a bit of the port as a clock, its other bits are data like any other.
+CLOCKED_BY_A_BIT = "module m(input [39:0] a, output reg q = 0, output [39:0] y);\n" \
+                   "always @(posedge a[0]) q <= ~q; assign y = a & %s; endmodule\n"
+
+
+@needs_all
+@pytest.mark.parametrize(("given", "want"), (("'hfffff000", SKIP), ("40'hfffffff000", PASS)))
+def test_bits_beside_a_clock_are_changed(tmp_path, given, want):
+    """Yosys extends the sign of a literal without a size."""
+    res = _prove(tmp_path, ("g.v", CLOCKED_BY_A_BIT % given), ("c.v", CLOCKED_BY_A_BIT % "40'hfffffff000"))
+    assert res.status == want and (UNLIKE in str(res.items)) == (want == SKIP), res.items
+
+
+@needs_all
+def test_note_of_the_other_view_is_kept(tmp_path):
+    """What the netlist without `SYNTHESIS` was not simulated for is said too."""
+    stop = "`ifdef SYNTHESIS\n`else\n// synopsys translate_off\ninitial #2 $finish;\n" \
+           "// synopsys translate_on\n`endif\nendmodule"
+    text = VERILOG % (0, 0, "a")
+    res = _prove(tmp_path, ("g.v", text.replace("endmodule", stop)), ("c.v", text))
+    detail = str(res.items)
+    assert res.status == PASS and "without SYNTHESIS defined, the golden" in detail, detail
+    assert detail.count(UNCHECKED) == 1, detail
+
+
+@needs_all
+@pytest.mark.parametrize(("at", "want"), (("{1'b1, a}", FAIL), ("{a, a}", FAIL), ("{1'b0, a}", PASS), ("{a, 1'b0}", PASS)))
+def test_read_past_the_end_at_a_partly_constant_address(tmp_path, at, want):
+    """Of three words, so address 3 reads an x and the candidate is 0."""
+    text = "module m(input a, output y); %s endmodule\n"
+    memory = f"reg x [0:2]; initial begin x[0] = 0; x[1] = 0; x[2] = 0; end assign y = x[{at}];"
+    res = _prove(tmp_path, ("g.v", text % "assign y = 0;"), ("c.v", text % memory))
+    assert res.status == want, res.items
+
+
 # Expressions that a front end of a tested version builds wrong: the golden, what
 # it is in simulation, and what the netlist does (which L2 used to prove).
 MISBUILT = {

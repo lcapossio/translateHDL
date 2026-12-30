@@ -371,6 +371,37 @@ def test_waveform_with_changes_closer_than_a_picosecond_is_not_compared(tmp_path
         compare_waveforms.parse_vcd(vcd, {"s": "tb.s"})
 
 
+@needs_icarus
+def test_waveform_times_below_a_picosecond_are_compared(tmp_path):
+    bench = (BENCH % ("reg e = 0;", "initial begin #%d e = 1; #4000 $finish; end")).replace("1ps/1ps", "1fs/1fs")
+    for late, want in ((1400, FAIL), (1100, PASS)):
+        got, res = _waves(tmp_path, bench % 1100, bench % late, {"e": ("tb.e", "tb.e")}, end_ps=4)
+        assert got["e"] == want and (want == PASS or "@1.1ps" in str(res.items)), res.items
+
+
+def test_waveform_times_are_rounded_to_those_of_the_coarser_file(tmp_path):
+    files = [tmp_path / name for name in ("fs.vcd", "ps.vcd", "ns.vcd")]
+    for path in files:
+        path.write_text(f"$timescale\n  1 {path.stem}\n$end\n$enddefinitions $end\n#0\n", encoding="utf-8")
+    fs, ps, ns = files
+    assert compare_waveforms.time_step(fs, fs) == 0.001
+    assert compare_waveforms.time_step(fs, ps) == compare_waveforms.time_step(ns, ns) == 1
+
+
+@needs_icarus
+@pytest.mark.parametrize(("one", "two"), ((0x80, 0x81), (0x20, 0x09), (0x0c, 0x0b), (0x85, 0x1c)))
+def test_trace_of_any_character_is_compared(tmp_path, one, two):
+    """Bytes that are no text, blanks at the end, and what Python calls the end of a line."""
+    bench = 'module tb; reg [7:0] c = %d; initial $display("TRACE %%c", c); endmodule\n'
+    for name, value in (("golden", one), ("candidate", two), ("same", one)):
+        (tmp_path / f"tb_{name}.v").write_text(bench % value, encoding="utf-8")
+    for other, want in (("candidate", FAIL), ("same", PASS)):
+        man = _manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 1, simulation={"trace": {
+            side: {"language": "verilog", "top": "tb", "sources": [f"tb_{name}.v"]}
+            for side, name in (("golden", "golden"), ("candidate", other))}})
+        assert compare_traces.compare(man).status == want
+
+
 def test_waveform_value_of_an_unknown_kind_is_not_skipped_over(tmp_path):
     vcd = tmp_path / "w.vcd"
     vcd.write_text("$timescale 1 ps $end\n$scope module tb $end\n$var string 1 ! s $end\n"
@@ -840,6 +871,35 @@ def test_parameters_that_no_simulation_sets_are_refused(tmp_path, monkeypatch):
             refused = not ok and only == "L3a" or proven
             assert _refused_without_man(monkeypatch, man, only) == refused, (bench, proven, only)
         assert not (proven and _refused_without_man(monkeypatch, man, "L2,L3a"))
+
+
+def test_parameters_that_a_simulation_sets_to_another_value_are_refused(tmp_path, monkeypatch):
+    use, head = "cnt #(.W(%s)) u", "module tb;"
+    benches = {
+        "other": (use % 4, "", "another configuration"), "same": (use % 8, "", ""), "based": (use % "32'h0000_0008", "", ""),
+        "constant": (use % "N", "localparam N = 8;", ""), "other-constant": (use % "N", "localparam N = 4;", "another"),
+        "computed": (use % "N * 2", "localparam N = 4;", ""), "by-place": ("cnt #(8) u", "// W\nwire W;", ""),
+        "defparam": ("defparam u.W = 8; cnt u", "", ""), "several": (use % 4 + "2(); " + use % 8, "", ""),
+        "only-named": ("cnt u", "localparam W = 8;", "does not set the `params`")}
+    for name, (made, before, why) in benches.items():
+        (tmp_path / f"{name}.v").write_text(TB_VERILOG.replace("cnt u", made).replace(head, head + before), encoding="utf-8")
+
+        def change(data):
+            for side in ("golden", "candidate"):
+                data[side]["params"] = {"W": 8}
+            del data["formal"]
+        man = _changed(tmp_path, change, simulation=_traced(f"{name}.v"))
+        res = manifest_mod.run(man)
+        assert (res.status == PASS) == (not why) and why in str(res.items), (name, res.items)
+        assert _refused_without_man(monkeypatch, man, "L3a") == bool(why), name
+
+
+def test_values_that_a_bench_gives_a_generic():
+    for text, want in (
+            ("u: entity work.m generic map (W => 8, D => 2) port map (a);", [8]), ("generic map(w=>16#8#)", [None]),
+            ("constant N : integer := 8; generic map (W => N)", [8]), ("generic map (8) port map (a)", None),
+            ("signal w : bit; u: m port map (a);", [])):
+        assert manifest_mod._given_values(text, "W", "(?i)") == want, text
 
 
 def test_manifest_without_what_it_needs_fails(tmp_path):

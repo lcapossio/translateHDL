@@ -22,6 +22,7 @@ manifest:
 
 from __future__ import annotations
 
+import itertools
 import math
 import os
 import re
@@ -99,7 +100,19 @@ def same_value(one: Value, two: Value) -> bool:
     return all(a == b or (a + b).strip("u") in ("x", "z") for a, b in zip(one, two, strict=True))
 
 
-def parse_vcd(path: Path, wanted: dict[str, str]) -> dict[str, list[tuple[int, Value]]]:
+def time_step(*vcds: Path) -> float:
+    """In ps, the steps in which to compare the times of these files: 1, or less if all
+    of them are finer. One that is not had to round its times."""
+    found = []
+    for path in vcds:
+        with path.open() as file:
+            head = "".join(itertools.takewhile(lambda line: "$enddefinitions" not in line, file))
+        found.append(timescale_to_ps(" ".join(head.split())))
+    return min(1.0, max(found))
+
+
+def parse_vcd(path: Path, wanted: dict[str, str], step: float = 1.0) -> dict[str, list[tuple[int, Value]]]:
+    """Name -> its changes, each with the time in steps of `step` ps."""
     lines = path.read_text().splitlines()
     scale_ps = None
     scopes: list[str] = []
@@ -162,15 +175,15 @@ def parse_vcd(path: Path, wanted: dict[str, str]) -> dict[str, list[tuple[int, V
             comment = comment and not s.endswith("$end")
         elif re.fullmatch(r"#\d+", s):
             exact = int(s[1:])
-            now = round(exact * scale_ps)
+            now = round(exact * scale_ps / step)
         elif change := read_value(s):
             code, value = change
             if code in changes:
                 before, last[code] = last.get(code), (now, exact)
                 if before and before[0] == now and before[1] != exact:
-                    raise ToolMissing(["a comparison finer than 1 ps, for "
+                    raise ToolMissing([f"a comparison finer than {step:g} ps, for "
                                        + ", ".join(sorted(n for n, c in codes.items() if c == code))
-                                       + f", which changes twice within {now} ps"])
+                                       + f", which changes twice within {now * step:.12g} ps"])
                 changes[code].append((now, now if code in events else value))
         elif s.split()[-1] in changes and not s.startswith("$"):
             raise ToolMissing([f"a value of a kind this reads, not `{s[:60]}`, for "
@@ -179,12 +192,12 @@ def parse_vcd(path: Path, wanted: dict[str, str]) -> dict[str, list[tuple[int, V
     return {name: changes[code] for name, code in codes.items()}
 
 
-def end_of_vcd(path: Path) -> int:
+def end_of_vcd(path: Path, step: float = 1.0) -> int:
     """The last time in it: a signal may well be silent long before."""
     text = path.read_text()
     scale = re.search(r"\$timescale.*?\$end", text, re.DOTALL)
     times = re.findall(r"(?m)^#(\d+)", text)
-    return round(int(times[-1]) * timescale_to_ps(scale.group(0))) if scale and times else 0
+    return round(int(times[-1]) * timescale_to_ps(scale.group(0)) / step) if scale and times else 0
 
 
 def value_at(changes: list[tuple[int, Value]], t: int) -> Value:
@@ -253,7 +266,6 @@ def compare(manifest_path: str) -> LayerResult:
     signals: dict[str, list[str]] = spec.get("signals") or {}
     if not signals:
         raise ValueError("waveform: `signals` names nothing to compare")
-    start_ps = int(spec.get("start_ps", 0))
 
     cocotb_bench: Path | None = None
     if spec.get("cocotb_bench"):
@@ -273,18 +285,23 @@ def compare(manifest_path: str) -> LayerResult:
                build_dir=(tmp / "cocotb_candidate") if cocotb_bench else None,
                side_label="candidate")
 
-        golden = parse_vcd(gvcd, {n: p[0] for n, p in signals.items()})
-        candidate = parse_vcd(cvcd, {n: p[1] for n, p in signals.items()})
+        step = time_step(gvcd, cvcd)
+        golden = parse_vcd(gvcd, {n: p[0] for n, p in signals.items()}, step)
+        candidate = parse_vcd(cvcd, {n: p[1] for n, p in signals.items()}, step)
 
-        stops = {"golden": end_of_vcd(gvcd), "candidate": end_of_vcd(cvcd)}
-        want_ps = int(spec.get("end_ps", max(stops.values())))
-        end_ps = min(want_ps, *stops.values())
-        if start_ps >= end_ps:
-            raise ValueError(f"waveform: nothing to compare, start_ps {start_ps} is not before "
-                             f"the end ({end_ps} ps)")
+        def ps(at: int) -> str:
+            return f"{at * step:.12g}"
+
+        stops = {"golden": end_of_vcd(gvcd, step), "candidate": end_of_vcd(cvcd, step)}
+        start = round(int(spec.get("start_ps", 0)) / step)
+        wanted = round(int(spec["end_ps"]) / step) if "end_ps" in spec else max(stops.values())
+        end = min(wanted, *stops.values())
+        if start >= end:
+            raise ValueError(f"waveform: nothing to compare, start_ps {ps(start)} is not before "
+                             f"the end ({ps(end)} ps)")
         for side, stop in stops.items():
-            if stop < want_ps:
-                res.add("window", SKIP, f"the {side} simulation stops at {stop} ps, before {want_ps} "
+            if stop < wanted:
+                res.add("window", SKIP, f"the {side} simulation stops at {ps(stop)} ps, before {ps(wanted)} "
                                         "ps: what comes after is not compared (run it longer, or "
                                         "set end_ps to where both still run)")
         for name in signals:
@@ -300,28 +317,28 @@ def compare(manifest_path: str) -> LayerResult:
                     continue
                 # What it did before the window is not compared.
                 for side in (golden, candidate):
-                    side[name] = [(t, v) for t, v in side[name] if t >= start_ps]
+                    side[name] = [(t, v) for t, v in side[name] if t >= start]
             times = sorted({t for ch in (golden[name], candidate[name])
-                            for t, _ in ch if start_ps < t <= end_ps} | {start_ps})
+                            for t, _ in ch if start < t <= end} | {start})
             diff = next((t for t in times if not same_value(
                 value_at(golden[name], t), value_at(candidate[name], t))), None)
             unknown = [side for side, ch in (("golden", golden[name]), ("candidate", candidate[name]))
-                       if not ever_known(ch, start_ps, end_ps)]
+                       if not ever_known(ch, start, end)]
             if diff is None and unknown:
                 res.add(name, SKIP, f"never known (x) in the {' and the '.join(unknown)}: nothing to compare "
                                     "(does the bench reset the design?)")
             elif diff is None:
                 res.add(name, PASS)
-            elif diff > start_ps and any(
+            elif diff > start and any(
                     stop == diff and all(t != diff for t, _ in ch) for stop, ch in
                     ((stops["golden"], golden[name]), (stops["candidate"], candidate[name]))):
                 # A simulator that stops in an instant may not have finished it.
-                res.add(name, SKIP, f"only one side changes @{diff}ps, where the other stops; "
+                res.add(name, SKIP, f"only one side changes @{ps(diff)}ps, where the other stops; "
                                     "set end_ps to end before it")
             else:
-                res.add(name, FAIL, f"@{diff}ps golden={value_at(golden[name], diff)} "
+                res.add(name, FAIL, f"@{ps(diff)}ps golden={value_at(golden[name], diff)} "
                                     f"candidate={value_at(candidate[name], diff)}")
-        res.detail = f"{len(signals)} signals, {start_ps}..{end_ps} ps"
+        res.detail = f"{len(signals)} signals, {ps(start)}..{ps(end)} ps"
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

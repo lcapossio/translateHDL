@@ -110,6 +110,7 @@ class Netlist:
             k.startswith(("$memwr", "$memrd")) and is_on(mod.params[i].get("CLK_ENABLE")))]
         self._readers: dict[Bit, set[int]] | None = None
         self._fixed: Values | None = None
+        self._starts: dict[Bit, Bit | str] | None = None
         self._follows: dict[Bit, tuple[Bit, bool] | None] = {}
         self._waits: set | None = None
         self._passed: dict[tuple[int, bool], set] = {}
@@ -120,6 +121,13 @@ class Netlist:
         self._named = {self.root((wire, at)) for wire in mod.source for at in range(mod.widths[wire])}
         # The units that `flatten` dissolved, for a name's scope.
         self.units = {name.lstrip("\\") for name in mod.instances}
+
+    def _start(self, bit: Bit) -> bool | None:
+        """The start value of a register's bit, None if it has none."""
+        if self._starts is None:
+            self._starts = {self.root(b): value for wire, given in self.mod.init.items()
+                            for b, value in zip(self.mod.bits(wire), self.mod.bits(given), strict=False)}
+        return self.level(self._starts.get(bit, "x"), {})
 
     def memory(self, i: int) -> str:
         return self.mod.params[i].get("MEMID", "").strip('"').lstrip("\\")
@@ -742,7 +750,7 @@ class Netlist:
     def _only_released(self, bit, reset, active: bool) -> bool:
         """Whether a clock edge can only end this reset, as in a synchronizer: registers
         in a row, which the same reset gives one value and a constant the other."""
-        first, seen, given = self.driver[bit], set(), set()
+        first, seen, given, starts = self.driver[bit], set(), set(), []
         while bit not in seen:
             seen.add(bit)
             i = self.driver.get(bit)
@@ -753,6 +761,10 @@ class Netlist:
             on = self.level(self.pins[i]["AD"][at], self.fixed) if "ALOAD" in self.pins[i] else \
                 re.sub(r".*'", "", self.mod.params[i].get("ARST_VALUE", ""))[at:][:1] == "1"
             given.add(on)
+            starts.append(self._start(bit))
+            # A start value that differs would come through, and switch the reset on.
+            if (starts[0] is None) != (starts[-1] is None) or len(starts) > 1 and starts[-2] != on == starts[-1]:
+                return False
             if on is None or len(given) > 1 or len(seen) == 1 and self.level(reset, self.settled({bit: on})) != active:
                 return False
             source = self.pins[i]["D"][at]
@@ -850,8 +862,8 @@ class Netlist:
                     start += self.outputs(i)
             elif kind.startswith("$memrd"):
                 words = self.mod.memories.get(self.memory(i), 0)
-                low = {b for b in pins["ADDR"] if not isinstance(b, str)}
-                if words < 1 << len(low):
+                highest = sum(1 << at for at, b in enumerate(reversed(pins["ADDR"])) if b != "0")
+                if words <= highest:
                     start += self.outputs(i)
         moving = self.spread(start, True)
         for i in range(len(self.kinds)):

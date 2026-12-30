@@ -25,6 +25,7 @@ import random
 import re
 import tempfile
 import xml.etree.ElementTree as ET
+from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -174,8 +175,12 @@ def plan(mod: rtlil.Module, known: dict[str, str], ports: list[Port],
     by_name = {p.name: p for p in ports}
     clocks, resets = sorted(decide.clocks), sorted(decide.resets)
     others = sorted(decide.timing - decide.clocks)
-    single = {decide.names[wire] for wire, _ in decide.timing}
-    data = [p for p in ports if p.is_input and p.name not in single]
+    # The bits of a port that change one at a time; its other bits are data.
+    single: dict[str, int] = defaultdict(int)
+    for wire, at in decide.timing:
+        single[decide.names[wire]] |= 1 << at
+    data = [p for p in ports if p.is_input and (
+        not single[p.name] if p.name in limits else single[p.name] != (1 << p.width) - 1)]
     numbers = _constants(mod)
     now = {p.name: 0 for p in ports if p.is_input}
     for name, (low, high) in limits.items():
@@ -186,6 +191,12 @@ def plan(mod: rtlil.Module, known: dict[str, str], ports: list[Port],
     result = Plan(ports, dict(now))
 
     def value(port: Port) -> int:
+        return others_kept(port, any_value(port))
+
+    def others_kept(port: Port, new: int) -> int:
+        return new & ~single[port.name] | now[port.name] & single[port.name]
+
+    def any_value(port: Port) -> int:
         if port.name in limits:
             low, high = limits[port.name]
             return _encode(rng.choice([low, high, rng.randint(low, high), rng.randint(low, high)]),
@@ -210,7 +221,7 @@ def plan(mod: rtlil.Module, known: dict[str, str], ports: list[Port],
         return bool(now[decide.names[bit[0]]] >> bit[1] & 1) == decide.resets[bit]
 
     # An `always @*` has not run before one of its signals changes: change them, and back.
-    first = {p.name: now[p.name] ^ (1 << p.width) - 1 if p.name not in limits else _encode(
+    first = {p.name: others_kept(p, now[p.name] ^ (1 << p.width) - 1) if p.name not in limits else _encode(
                  limits[p.name][_decode(now[p.name], p.width, limits[p.name]) == limits[p.name][0]],
                  p.width) for p in data}
     result.steps += [first, {name: now[name] for name in first}]

@@ -158,13 +158,19 @@ def _encode(text: str | None) -> bytes | None:
     return None if text is None else text.encode(locale.getpreferredencoding(False))
 
 
-def _decode(out: bytes | None) -> str:
+def _decode(out: bytes | None, errors: str = "replace") -> str:
     """Tool output as text. Tools echo source text, so any byte may turn up."""
-    return (out or b"").decode("utf-8", "replace").replace("\r\n", "\n")
+    return (out or b"").decode("utf-8", errors).replace("\r\n", "\n")
+
+
+def printable(text: str) -> str:
+    """Text for people, where `surrogateescape` kept bytes that are no text."""
+    return text.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
 
 
 def run_capture(cmd: list[str], cwd: Path, *, input_text: str | None = None,
-                timeout: float | None = None) -> str:
+                timeout: float | None = None, errors: str = "replace") -> str:
+    """`errors`: with `surrogateescape`, different bytes stay different text."""
     print("+ " + " ".join(str(c) for c in cmd), flush=True)
     try:
         return _decode(subprocess.check_output(
@@ -173,7 +179,7 @@ def run_capture(cmd: list[str], cwd: Path, *, input_text: str | None = None,
             input=_encode(input_text),
             stderr=subprocess.STDOUT,
             timeout=timeout,
-        ))
+        ), errors)
     except subprocess.CalledProcessError as err:
         err.output = _decode(err.output)
         if err.output:
