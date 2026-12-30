@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import formal_equiv
 import pytest
 import races
@@ -690,6 +692,40 @@ def test_delays_in_files_with_other_time_units(tmp_path):
             ("none-first", {"r": reg, "m": ps + top}, SKIP), ("same", {"r": ns + reg, "m": ns + top}, PASS),
             ("none", {"r": reg, "m": top}, PASS), ("only-first", {"r": ns + reg, "m": top}, PASS)):
         res = formal_equiv.prove(_several_files(tmp_path / name, files, files))
+        assert res.status == want and (want == PASS or MAY_CHANGE in str(res.items)), (name, res.items)
+
+
+@pytest.mark.skipif(not have("yosys"), reason="needs yosys")
+def test_time_unit_of_an_included_file(tmp_path):
+    """Found by `include_dirs`; the second file has the same unit, or another."""
+    reg = "module r(input clk, d, output reg o = 0); always @(posedge clk) o <= #1 d; endmodule\n"
+    top = "module m(input clk, a, b, output reg q); wire en; reg dd = 0; r u(clk, a, en);\n" \
+          "always @(posedge clk) dd <= #1 b; always @* if (en) q = dd; endmodule\n"
+    for unit, want in (("1ns", PASS), ("1ps", SKIP)):
+        files = {"r": '`include "unit.vh"\n' + reg, "m": f"`timescale {unit}/1ps\n" + top}
+        path = Path(_several_files(tmp_path / unit, files, files))
+        (path.parent / "inc").mkdir()
+        (path.parent / "inc" / "unit.vh").write_text("`timescale 1ns/1ps\n", encoding="utf-8")
+        man = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for side in ("golden", "candidate"):
+            man[side]["include_dirs"] = ["inc"]
+        path.write_text(yaml.safe_dump(man), encoding="utf-8")
+        res = formal_equiv.prove(str(path))
+        assert res.status == want and (want == PASS or MAY_CHANGE in str(res.items)), (unit, res.items)
+
+
+@needs_slang
+def test_sv_latch_behind_delays(tmp_path):
+    """A delay on the clock of the enable; and `#1` in two instances, which this takes for two delays."""
+    late = "module m(input logic clk, a, b, output logic q); logic en = 0, dd = 0; wire %s c2 = clk;\n" \
+           "always_ff @(posedge c2) en <= %s a; always_ff @(posedge clk) dd <= %s b; always_latch if (en) q = dd; endmodule\n"
+    two = "module r(input logic c, d, output logic o); initial o = 0; always_ff @(posedge c) o <= %s d; endmodule\n" \
+          "module m(input logic clk, a, b, output logic q); logic en, dd; r u(clk, a, en); r v(clk, b, dd);\n" \
+          "always_latch if (en) q = dd; endmodule\n"
+    for name, text, want in (
+            ("clock", late % ("#1", "", ""), SKIP), ("same", late % ("", "#1", "#1"), PASS), ("plain", late % ("", "", ""), PASS),
+            ("instances", two % "#1", SKIP), ("plain-instances", two % "", PASS)):
+        res = formal_equiv.prove(_several_files(tmp_path / name, {"m": text}, {"m": text}, ".sv"))
         assert res.status == want and (want == PASS or MAY_CHANGE in str(res.items)), (name, res.items)
 
 

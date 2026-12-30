@@ -51,6 +51,9 @@ divergence into a silent one. Identify and match across sides:
   same within one instance. Their clock may not have a `#` delay that the clock of what the
   latch holds lacks. An asynchronous reset of theirs comes from an input, or from a chain of
   registers that the clock can only release, also from its start values. Else L2 SKIPs.
+  Settled values are compared: an enable without a delay and data with `<= #1` pass, though
+  the output shows the old data for that `#1` when the latch opens. In SystemVerilog every
+  delay only counts as the same within one instance.
 - **Clocks that arrive late**: every VHDL signal assignment on the way of a clock
   (`clk2 <= clk;`, `nclk <= not clk;`, `gclk <= clk and en;`) delays it by a delta cycle, and
   in Verilog so does `<=` in a block without an edge, or a `#` delay (also `wire #1 c2;`). A register on such a
