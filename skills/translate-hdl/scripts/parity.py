@@ -9,12 +9,13 @@ Runs every layer against a manifest and prints a single verdict table.
     python scripts/parity.py <manifest.yml> [--only L0,L2] [--strict]
 
 Exit codes:
-    0  every executed layer PASSed and nothing equivalence-relevant was skipped
+    0  every executed layer PASSed and nothing equivalence-relevant was skipped, nor
+       did L2 leave a netlist that was not simulated next to its source
     1  at least one layer FAILed (a real divergence)
-    77 no FAILs, but a tool was missing or could not run, so the proof is
-       incomplete (SKIP)
+    77 no FAILs, but a tool was missing or could not run, or L2 proved something about
+       a netlist that was not checked, so the proof is incomplete (SKIP)
 
-``--strict`` turns any SKIP into a failure (use in CI where all tools must be
+``--strict`` turns any of these into a failure (use in CI where all tools must be
 present, so a missing tool can never silently weaken the guarantee).
 """
 
@@ -168,8 +169,12 @@ def main() -> int:
         print(f"  {tag:<4} {r.rollup():<7} {r.layer}")
 
     formal = next((r for t, r in results if t == "L2"), None)
+    gap = formal.gap() if formal is not None else ""
     if formal is not None and formal.rollup() == PASS and any(s == PASS for _, s, _ in formal.items):
-        print("\n  Layer 2 formally proved the listed modules equivalent.")
+        print("\n  Layer 2 formally proved the listed modules equivalent." if not gap else
+              "\n  Layer 2 formally proved the netlists of the listed modules equivalent.")
+    if gap:
+        print(f"  But {gap}")
 
     if props is not None and props.rollup() == PASS and props.items:
         print("  Layer 2b proved the declared properties for the listed sides "
@@ -197,6 +202,9 @@ def main() -> int:
         # all, and must not borrow the word "pass" from a layer that never ran.
         verdict, msg = "incomplete", ("no equivalence layer was run (property layers only). "
                                       "This run makes no equivalence claim.")
+    elif gap:
+        verdict, msg = "incomplete", ("no divergence found and the netlists are proven equivalent, but "
+                                      "not every netlist was checked against its source (see above).")
     elif not any_evidence:
         verdict, msg = "incomplete", ("no layer that compares behaviour (L2, L3a, L3b) ran. "
                                       "Not a proof.")
@@ -241,6 +249,12 @@ def main() -> int:
     if strict and verdict == "pass" and formal is not None and formal.rollup() == N_A \
             and "formal" in load_manifest(manifest_path):
         print("RESULT: FAIL (--strict) - not a full proof: the `formal` section proves nothing.")
+        return EXIT[FAIL]
+
+    # Nor a proof about a netlist that was not checked. Before --expect, for the same reason;
+    # a divergence stays one.
+    if strict and gap and verdict not in ("fail", "error"):
+        print(f"RESULT: FAIL (--strict) - {gap}")
         return EXIT[FAIL]
 
     # --expect: assert the verdict (lets CI demand e.g. a BOUNDED module, or a

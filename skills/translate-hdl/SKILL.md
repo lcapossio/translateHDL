@@ -5,7 +5,8 @@ license: MIT
 compatibility: >-
   The parity harness uses Python (3.12 tested in CI) and PyYAML 6.0 or newer.
   The full ladder uses GHDL with synthesis support, Icarus Verilog (iverilog and vvp),
-  and Yosys with rename -unescape. SystemVerilog needs Yosys with read_slang. Optional VHDL/PSL properties use the Yosys GHDL
+  and Yosys with rename -unescape. SystemVerilog needs Yosys with read_slang, and Verilator with
+  a C++ compiler and make for what Icarus cannot read. Optional VHDL/PSL properties use the Yosys GHDL
   plugin. Optional single-bench simulation uses cocotb.
 ---
 
@@ -64,23 +65,24 @@ Yosys with `rename -unescape` (0.63 tested); without it L2 SKIPs. SystemVerilog
 needs a newer one (0.72 tested): 0.63 misreads some of it, so it SKIPs.
 
 **Netlist check.** L2 also simulates each side next to the netlist that the proof reads, with
-random inputs, and SKIPs if they differ. That is a sample, not a proof. If a side
-could not be simulated (no Icarus or GHDL, for example), the verdict says "was not simulated
-next to its source": quote that.
+random inputs, and SKIPs if they differ. That is a sample, not a proof. Where Icarus cannot
+read a Verilog or SystemVerilog side, Verilator simulates it. If no simulator confirms a side,
+L2 still says PASS, "was not simulated next to its source" with the reason, and the RESULT is
+INCOMPLETE: the netlists are proven equal, but one may not be what its source says. Quote that.
 
 ## Verdicts
 
 | Verdict | Exit | Meaning |
 | --- | --- | --- |
-| **PASS** | 0 | every executed layer agrees. A *closed* `equiv_induct` plus its base case (checked from the initial values) is **unbounded** — holds for all time. |
+| **PASS** | 0 | every executed layer agrees, and if L2 ran, each side was simulated next to its netlist. A *closed* `equiv_induct` plus its base case (checked from the initial values) is **unbounded** — holds for all time. |
 | **BOUNDED** | 77 | induction did not close, but no counterexample within `formal.bounded_depth` solver steps (2 steps per clock edge under the default `clk2fflogic` clock model). Strong evidence, **not a full proof**. |
 | **FAIL** | 1 | a real divergence: L2 has a counterexample (cycle + input vectors), or the ports, a trace or a waveform differ. If only L4 fails, the size differs, which says nothing about behaviour. |
 | **ERROR** | 1 | a layer could not run (a crash, a wrong manifest, a bench that stops with an error). Says nothing about equivalence. |
-| **INCOMPLETE** | 77 | a layer SKIPped (a missing tool, a design it cannot judge, a proof that did not close without `formal.bounded_depth`), or no layer that compares behaviour (L2, L3a, L3b) ran. Never a false PASS. |
+| **INCOMPLETE** | 77 | a layer SKIPped (a missing tool, a design it cannot judge, a proof that did not close without `formal.bounded_depth`), or no layer that compares behaviour (L2, L3a, L3b) ran, or L2 proved a netlist that no simulator confirmed. Never a false PASS. |
 | **N/A** | — | an *optional* layer had nothing configured. Carries no evidence, so it can never produce a PASS on its own. |
 
-`--strict` turns BOUNDED and SKIP into FAIL, and so does a `formal` section that proves
-nothing (use in CI). `--expect
+`--strict` turns BOUNDED and INCOMPLETE into FAIL, and so does a `formal` section that proves
+nothing (use in CI). It also fails on a netlist that was not confirmed, whatever `--expect` says. `--expect
 pass|fail|bounded|incomplete` asserts a specific verdict; `--only L0,L2` runs a
 subset. An unknown or repeated option, an unknown layer or a manifest that cannot
 be read is an error (exit 2). A manifest key that no layer reads or that is given twice,

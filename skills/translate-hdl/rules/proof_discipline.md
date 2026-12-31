@@ -126,10 +126,16 @@ divergence into a silent one. Identify and match across sides:
   - It is a sample, not a proof: some hundred steps in which everything changes, then runs of
     some hundred clocks without a reset. A difference that needs a rare input, or a longer
     run, can stay hidden. Name the front ends used in the report.
-  - A side that the simulator cannot run is not checked, and the verdict says so: "was not
-    simulated next to its source", with the reason. A FAIL says it too, as a wrong netlist may
+  - A side that no simulator confirms is not checked. The proof of the netlists still stands, so
+    L2 says PASS, with "was not simulated next to its source" and the reason, but the RESULT is
+    INCOMPLETE and `--strict` fails. A FAIL says it too, as a wrong netlist may
     differ from a right one. Quote it. Usual reasons are a missing
-    simulator, code that Icarus cannot compile, and a VHDL port of a type of its own.
+    simulator, code that neither Icarus nor Verilator compiles, outputs that are never known,
+    and a VHDL port of a type of its own (use a wrapper with std_logic ports).
+  - Verilator simulates the Verilog and SystemVerilog that Icarus cannot compile. It can only
+    confirm: a side that it shows to differ counts as not checked ("may be its own"), as it
+    writes to another bit when an index is out of range, and takes no branch of a `unique if`
+    when two apply. If the source does neither, look at the step it names: the netlist may be wrong.
   - Outputs that are x are not compared.
   - How a simulation starts is mostly left out, as the proof does not model it. A difference
     that stays can still SKIP a correct design: one reset pin used as `posedge` and as

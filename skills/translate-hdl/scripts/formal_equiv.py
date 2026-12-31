@@ -118,6 +118,7 @@ from _common import (
     SKIP,
     LayerResult,
     ToolMissing,
+    Unchecked,
     cli_main,
     formal_configs,
     have,
@@ -865,7 +866,8 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
                  gparams: dict, cparams: dict, tmp: Path,
                  wrapper: str | None, induct_depth: int,
                  bounded_depth: int, clock_model: str,
-                 synthesis: bool = True) -> tuple[str, str]:
+                 synthesis: bool = True) -> tuple[str, str, dict[str, str]]:
+    """(status, detail, side -> why its netlist was not simulated next to its source)"""
     gold = _read_cmds(root, man["golden"], gold_top, gparams, tmp, wrapper, "gold", synthesis)
     gate = _read_cmds(root, man["candidate"], gate_top, cparams, tmp, None, "gate", synthesis)
     # Same scope and collision rules on both sides (see the module docstring).
@@ -873,7 +875,7 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
     gate_names = _list_names(root, gate, gate_top, clock_model, tmp, "gate")
     for side, names in (("golden", gold_names), ("candidate", gate_names)):
         if isinstance(names, str):
-            return SKIP, f"L2 could not run: yosys could not build the {side}: {names}"
+            return SKIP, f"L2 could not run: yosys could not build the {side}: {names}", {}
     for side, tag in (("candidate", "gate"), ("golden", "gold")):
         first = tag == "gold"
         top, own, other = (gold_top, gold_names, gate_names) if first else (gate_top, gate_names, gold_names)
@@ -882,32 +884,32 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
         cmds = [*(gold if first else gate), f"cd {top}", *(f"rename {old} {new}" for old, new in named), "cd .."]
         names = _list_names(root, cmds, top, clock_model, tmp, tag)
         if isinstance(names, str):
-            return SKIP, f"L2 could not run: yosys could not rename the ports of the {side}: {names}"
+            return SKIP, f"L2 could not run: yosys could not rename the ports of the {side}: {names}", {}
         if first:
             gold, gold_names = cmds, names
         else:
             gate, gate_names = cmds, names
     mismatch = _port_mismatch(gold_names, gate_names)
     if mismatch:
-        return FAIL, mismatch
+        return FAIL, mismatch, {}
     # equiv_make treats an inout as an output and leaves its external drive
     # undriven (x), so a side that reads the pin is never checked.
     inouts = sorted(_unescaped(p) for p, d in gold_names[1].items() if d == "io")
     if inouts:
-        return SKIP, f"L2 does not model inout ports ({', '.join(inouts)}); not proven"
+        return SKIP, f"L2 does not model inout ports ({', '.join(inouts)}); not proven", {}
     checked = {side: netlist_check.problems(
                    tmp, tag, top, _vhdl_names(root, man[side], wrapper if side == "golden" else None))
                for side, tag, top in
                (("golden", "gold", gold_top), ("candidate", "gate", gate_top))}
     for side, (why, _) in checked.items():
         if why:
-            return SKIP, f"L2 cannot model the {side}: {why} (see rules/proof_discipline.md)"
+            return SKIP, f"L2 cannot model the {side}: {why} (see rules/proof_discipline.md)", {}
     simulated = _simulated(root, man, wrapper, tmp, synthesis,
                            {"golden": (gold_top, gparams), "candidate": (gate_top, cparams)})
     for side, (differs, _) in simulated.items():
         if differs:
             return SKIP, (f"L2 cannot use the netlist of the {side}, which does not do what its "
-                          f"source does: {differs} (see rules/proof_discipline.md)")
+                          f"source does: {differs} (see rules/proof_discipline.md)"), {}
     # A name the golden never drives says nothing, and a candidate that drives
     # it is not wrong. If anything reads it, no verdict stands (see problems).
     gold_ren = _prepass_renames(gold_names, gate_names)
@@ -927,16 +929,11 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
             if why:
                 # Such a net is x, which agrees with anything it is compared to.
                 return SKIP, (f"no difference found, but not proven: {side} has {why} "
-                              "(see rules/proof_discipline.md)")
-    if status in (PASS, BOUNDED, FAIL):         # a wrong netlist may differ from a right one
-        for side, (_, why) in simulated.items():
-            if why:
-                detail += f"; {_unsimulated(side)}: {why}"
-    return status, detail
-
-
-def _unsimulated(side: str) -> str:
-    return f"the {side}'s netlist was not simulated next to its source"
+                              "(see rules/proof_discipline.md)"), {}
+    if status not in (PASS, BOUNDED, FAIL):
+        return status, detail, {}
+    # For a FAIL too: a wrong netlist may differ from a right one.
+    return status, detail, {side: why for side, (_, why) in simulated.items() if why}
 
 
 def _vhdl_names(root: Path, side: dict, wrapper: str | None) -> frozenset[str] | None:
@@ -1192,7 +1189,7 @@ def _any_source(root: Path, man: dict, wrapper: str | None, has) -> bool:
 
 
 def _prove_views(root: Path, man: dict, gold_top: str, gate_top: str, gparams: dict,
-                 cparams: dict, tmp: Path, wrapper: str | None, *depths) -> tuple[str, str]:
+                 cparams: dict, tmp: Path, wrapper: str | None, *depths) -> tuple[str, str, dict[str, str]]:
     """Prove the design as synthesis reads it and, if its sources ask for
     SYNTHESIS, also as simulation does. The worse verdict counts."""
     views = [True]
@@ -1203,23 +1200,23 @@ def _prove_views(root: Path, man: dict, gold_top: str, gate_top: str, gparams: d
         # A folder of its own: nothing the other run left may be read.
         work = Path(tempfile.mkdtemp(prefix="view_", dir=tmp))
         try:
-            status, detail = _prove_yosys(root, man, gold_top, gate_top, gparams, cparams, work,
-                                          wrapper, *depths, synthesis=synthesis)
+            status, detail, unchecked = _prove_yosys(root, man, gold_top, gate_top, gparams, cparams, work,
+                                                     wrapper, *depths, synthesis=synthesis)
         except ToolMissing as exc:
-            status, detail = SKIP, str(exc)
+            status, detail, unchecked = SKIP, str(exc), {}
         except (RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
-            status, detail = FAIL, f"{COULD_NOT_RUN}{exc}"
+            status, detail, unchecked = FAIL, f"{COULD_NOT_RUN}{exc}", {}
         if len(views) > 1:
             detail = f"with{'' if synthesis else 'out'} SYNTHESIS defined: {detail}"
-        found.append((status, detail))
-    status, detail = min(found, key=lambda f: (FAIL, SKIP, BOUNDED, PASS).index(f[0]))
-    if status in (PASS, BOUNDED):
-        for _, other in found:          # what the other one could not check
-            for side in ("golden", "candidate"):
-                if _unsimulated(side) in other and _unsimulated(side) not in detail:
-                    where = other.partition(":")[0]
-                    detail += f"; {where}, {_unsimulated(side)}" + other.partition(_unsimulated(side))[2].partition("; the ")[0]
-    return status, detail
+        found.append((status, detail, unchecked))
+    status, detail, unchecked = min(found, key=lambda f: (FAIL, SKIP, BOUNDED, PASS).index(f[0]))
+    if status in (PASS, BOUNDED):       # then the netlists of each view count
+        unchecked = {}
+        for synthesis, (_, _, sides) in zip(views, found, strict=True):
+            where = f"with{'' if synthesis else 'out'} SYNTHESIS defined, " if len(views) > 1 else ""
+            for side, why in sides.items():
+                unchecked.setdefault(side, where + why)
+    return status, detail, unchecked
 
 
 def _yosys_has_unescape(root: Path) -> bool:
@@ -1278,6 +1275,7 @@ def prove(manifest_path: str) -> LayerResult:
                 merged = {**gparams, **cparams}
                 tag = name + ("[" + ",".join(f"{k}={v}" for k, v in merged.items()) + "]"
                               if merged else "")
+                unchecked: dict[str, str] = {}
                 if engine == "eqy":
                     # Never verified: it elaborated both sides with the golden
                     # params and had no base case (BUG-046). No evidence.
@@ -1287,15 +1285,19 @@ def prove(manifest_path: str) -> LayerResult:
                     # Per proof: one that cannot run must not hide what the
                     # others found.
                     try:
-                        status, detail = _prove_views(root, man, gold_top, gate_top, gparams,
-                                                      cparams, tmp, wrapper, induct_depth,
-                                                      bounded_depth, clock_model)
+                        status, detail, unchecked = _prove_views(
+                            root, man, gold_top, gate_top, gparams, cparams, tmp, wrapper,
+                            induct_depth, bounded_depth, clock_model)
                     except ToolMissing as exc:
                         status, detail = SKIP, str(exc)
                     except (RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
                         status, detail = FAIL, f"{COULD_NOT_RUN}{exc}"
                 if clock_model == "global":
                     detail += " [clock model: global - clock-domain/edge NOT checked]"
+                for side, why in unchecked.items():
+                    detail += f"; the {side}'s netlist was not simulated next to its source: {why}"
+                    if status in (PASS, BOUNDED):
+                        res.unchecked.append(Unchecked(tag, side, why))
                 res.add(tag, status, detail)
 
     res.status = res.rollup()

@@ -806,8 +806,8 @@ def _fake_yosys(monkeypatch, tmp_path, runs, may_be_x=False, bounded_depth=0):
     monkeypatch.setattr(formal_equiv.netlist_check, "makes_x", lambda *a: may_be_x)
     monkeypatch.setattr(formal_equiv.netlist_check, "undriven", lambda *a: [])
     side = {"language": "verilog", "sources": []}
-    st, detail = formal_equiv._prove_yosys(Path("."), {"golden": side, "candidate": side}, "t", "t",
-                                           {}, {}, tmp_path, None, 8, bounded_depth, "clk2fflogic")
+    st, detail, _ = formal_equiv._prove_yosys(Path("."), {"golden": side, "candidate": side}, "t", "t",
+                                              {}, {}, tmp_path, None, 8, bounded_depth, "clk2fflogic")
     _fake_yosys.scripts = scripts
     return st, detail
 

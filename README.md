@@ -66,7 +66,8 @@ it isn't required to run it.
   (`sat -tempinduct`) or bounded. Says what SEC cannot: *which* side broke the
   contract. A contract result, deliberately kept out of the equivalence verdict.
 - **Honest verdicts**: PASS (full unbounded proof) / FAIL / **BOUNDED**
-  (bounded-equivalent, proof limitation) / INCOMPLETE (a layer SKIPped) / **N/A**
+  (bounded-equivalent, proof limitation) / INCOMPLETE (a layer SKIPped, or a proven
+  netlist was not checked against its source) / **N/A**
   (an optional layer nothing was configured for — never counted as evidence).
   Decided by parsing tool *output*, not exit codes.
 - **Record-port support** via a golden-side wrapper (proven on spwlink).
@@ -82,7 +83,8 @@ interfaces and typed parameters are elaborated by slang through Yosys'
 `read_slang`, which YoWASP builds include and other builds load as a plugin;
 without it, or with the faulty one in Yosys 0.63, the layers that need it SKIP
 (0.72 works). Simulation uses Icarus `-g2012`, which
-supports less of the language. Limits and translation rules:
+supports less of the language. For L2 only, Verilator (with a C++ compiler and make)
+takes over where Icarus cannot read a side; without it such a proof ends INCOMPLETE. Limits and translation rules:
 [rules/systemverilog.md](skills/translate-hdl/rules/systemverilog.md).
 A design using a construct that slang is not known to carry into the netlist SKIPs
 and names it; see [the guide](skills/translate-hdl/rules/systemverilog.md).
@@ -106,7 +108,8 @@ python scripts/parity.py path/to/parity.yml --strict
 ```
 
 Verdict exit codes: `0` PASS · `1` FAIL (divergence) or ERROR (could not run) · `77` BOUNDED
-(bounded-equivalent, not fully proven) or INCOMPLETE (a layer SKIPped).
+(bounded-equivalent, not fully proven) or INCOMPLETE (a layer SKIPped, or a proven netlist
+was not checked against its source).
 
 ## The parity ladder
 
@@ -124,7 +127,7 @@ Verdict exit codes: `0` PASS · `1` FAIL (divergence) or ERROR (could not run) �
 `equiv_induct` proof, plus its base case checked from the declared initial
 values, is unbounded, not a sample. The proof reads netlists, so L2 also simulates each
 side next to its netlist with random inputs (that part is a sample) and SKIPs if they
-differ. **L2 BOUNDED** means induction
+differ. If no simulator can run a side, the result is INCOMPLETE. **L2 BOUNDED** means induction
 didn't close but no counterexample was found within `bounded_depth` solver steps
 (two per clock edge under the default `clk2fflogic` clock model, which also
 makes L2 catch registers placed on the wrong clock or edge)
@@ -132,7 +135,7 @@ makes L2 catch registers placed on the wrong clock or edge)
 [skills/translate-hdl/examples/spwlink](skills/translate-hdl/examples/spwlink/parity.yml)). The other layers are the safety
 net and the only evidence for code formal can't reach (testbenches,
 non-synthesizable constructs). Missing tools yield SKIP, never a false PASS;
-`--strict` makes BOUNDED and SKIP failures (use it in CI). A layer that could not run
+`--strict` makes BOUNDED and INCOMPLETE failures (use it in CI). A layer that could not run
 gives `RESULT: ERROR`, which says nothing about equivalence.
 
 **L2b (optional)** answers a different question from the rest of the ladder.

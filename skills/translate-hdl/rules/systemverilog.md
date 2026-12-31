@@ -65,7 +65,8 @@ Interfaces below the top are fine.
 - **Simulation (L3)**: Icarus `-g2012`, which covers less of the language (no
   interfaces). Sources slang accepts and Icarus does not SKIP L3, so the run is
   INCOMPLETE; with a `cocotb_bench` they FAIL it. Then leave out the
-  `simulation` section; L2 does not depend on it.
+  `simulation` section; L2 does not depend on it. L2 checks such a side against its
+  netlist with Verilator; without it, the run is INCOMPLETE too.
 - All of a side's files are one compilation unit, in manifest order: a
   `` `define `` carries into the files after it, in slang and in Icarus.
 - Give a register its power-on value in its declaration. slang rejects an

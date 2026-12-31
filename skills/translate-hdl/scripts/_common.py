@@ -46,7 +46,7 @@ import yaml
 # GHDL=yowasp-ghdl; or a pinned path: GHDL=/path/to/ghdl).
 _TOOL_ENV = {
     "yosys": "YOSYS", "ghdl": "GHDL", "iverilog": "IVERILOG",
-    "vvp": "VVP", "eqy": "EQY",
+    "vvp": "VVP", "eqy": "EQY", "verilator": "VERILATOR",
 }
 
 
@@ -80,12 +80,21 @@ class ToolMissing(Exception):
 COULD_NOT_RUN = "could not run: "       # how the detail of such a FAIL begins
 
 
+@dataclass(frozen=True)
+class Unchecked:
+    """A side whose netlist was not simulated next to its source, in one proof of L2."""
+    item: str
+    side: str
+    why: str
+
+
 @dataclass
 class LayerResult:
     layer: str
     status: str
     detail: str = ""
     items: list[tuple[str, str, str]] = field(default_factory=list)
+    unchecked: list[Unchecked] = field(default_factory=list)    # of the PASS and BOUNDED items
 
     def add(self, name: str, status: str, detail: str = "") -> None:
         self.items.append((name, status, detail))
@@ -116,6 +125,12 @@ class LayerResult:
             # any skip -> partial; never mistaken for a full proof.
             return SKIP
         return PASS
+
+    def gap(self) -> str:
+        """What the proofs of this layer leave open about their netlists; "" if nothing."""
+        sides = dict.fromkeys(f"{u.side} of {u.item}" for u in self.unchecked)
+        return (f"not simulated next to its source: the netlist of the {', the '.join(sides)}. A proof "
+                "compares netlists, so it stands only if they were built right.") if sides else ""
 
     def is_error(self) -> bool:
         """Whether it FAILs without having found anything wrong with a design."""
@@ -467,4 +482,7 @@ def cli_main(layer_fn) -> None:
         raise SystemExit(EXIT[SKIP])
     status = result.rollup()
     print(f"\n{status}: {result.layer} - {result.detail}".rstrip(" -"))
+    if status == PASS and result.unchecked:
+        print(f"INCOMPLETE: {result.gap()}")
+        raise SystemExit(EXIT[SKIP])
     raise SystemExit(EXIT[status])

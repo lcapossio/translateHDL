@@ -5,18 +5,36 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 import time
+from pathlib import Path
 
 import formal_equiv
+import parity
 import pytest
 import source_check
-from _common import BOUNDED, FAIL, PASS, SKIP, ToolMissing, have, run_for
+import yaml
+from _common import (
+    BOUNDED,
+    FAIL,
+    N_A,
+    PASS,
+    SKIP,
+    LayerResult,
+    ToolMissing,
+    Unchecked,
+    have,
+    run_for,
+)
 from test_parity import _sv_manifest, needs_slang
 
 needs_all = pytest.mark.skipif(not (have("yosys") and have("iverilog") and have("vvp")),
                                reason="needs yosys and iverilog")
+needs_verilator = pytest.mark.skipif(not have("verilator"), reason="needs verilator")
 needs_ghdl = pytest.mark.skipif(not have("ghdl"), reason="needs ghdl")
+SCRIPTS = Path(formal_equiv.__file__).parent
 UNLIKE = "does not do what its source does"
 UNCHECKED = "was not simulated next to its source"
 
@@ -46,8 +64,9 @@ def test_note_of_the_other_view_is_kept(tmp_path):
     text = VERILOG % (0, 0, "a")
     res = _prove(tmp_path, ("g.v", text.replace("endmodule", stop)), ("c.v", text))
     detail = str(res.items)
-    assert res.status == PASS and "without SYNTHESIS defined, the golden" in detail, detail
+    assert res.status == PASS and f"golden's netlist {UNCHECKED}: without SYNTHESIS defined" in detail, detail
     assert detail.count(UNCHECKED) == 1, detail
+    assert [(u.item, u.side) for u in res.unchecked] == [("m", "golden")], res.unchecked
 
 
 @needs_all
@@ -79,9 +98,13 @@ MISBUILT = {
 }
 
 
+def _files(work, golden: tuple[str, str], candidate: tuple[str, str], **more) -> str:
+    work.mkdir(parents=True, exist_ok=True)
+    return _sv_manifest(work, golden, candidate, **more)
+
+
 def _prove(work, golden: tuple[str, str], candidate: tuple[str, str], **more):
-    work.mkdir(exist_ok=True)
-    return formal_equiv.prove(_sv_manifest(work, golden, candidate, **more))
+    return formal_equiv.prove(_files(work, golden, candidate, **more))
 
 
 @needs_all
@@ -162,8 +185,172 @@ def test_source_that_cannot_be_simulated_is_reported(tmp_path, monkeypatch):
             patch.setattr(source_check, name, stub)
             res = _prove(tmp_path / f"{n}", ("g.v", COUNT), ("c.v", COUNT))
             assert res.status == PASS and UNCHECKED in res.items[0][2] and why in res.items[0][2], res.items
+            assert [u.side for u in res.unchecked] == ["golden", "candidate"], res.unchecked
             res = _prove(tmp_path / f"{n}f", ("g.v", COUNT), ("c.v", COUNT.replace("q + a", "q - a")))
             assert res.status == FAIL and UNCHECKED in res.items[0][2] and why in res.items[0][2], res.items
+            assert not res.unchecked and not res.gap(), res.unchecked
+
+
+def _run_layers(manifest: str, *args, script="parity.py", **env) -> tuple[int, str]:
+    done = subprocess.run([sys.executable, str(SCRIPTS / script), manifest, *args], capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", env={**os.environ, **env}, check=False)
+    return done.returncode, done.stdout + done.stderr
+
+
+@needs_all
+def test_proof_about_an_unchecked_netlist_is_incomplete(tmp_path):
+    """The proof of two netlists says nothing about a source that one may not be."""
+    text = "module m(input a, output y); assign y = %s; endmodule\n"
+    good = _files(tmp_path / "good", ("g.v", text % "a"), ("c.v", text % "a"))
+    bad = _files(tmp_path / "bad", ("g.v", text % "a"), ("c.v", text % "~a"))
+    here, gone = {}, {"IVERILOG": "no-such-simulator"}
+    only, both = ("--only", "L2"), "the netlist of the golden of m, the candidate of m"
+    for args, manifest, env, want, said in (
+            ((), good, here, 0, "RESULT: PASS"), (("--strict",), good, here, 0, "RESULT: PASS"),
+            ((), good, gone, 77, "RESULT: INCOMPLETE"), ((), good, gone, 77, both),
+            (("--strict",), good, gone, 1, "RESULT: FAIL (--strict) - not simulated"),
+            (("--expect", "incomplete"), good, gone, 0, "OK"),
+            (("--expect", "incomplete", "--strict"), good, gone, 1, both),
+            (("--expect", "pass"), good, gone, 1, "MISMATCH"),
+            (("--expect", "fail"), good, gone, 1, "MISMATCH"),
+            (("--expect", "fail", "--strict"), good, gone, 1, both),
+            (("--expect", "fail", "--strict"), bad, gone, 0, "RESULT: FAIL - a divergence")):
+        code, out = _run_layers(manifest, *only, *args, **env)
+        assert code == want and said in out, (args, code, out)
+        assert ("are equivalent" in out) == (env == here), out
+    for env, want in ((here, 0), (gone, 77)):
+        code, out = _run_layers(good, script="formal_equiv.py", **env)
+        assert code == want and ("INCOMPLETE" in out) == (want == 77), out
+
+
+@needs_all
+def test_bounded_proof_about_an_unchecked_netlist_stays_bounded(monkeypatch, tmp_path, capsys):
+    """Any proof of several counts, and the weaker verdict is the one to say."""
+    for status, how, want in ((BOUNDED, [], 77), (BOUNDED, ["--expect", "bounded"], 0),
+                              (BOUNDED, ["--expect", "bounded", "--strict"], 1), (PASS, [], 77)):
+        res = LayerResult("L2 formal", N_A)
+        res.add("one", PASS)
+        res.add("two", status)
+        res.unchecked.append(Unchecked("one", "candidate", "no iverilog"))
+        monkeypatch.setattr(parity, "LAYERS", [("L2", "formal", lambda _, res=res: res)])
+        monkeypatch.setattr(sys, "argv", ["parity.py", _files(tmp_path / f"{status}{want}{len(how)}", ("g.v", COUNT),
+                                          ("c.v", COUNT)), "--only", "L2", *how])
+        assert parity.main() == want
+        out = capsys.readouterr().out
+        assert f"RESULT: {'BOUNDED' if status == BOUNDED else 'INCOMPLETE'}" in out and "candidate of one" in out
+
+
+# Icarus has no `inside`. The rest is what must be as it is for Icarus: a header beside the
+# source and one in a folder, a parameter, no name of the simulator, delays, words of SV.
+UNREAD = """`timescale 1ns/1ps
+`include "near.svh"
+`include "far.svh"
+`ifdef VERILATOR
+`error "not the source of the proof"
+`endif
+`ifndef YOSYS
+`error "nor this"
+`endif
+module m #(parameter int W = 2)(input logic clk, rst, input logic [W-1:0] a, output logic [W-1:0] q, output logic u);
+logic [W-1:0] mem [0:2] = '{1, 2, 3};
+always_ff @(posedge clk) if (rst) q <= #`NEAR '0; else if (a inside {[1:`FAR]}) q <= #1 q + mem[a[1:0]];
+always_ff @(posedge clk) if (a == 1) u <= 1; endmodule
+"""
+READ = """module m #(parameter W = 2)(input clk, rst, input [W-1:0] a, output reg [W-1:0] q, output reg u);
+reg [W-1:0] mem [0:2]; initial begin mem[0] = 1; mem[1] = 2; mem[2] = 3; end
+always @(posedge clk) if (rst) q <= 0; else if (a >= 1 && a <= 5) q <= q + mem[a[1:0]];
+always @(posedge clk) if (a == 1) u <= 1; endmodule
+"""
+
+
+def _unread(work, more: str = "") -> str:
+    (work / "far").mkdir(parents=True)
+    (work / "near.svh").write_text("`define NEAR 2\n")
+    (work / "far" / "far.svh").write_text("`define FAR 5\n")
+    manifest = _files(work, ("g.sv", UNREAD), ("c.v", READ + more), module={"param_sets": [{"W": 4}]})
+    man = yaml.safe_load(Path(manifest).read_text())
+    man["golden"]["include_dirs"] = ["far"]
+    Path(manifest).write_text(yaml.safe_dump(man))
+    return manifest
+
+
+@needs_slang
+@needs_all
+@needs_verilator
+def test_verilator_simulates_what_icarus_cannot(tmp_path):
+    manifest = _unread(tmp_path)
+    before = sorted(p.name for p in tmp_path.rglob("*"))
+    res = formal_equiv.prove(manifest)
+    assert res.status == PASS and not res.unchecked and UNCHECKED not in str(res.items), res.items
+    assert sorted(p.name for p in tmp_path.rglob("*")) == before
+    code, out = _run_layers(manifest, "--only", "L2", "--strict")
+    assert code == 0, out
+
+
+@needs_slang
+@needs_all
+@pytest.mark.parametrize(("env", "why"), (({"VERILATOR": "no-such-simulator"}, "is not installed"),
+                                          ({"VERILATOR": sys.executable}, "Verilator cannot build it")))
+def test_side_that_no_simulator_runs_is_named(tmp_path, monkeypatch, env, why):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    res = formal_equiv.prove(_unread(tmp_path))
+    assert res.status == PASS and [u.side for u in res.unchecked] == ["golden"], res.items
+    assert "Icarus cannot compile" in res.unchecked[0].why and why in res.unchecked[0].why, res.unchecked
+
+
+ONLY_VERILATOR = "module m(input logic clk, input logic [3:0] a, b, output logic [3:0] y);\n" \
+                 "logic o; assign o = a inside {[3:5]};\n%s endmodule\n"
+
+
+@needs_slang
+@needs_all
+@needs_verilator
+@pytest.mark.parametrize(("golden", "candidate", "want"), (
+    # It writes to bit 3 for a `b` of 15, and takes no branch for an `a` of 3.
+    ("logic [3:0] r = 1; always_ff @(posedge clk) r[b] <= o; assign y = r;",
+     "reg [3:0] r = 1; always @(posedge clk) if (b < 4) r[b[1:0]] <= o; assign y = r;", PASS),
+    ("logic [3:0] r = 1; always_ff @(posedge clk) r[b] <= o; assign y = r;",
+     "reg [3:0] r = 1; always @(posedge clk) r[b[1:0]] <= o; assign y = r;", FAIL),
+    ("always_comb begin y = {3'd4, o}; unique if (a[0]) y = b; else if (a[1]) y = 1; end",
+     "assign y = a[0] ? b : a[1] ? 1 : {3'd4, o};", PASS)))
+def test_verilator_alone_accuses_no_netlist(tmp_path, golden, candidate, want):
+    """Where it departs from the language, the netlist is right."""
+    wires = "wire o = a >= 3 && a <= 5;\n"
+    res = _prove(tmp_path, ("g.sv", ONLY_VERILATOR % golden),
+                 ("c.v", f"module m(input clk, input [3:0] a, b, output [3:0] y);\n{wires}{candidate} endmodule\n"))
+    assert res.status == want and UNLIKE not in str(res.items), res.items
+    assert "may be its own" in res.items[0][2] and [u.side for u in res.unchecked] == ["golden"] * (want == PASS)
+
+
+@needs_slang
+@needs_all
+@needs_verilator
+def test_wrong_netlist_is_not_confirmed_by_verilator(tmp_path, monkeypatch):
+    real = source_check._icarus
+
+    def wrong(*args):
+        shown = real(*args)
+        return [*shown[:-1], shown[-1].translate(str.maketrans("01", "10"))] if args[-1] == "the netlist" else shown
+
+    monkeypatch.setattr(source_check, "_icarus", wrong)
+    text = ONLY_VERILATOR % "assign y = {4{o}} ^ b;"
+    res = _prove(tmp_path, ("g.sv", text), ("c.sv", text))
+    assert res.status == PASS and [u.side for u in res.unchecked] == ["golden", "candidate"], res.items
+    assert res.gap() and res.items[0][2].count("may be its own") == 2, res.items
+
+
+@needs_slang
+@needs_all
+@needs_verilator
+def test_unknown_value_is_none_in_verilator_either(tmp_path):
+    """Nothing sets `r`, so each run of Verilator has another value: no difference, and if that
+    is all there is, no check."""
+    for name, more, checked in (("some", " assign y[3:1] = {3{o}};", True), ("none", "", False)):
+        text = ONLY_VERILATOR % f"logic r; always_ff @(posedge clk) if (0) r <= o; assign y[0] = r;{more}"
+        res = _prove(tmp_path / name, ("g.sv", text), ("c.sv", text))
+        assert UNLIKE not in str(res.items) and "may be its own" not in str(res.items), res.items
+        assert res.status != PASS or (not res.unchecked) == checked, res.items
 
 
 RICH = USE + """entity m is generic(W: natural := 8);

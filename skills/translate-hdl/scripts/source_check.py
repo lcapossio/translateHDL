@@ -12,6 +12,11 @@ A difference voids the verdict, whatever it is. No difference proves nothing:
 this is a sample, and it never turns anything into a PASS. A source that no
 simulator here can run is reported as not checked.
 
+Icarus runs Verilog and SystemVerilog, and Verilator what Icarus cannot compile.
+Verilator can only confirm: it departs from the language in places (a write to a
+bit that is out of range goes to another one, `unique if` may take no branch), so
+a source that it shows to differ is not checked either.
+
 The inputs that decide a clock, a reset or a latch change one at a time, since
 which of two comes first is not part of a design. After a first part in which
 everything changes often come long runs without a reset, for what only a counter
@@ -40,6 +45,7 @@ from _common import ToolMissing, have, run_for, tool
 STEPS = 500
 RUNS, RUN_STEPS = 4, 800        # after these; a simulation that is too slow may leave some out
 TIMEOUT = 40            # seconds, for each program
+BUILD_TIMEOUT = 150     # for Verilator, which runs a C++ compiler
 _ROUNDS = 16
 _WAIT = 10_000          # between two events; longer than any `#25` in a source
 _MARK = "@translatehdl"
@@ -69,6 +75,10 @@ endmodule
 
 class NotChecked(Exception):
     """Why a source could not be simulated next to its netlist."""
+
+
+class NotCompiled(NotChecked):
+    """Icarus does not read the source; another simulator may."""
 
 
 def _netlist_file(tmp: Path, tag: str) -> Path:
@@ -309,7 +319,7 @@ def _table(todo: Plan) -> str:
     return "\n".join([*out, ""])
 
 
-def _verilog_bench(todo: Plan, top: str, params: dict | None, table: str) -> str:
+def _verilog_bench(todo: Plan, top: str, params: dict | None, table: str, unit: str = "1s") -> str:
     def param(val) -> str:
         if isinstance(val, bool):
             return str(int(val))
@@ -320,7 +330,7 @@ def _verilog_bench(todo: Plan, top: str, params: dict | None, table: str) -> str
     wires = {p.name: f"{'i' if p.is_input else 'o'}{n}" for n, p in enumerate(todo.ports)}
     given = ", ".join(f".\\{k} ({param(v)})" for k, v in (params or {}).items())
     bits, last = max(1, sum(p.width for p in todo.inputs)), len(todo.steps)
-    out = ["`resetall", f"`timescale 1s/1s\nmodule {_BENCH};", "reg step = 0; integer n;",
+    out = ["`resetall", f"`timescale {unit}/{unit}\nmodule {_BENCH};", "reg step = 0; integer n;",
            f"reg [{bits - 1}:0] table_ [0:{last}];"]
     out += [f"reg [{p.width - 1}:0] {wires[p.name]} = {p.width}'h{todo.start[p.name]:x};"
             for p in todo.inputs]
@@ -526,16 +536,16 @@ def _vhdl_bench(todo: Plan, top: str, params: dict | None,
 
 
 # --- running them ---------------------------------------------------------------
-def _run(cmd: list, cwd: Path, what: str, enough: int = 0) -> str:
+def _run(cmd: list, cwd: Path, what: str, enough: int = 0, seconds: float = TIMEOUT) -> str:
     """Its output. `enough`: so many samples do, if it takes too long."""
     try:
-        out, ended = run_for(cmd, cwd, TIMEOUT)
+        out, ended = run_for(cmd, cwd, seconds)
     except OSError as exc:
         raise NotChecked(f"{what} could not start") from exc
     if not ended:
         out = out[:out.rfind("\n") + 1]         # the last line may be a part of one
         if not enough or out.count(f"\n{_MARK} ") <= enough:
-            raise NotChecked(f"{what} took more than {TIMEOUT} s")
+            raise NotChecked(f"{what} took more than {seconds} s")
     return out
 
 
@@ -572,10 +582,47 @@ def _icarus(files: list[str], options: list[str], old_keywords: bool, bench: Cal
         said = _run([tool("iverilog"), *options, "-s", _BENCH, "-o", program, *files,
                      (tmp / "bench.v").as_posix()], root, f"compiling {what}")
         if not program.exists():
-            raise NotChecked(f"Icarus cannot compile {what}: {_first_error(said)}")
+            raise NotCompiled(f"Icarus cannot compile {what}: {_first_error(said)}")
         # `$readmemh` finds its files from here, but `$dumpfile` must write none.
         out = _run([tool("vvp"), "-n", program, "-none"], root, f"simulating {what}", todo.needed)
         return _shown(out) or _nothing(what, out)
+
+
+# What Verilator defines and Icarus does not. A source may ask for it.
+_VERILATOR_DEFINES = ("VERILATOR", "verilator", "verilator3", "SYSTEMVERILOG")
+
+
+def _verilator(files: list[str], defines: list[str], include_dirs: list[str], old_keywords: bool,
+               bench: Callable[[str], str], todo: Plan, root: Path) -> list[str]:
+    """The samples of the source. Verilator has no x: it runs with other values in place of
+    each, and a bit that changes with them is one."""
+    with tempfile.TemporaryDirectory(prefix="thdl_check_") as name:
+        tmp = Path(name)
+        for file, text in ((_TABLE, _table(todo)), ("bench.v", bench((tmp / _TABLE).as_posix())),
+                           ("before.v", "".join(f"`undef {d}\n" for d in _VERILATOR_DEFINES))):
+            (tmp / file).write_text(text, encoding="utf-8", newline="\n")
+        build = tmp / "build"
+        said = _run([tool("verilator"), "--binary", "--timing", "--sched-zero-delay", "-j", "1",
+                     "-Wno-lint", "-Wno-style", "-Wno-fatal", "--no-assert", "--timescale", "1ns/1ps",
+                     "--x-assign", "unique", "--x-initial", "unique",
+                     "-MAKEFLAGS", "OPT_FAST=-O0 OPT_SLOW=-O0 OPT_GLOBAL=-O0",
+                     *(["--default-language", "1364-2005"] if old_keywords else []),
+                     *defines, "--relative-includes", *(f"-I{Path(d).as_posix()}" for d in include_dirs),
+                     "--top-module", _BENCH, "--prefix", "simulated", "--Mdir", build.as_posix(),
+                     (tmp / "before.v").as_posix(), *files, (tmp / "bench.v").as_posix()],
+                    root, "building the source with Verilator", seconds=BUILD_TIMEOUT)
+        program = next((p for p in (build / "simulated", build / "simulated.exe") if p.is_file()), None)
+        if not program:
+            raise NotChecked(f"Verilator cannot build it: {_first_error(said)}")
+        runs = []
+        for values, seed in ((0, 1), (1, 1), (2, 1), (2, 2)):       # each x is 0, 1, or random
+            out = _run([program, f"+verilator+rand+reset+{values}", f"+verilator+seed+{seed}"], root,
+                       "simulating the source with Verilator", todo.needed)
+            runs.append(_shown(out) or _nothing("the source with Verilator", out))
+    if len({len(word) for run in runs for word in run}) > 1:
+        raise NotChecked("the simulations with Verilator show different widths")
+    return ["".join(bits[0] if len(set(bits)) == 1 else "x" for bits in zip(*words, strict=True))
+            for words in zip(*runs, strict=False)]
 
 
 def _nothing(what: str, out: str) -> list[str]:
@@ -670,7 +717,7 @@ def _compare(root: Path, side: Side, tmp: Path, tag: str) -> str:
                              " (use a wrapper with std_logic ports)")
         limits = {p.name: types[p.name][1].limits for p in ports
                   if p.is_input and types[p.name][1].kind == "integer"}
-    todo = plan(mod, known, ports, limits)
+    todo, unread = plan(mod, known, ports, limits), []
     file.write_text(text + _FF, encoding="utf-8", errors="surrogateescape", newline="\n")
     if vhdl:
         def source() -> list[str]:
@@ -680,15 +727,25 @@ def _compare(root: Path, side: Side, tmp: Path, tag: str) -> str:
     else:
         # The same names as Yosys defines. Only SystemVerilog gives a variable its
         # start value without an edge at time 0, which the proof does not have either.
-        options = ["-g2012", "-DYOSYS=1",
-                   *(["-DSYNTHESIS=1"] if side.synthesis else []),
-                   *languages.icarus_include_args(side.include_dirs)]
+        defines = ["-DYOSYS=1", *(["-DSYNTHESIS=1"] if side.synthesis else [])]
+        files, old = languages.icarus_sources(side.sources), side.language == "verilog"
 
         def source() -> list[str]:
-            return _icarus(languages.icarus_sources(side.sources), options,
-                           side.language == "verilog",
-                           lambda table: _verilog_bench(todo, side.top, side.params, table),
-                           todo, root, "the source")
+            try:
+                return _icarus(files, ["-g2012", *defines, *languages.icarus_include_args(side.include_dirs)],
+                               old, lambda table: _verilog_bench(todo, side.top, side.params, table),
+                               todo, root, "the source")
+            except NotCompiled as exc:
+                if not have("verilator"):
+                    raise NotChecked(f"{exc} (Verilator, which reads more, is not installed)") from exc
+                unread.append(str(exc))
+                try:
+                    # Its time is a count of the smallest unit in any file, in 64 bits.
+                    return _verilator(files, defines, side.include_dirs, old,
+                                      lambda table: _verilog_bench(todo, side.top, side.params, table, "1us"),
+                                      todo, root)
+                except NotChecked as other:
+                    raise NotChecked(f"{exc}; {other}") from exc
 
     def netlist() -> list[str]:
         return _icarus([file.as_posix()], ["-g2012"], False,
@@ -703,7 +760,9 @@ def _compare(root: Path, side: Side, tmp: Path, tag: str) -> str:
         # source does not start with these values.
         todo.set_first = start
         with contextlib.suppress(NotChecked):
-            return _difference(todo, source(), second)
+            found = _difference(todo, source(), second)
+    if found and unread:
+        raise NotChecked(f"{unread[0]}; Verilator shows a difference, which may be its own: {found}")
     return found
 
 
