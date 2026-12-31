@@ -312,6 +312,9 @@ ONLY_VERILATOR = "module m(input logic clk, input logic [3:0] a, b, output logic
      "reg [3:0] r = 1; always @(posedge clk) if (b < 4) r[b[1:0]] <= o; assign y = r;", PASS),
     ("logic [3:0] r = 1; always_ff @(posedge clk) r[b] <= o; assign y = r;",
      "reg [3:0] r = 1; always @(posedge clk) r[b[1:0]] <= o; assign y = r;", FAIL),
+    ("logic [3:0] r [0:3] = '{default: 1}; always_ff @(posedge clk) r[b] <= {4{o}}; assign y = r[a[1:0]];",
+     "reg [3:0] r [0:3]; initial begin r[0] = 1; r[1] = 1; r[2] = 1; r[3] = 1; end\n"
+     "always @(posedge clk) r[b[1:0]] <= {4{o}}; assign y = r[a[1:0]];", FAIL),
     ("always_comb begin y = {3'd4, o}; unique if (a[0]) y = b; else if (a[1]) y = 1; end",
      "assign y = a[0] ? b : a[1] ? 1 : {3'd4, o};", PASS)))
 def test_verilator_alone_accuses_no_netlist(tmp_path, golden, candidate, want):

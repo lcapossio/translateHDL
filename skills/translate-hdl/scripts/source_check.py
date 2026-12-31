@@ -14,7 +14,7 @@ simulator here can run is reported as not checked.
 
 Icarus runs Verilog and SystemVerilog, and Verilator what Icarus cannot compile.
 Verilator can only confirm: it departs from the language in places (a write to a
-bit that is out of range goes to another one, `unique if` may take no branch), so
+bit that is out of range goes to another one, `unique if` may take a wrong branch or none), so
 a source that it shows to differ is not checked either.
 
 The inputs that decide a clock, a reset or a latch change one at a time, since

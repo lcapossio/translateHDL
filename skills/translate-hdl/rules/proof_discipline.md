@@ -134,8 +134,8 @@ divergence into a silent one. Identify and match across sides:
     and a VHDL port of a type of its own (use a wrapper with std_logic ports).
   - Verilator simulates the Verilog and SystemVerilog that Icarus cannot compile. It can only
     confirm: a side that it shows to differ counts as not checked ("may be its own"), as it
-    writes to another bit when an index is out of range, and takes no branch of a `unique if`
-    when two apply. If the source does neither, look at the step it names: the netlist may be wrong.
+    writes to another bit or word when an index is out of range, and takes a wrong branch of a
+    `unique if`, or none, when two apply. So it cannot vouch for code that does either. If the source does neither, look at the step it names: the netlist may be wrong.
   - Outputs that are x are not compared.
   - How a simulation starts is mostly left out, as the proof does not model it. A difference
     that stays can still SKIP a correct design: one reset pin used as `posedge` and as
