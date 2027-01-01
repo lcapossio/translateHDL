@@ -83,7 +83,8 @@ interfaces and typed parameters are elaborated by slang through Yosys'
 `read_slang`, which YoWASP builds include and other builds load as a plugin;
 without it, or with the faulty one in Yosys 0.63, the layers that need it SKIP
 (0.72 works). Simulation uses Icarus `-g2012`, which
-supports less of the language. For L2 only, Verilator (with a C++ compiler and make)
+supports less of the language. For L2 only, Verilator (one that knows
+`--sched-zero-delay`, with a C++ compiler and make)
 takes over where Icarus cannot read a side; without it such a proof ends INCOMPLETE. Limits and translation rules:
 [rules/systemverilog.md](skills/translate-hdl/rules/systemverilog.md).
 A design using a construct that slang is not known to carry into the netlist SKIPs

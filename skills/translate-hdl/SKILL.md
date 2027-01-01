@@ -66,7 +66,7 @@ needs a newer one (0.72 tested): 0.63 misreads some of it, so it SKIPs.
 
 **Netlist check.** L2 also simulates each side next to the netlist that the proof reads, with
 random inputs, and SKIPs if they differ. That is a sample, not a proof. Where Icarus cannot
-read a Verilog or SystemVerilog side, Verilator simulates it. If no simulator confirms a side,
+read a SystemVerilog side, Verilator simulates it. If no simulator confirms a side,
 L2 still says PASS, "was not simulated next to its source" with the reason, and the RESULT is
 INCOMPLETE: the netlists are proven equal, but one may not be what its source says. Quote that.
 
@@ -82,13 +82,16 @@ INCOMPLETE: the netlists are proven equal, but one may not be what its source sa
 | **N/A** | — | an *optional* layer had nothing configured. Carries no evidence, so it can never produce a PASS on its own. |
 
 `--strict` turns BOUNDED and INCOMPLETE into FAIL, and so does a `formal` section that proves
-nothing (use in CI). It also fails on a netlist that was not confirmed, whatever `--expect` says. `--expect
+nothing (use in CI). It also fails on a netlist that was not confirmed, unless the verdict is
+FAIL or ERROR, whatever `--expect` says. `--expect
 pass|fail|bounded|incomplete` asserts a specific verdict; `--only L0,L2` runs a
 subset. An unknown or repeated option, an unknown layer or a manifest that cannot
 be read is an error (exit 2). A manifest key that no layer reads or that is given twice,
 and `params` of a side that no proven configuration has, are errors too. So are two sides
 that are the same files and top, a simulation with the other side's files, a simulation
-without a proof whose bench does not set the `params`, and an entity in two files. A
+without a proof whose bench does not set the `params`, an entity in two files, a proof of a
+module of the golden against itself (a forgotten `candidate_top`), and a header in the
+manifest's folder that differs from the one of that name that the source would get. A
 property-only run (`--only L2b`) is INCOMPLETE by construction - assert it with
 `--expect incomplete --strict`, which still fails if L2b itself proved nothing.
 

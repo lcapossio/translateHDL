@@ -130,10 +130,14 @@ divergence into a silent one. Identify and match across sides:
     L2 says PASS, with "was not simulated next to its source" and the reason, but the RESULT is
     INCOMPLETE and `--strict` fails. A FAIL says it too, as a wrong netlist may
     differ from a right one. Quote it. Usual reasons are a missing
-    simulator, code that neither Icarus nor Verilator compiles, outputs that are never known,
-    and a VHDL port of a type of its own (use a wrapper with std_logic ports).
-  - Verilator simulates the Verilog and SystemVerilog that Icarus cannot compile. It can only
-    confirm: a side that it shows to differ counts as not checked ("may be its own"), as it
+    simulator, Verilog that Icarus does not compile, SystemVerilog that Verilator does not
+    either, outputs that are never known, an array port (`input logic [1:0] s [2]`), and a VHDL
+    port of a type of its own (use a wrapper with plain ports for these two). Icarus wants a
+    size on a number in `{a, 1}`, and a wire or register declared above its first use.
+  - Verilator simulates the SystemVerilog that Icarus cannot compile. Not Verilog: it runs a
+    block that reads a signal before it sets it as Yosys builds it, and would confirm what no
+    other simulator shows (L2 refuses such SystemVerilog). It can only confirm: a side that it shows to differ
+    counts as not checked ("may be its own"), as it
     writes to another bit or word when an index is out of range, and takes a wrong branch of a
     `unique if`, or none, when two apply. So it cannot vouch for code that does either. If the source does neither, look at the step it names: the netlist may be wrong.
   - Outputs that are x are not compared.
@@ -231,9 +235,10 @@ divergence into a silent one. Identify and match across sides:
   under `translate_off`. L2b likewise checks
   an assertion ahead of the assignment with the value assigned later. L2 can PASS while
   simulation differs, so run L3 too. In SystemVerilog the first four SKIP.
-- **`SYNTHESIS`**: Yosys defines it, simulators do not. If the sources ask for it, L2
-  proves the design both with and without it, and reports the worse verdict and which
-  of the two it was. The other layers read the design with it defined.
+- **`SYNTHESIS` and `YOSYS`**: Yosys defines both, simulators neither, and other synthesis
+  tools only the first. If the sources ask for one of them, L2 proves the design with and
+  without it, and reports the worst verdict and which version it was. The other layers
+  read the design with both defined.
 - **X / undefined**: faithful synthesizable RTL must not depend on `x` / `'U'`. Where
   the golden is x (a division by zero, an index out of range), the candidate may be
   anything. If the candidate has an x of its own, PASS also needs a proof that it is x

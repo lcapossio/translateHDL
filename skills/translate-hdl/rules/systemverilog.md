@@ -66,7 +66,9 @@ Interfaces below the top are fine.
   interfaces). Sources slang accepts and Icarus does not SKIP L3, so the run is
   INCOMPLETE; with a `cocotb_bench` they FAIL it. Then leave out the
   `simulation` section; L2 does not depend on it. L2 checks such a side against its
-  netlist with Verilator; without it, the run is INCOMPLETE too.
+  netlist with Verilator; without it, the run is INCOMPLETE too, as it is with an unpacked
+  array port on the top, which needs a wrapper with one vector for it. Assertions are
+  switched off there; L2b is for those.
 - All of a side's files are one compilation unit, in manifest order: a
   `` `define `` carries into the files after it, in slang and in Icarus.
 - Give a register its power-on value in its declaration. slang rejects an

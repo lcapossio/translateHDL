@@ -54,6 +54,13 @@ Rules:
 - A signal **without** an initializer starts at the leftmost value of its type
   (`T'left`): `integer range 3 to 12` at 3, `7 downto 0` at 7, `positive` at 1.
   Give the Verilog register that value too, unless it is 0 or a `'U'`.
+- GHDL makes one register of a record. If the proof then does not close ("unproven
+  $equiv", no counterexample), give the translation a wire of the record's name with all
+  fields, **the last one first**. It changes nothing and shows the proof what belongs
+  together: `wire [4:0] r = {dat, cnt};` for a record of `cnt`, then `dat`.
+- Give a `default` to a `case` on an enum state with unused codes, and let it set **every**
+  register the block sets, not only `state`. Else the proof has to compare what
+  the two sides do from a state that none of them reaches, and may not close.
 
 ## 2. Records → flattened ports
 
