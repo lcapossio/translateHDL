@@ -630,7 +630,7 @@ def _combine() -> list[str]:
 # Every verdict is read from a file that holds only the output of the command
 # that decides it (`tee -q -o`), never from the whole log: a source file name
 # or an elaboration-time $display can print any text there.
-_LOGS = ("induct", "status", "gold_i", "gold_o", "gate_i", "gate_o")
+_LOGS = ("loops", "induct", "status", "gold_i", "gold_o", "gate_i", "gate_o")
 # `opt -full` gives an x whatever value makes the logic smallest, even with
 # -keepdc (it includes -mux_undef).
 _KEEP_X = "opt -fine -keepdc"
@@ -666,6 +666,8 @@ def _yosys_equiv_script(gold_cmds: list[str], gate_cmds: list[str], gold_top: st
         # enum FSM vs Verilog binary localparams) by relating the re-encoded state.
         "equiv_struct",
         "design -save base",
+        # `check` does not look through a $equiv.
+        "chtype -set $_OR_ t:$equiv", _tee(logs["loops"], "check"), "design -load base",
         "equiv_simple",
         _tee(logs["induct"], f"equiv_induct -seq {induct_depth}"),
         _tee(logs["status"], "equiv_status"),
@@ -697,6 +699,17 @@ _X_DEPTH = 20
 # With a loop, the solver may find no value for it at all, which proves anything.
 _NO_LOOP = "scc -expect 0"
 _LOOP_RE = re.compile(r"^ERROR: Found \d+ SCCs but expected 0", re.MULTILINE)
+
+
+def _apart_script(sides: list[str], steps: int, logs: dict[str, Path]) -> str:
+    """Prove, by an induction from the initial state, that every name both sides have is
+    equal. It knows no x, as equiv_induct, but no $equiv cell ties the sides."""
+    return "\n".join([
+        *sides, *_combine(), "expose -shared gold gate",
+        "miter -equiv -make_assert -flatten gold gate miter", "hierarchy -top miter", "opt -full",
+        _tee(logs["apart_loops"], "check"),
+        _tee(logs["apart"], f"sat -tempinduct -maxsteps {steps} -prove-asserts -set-init-zero miter"),
+    ]) + "\n"
 
 
 def _no_new_x_script(preps: list[str], steps: int, log: Path) -> str:
@@ -1130,7 +1143,7 @@ def _equivalence(root: Path, gold: list[str], gate: list[str], gold_top: str, ga
         return all(settled(golden) for golden, side in ((True, gold_is), (False, gate_is))
                    if casex or side.vhdl)
 
-    def x_is_harmless() -> bool:
+    def x_is_harmless(steps: int) -> bool:
         """Whether every x is proven to be one in simulation too, and the
         candidate to have none of its own."""
         if settled(True) and (not gate_x or never(False, True)):
@@ -1138,7 +1151,7 @@ def _equivalence(root: Path, gold: list[str], gate: list[str], gold_top: str, ga
         if not x_is_modelled():
             return False
         said, _ = sat_loop_free("x", lambda loops, log: _no_new_x_script(
-            preps(True, loops=loops), max(depth, induct_depth), log), _X_TIMEOUT)
+            preps(True, loops=loops), steps, log), _X_TIMEOUT)
         return bool(_INDUCT_OK_RE.search(said))
 
     def sat(name: str, script_for, timeout: float | None = None) -> tuple[str, str]:
@@ -1225,6 +1238,16 @@ def _equivalence(root: Path, gold: list[str], gate: list[str], gold_top: str, ga
                               "(see rules/proof_discipline.md)")
         return status, detail
 
+    def proven(how: str, steps: int) -> tuple[str, str]:
+        """The verdict of a proof that knows no x, which took this many steps."""
+        if not (gate_x or gold_x):
+            return final(PASS, how)
+        if x_is_harmless(steps):
+            return final(PASS, f"{how}; the candidate is x only where the golden is")
+        what = "equal as long as neither side is x, which is not proven"
+        return final(*bounded(what, True, None if bounded_depth > 0 else
+                             f"{what}. Set formal.bounded_depth to claim BOUNDED."))
+
     logs = {k: tmp / f"l2_{k}.txt" for k in _LOGS}
     base_miter = tmp / "l2_basemiter.il"
     base_miter.unlink(missing_ok=True)
@@ -1245,6 +1268,24 @@ def _equivalence(root: Path, gold: list[str], gate: list[str], gold_top: str, ga
         # --strict refuses.
         return SKIP, f"L2 could not run: yosys stopped before equiv_status — {_error_tail(log)}"
     n = int(m.group(2))
+    loops = netlist_check.has_loop(got["loops"] or "")
+    if loops is None:
+        return SKIP, f"L2 could not run: no check for loops between the sides — {_error_tail(log)}"
+    if n == 0 and loops:
+        # equiv_make lets the logic of both sides read its $equiv cells. Where an output and a
+        # register are one net, `y = ~s` may so read the $equiv of y itself. No value fits that,
+        # so the solver finds no difference either.
+        sides = [*_side_prep(gold, gold_top, "gold", clock_model, gold_ren + gold_own),
+                 *_side_prep(gate, gate_top, "gate", clock_model, gate_ren + gate_own)]
+        apart = {k: tmp / f"l2_{k}.txt" for k in ("apart_loops", "apart")}
+        _, said = _run_logged(root, _apart_script(sides, induct_depth + 1, apart), apart, _X_TIMEOUT)
+        if (netlist_check.has_loop(said["apart_loops"] or "") is not False
+                or not _INDUCT_OK_RE.search(said["apart"] or "")):
+            return final(*bounded("the cells that Yosys ties the two sides with form a loop, so that "
+                                  "proof does not count, and one without them did not close",
+                                  gold_x or gate_x))
+        return proven("induction over every name that both sides have, from the initial state: "
+                      "equivalence successfully proven", induct_depth + 1)
     if n == 0 and _PROVEN_RE.search(status):
         if not base_miter.exists():
             return SKIP, f"L2 base check could not run: no miter — {_error_tail(log)}"
@@ -1259,15 +1300,8 @@ def _equivalence(root: Path, gold: list[str], gate: list[str], gold_top: str, ga
                                  "differ, or uninitialised state is not reset the same way", True))
         if not _SAT_OK_RE.search(base):
             return SKIP, f"L2 base check could not run — {_error_tail(full)}"
-        proven = ("equiv_induct + equiv_status: equivalence successfully proven; "
-                  f"base case holds for {depth} steps from the initial state")
-        if not (gate_x or gold_x):
-            return final(PASS, proven)
-        if x_is_harmless():
-            return final(PASS, f"{proven}; the candidate is x only where the golden is")
-        what = "equal as long as neither side is x, which is not proven"
-        return final(*bounded(what, True, None if bounded_depth > 0 else
-                             f"{what}. Set formal.bounded_depth to claim BOUNDED."))
+        return proven("equiv_induct + equiv_status: equivalence successfully proven; "
+                      f"base case holds for {depth} steps from the initial state", max(depth, induct_depth))
     if n == 0:
         return SKIP, f"L2: equiv_status reported no unproven cells but no proof — {_error_tail(status)}"
 

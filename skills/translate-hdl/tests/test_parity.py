@@ -773,12 +773,15 @@ _INDUCT_K2 = ("Found 3 unproven $equiv cells in module equiv:\n"
               "  Proof for induction step holds. Entire workset of 3 cells proven!\n")
 
 
-def _main_run(status=None, base=None, ports=_PORTS, log="", induct=_INDUCT_K2, miter=True):
+_NO_LOOPS = "Found and reported 0 problems.\n"
+
+
+def _main_run(status=None, base=None, ports=_PORTS, log="", induct=_INDUCT_K2, miter=True, loops=_NO_LOOPS):
     # One canned main yosys run (the whole log and each `tee -o` file's text,
     # None where the run never got), followed by the base run if `base` is set.
     got = dict.fromkeys(formal_equiv._LOGS)
     got.update(ports or {})
-    got.update(status=status, induct=induct)
+    got.update(status=status, induct=induct, loops=loops)
     runs = [(log, got, miter)]
     if base is not None:
         runs.append((log, {"base": base}, False))
@@ -811,6 +814,10 @@ def _fake_yosys(monkeypatch, tmp_path, runs, may_be_x=False, bounded_depth=0):
                                               {}, {}, tmp_path, None, 8, bounded_depth, "clk2fflogic")
     _fake_yosys.scripts = scripts
     return st, detail
+
+
+def _apart(text, loops=_NO_LOOPS):
+    return ("", {"apart": text, "apart_loops": loops}, False)
 
 
 def _bounded(text, log=""):
@@ -850,6 +857,22 @@ def test_base_case_verdicts(monkeypatch, tmp_path):
         st, detail = fy(monkeypatch, tmp_path, [_main_run(_PROVEN, _SAT_FAIL), _bounded(shown),
                                                 _bounded(shown)])
         assert st == want and "initial state" in detail
+    # A loop through the $equiv cells proves anything. Only a proof without them counts, and
+    # only if it has no loop either; else the bounded search decides.
+    loop = "Warning: found logic loop in module equiv:\n" + _NO_LOOPS
+    closed = "Induction step proven: SUCCESS!\n"
+    st, detail = fy(monkeypatch, tmp_path, [_main_run(_PROVEN, loops=loop), _apart(closed)])
+    assert st == PASS and "every name" in detail
+    # With x on both sides, it also has to be proven harmless.
+    st, detail = fy(monkeypatch, tmp_path, [_main_run(_PROVEN, loops=loop), _apart(closed), *(
+        ("", got, False) for got in ({"known": None}, {"known": None}, {"x": closed}))], may_be_x=True)
+    assert st == PASS and "x only where the golden is" in detail
+    for apart in (_apart(closed, loop), _apart(closed, None), _apart(None), _apart("Reached maximum number of steps")):
+        for shown, want in ((_SAT_FAIL, FAIL), (_SAT_OK, SKIP)):
+            st, detail = fy(monkeypatch, tmp_path, [_main_run(_PROVEN, loops=loop), apart,
+                                                    _bounded(shown), _bounded(shown)])
+            assert st == want and "form a loop" in detail
+    assert fy(monkeypatch, tmp_path, [_main_run(_PROVEN, loops=None)])[0] == SKIP
     # ... and no verdict if that could not be looked for.
     st, detail = fy(monkeypatch, tmp_path, [_main_run(_PROVEN, _SAT_FAIL), _bounded(None)])
     assert st == SKIP

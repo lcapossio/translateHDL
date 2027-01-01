@@ -75,6 +75,11 @@ def simplify_commands(tmp: Path, tag: str) -> list[str]:
             "design -pop", "opt_expr -keepdc"]
 
 
+def has_loop(log: str) -> bool | None:
+    """Whether this output of `check` names a combinational loop; None if it is not complete."""
+    return any(_LOOP.match(w) for w in _WARNING.findall(log)) if _DONE.search(log) else None
+
+
 def loop_commands(tmp: Path, tag: str) -> list[str]:
     """Yosys commands that record the loops; run them after the clock model."""
     return [f"tee -q -o {_files(tmp, tag)['loops'].as_posix()} check"]
@@ -158,7 +163,7 @@ def problems(tmp: Path, tag: str, top: str,
     if "$tribuf" in cells or any(_Z.search(ln) for ln in text["rtlil"].splitlines()
                                  if not ln.lstrip().startswith(("attribute ", "#"))):
         return "tri-state (`z`) logic", ""
-    if any(_LOOP.match(w) for w in _WARNING.findall(text["loops"])):
+    if has_loop(text["loops"]):
         return "combinational loop (through logic, a latch or an async reset)", ""
     why = sim_check.problem(main, known, _top(text["before"], top)[0], vhdl)
     if why:

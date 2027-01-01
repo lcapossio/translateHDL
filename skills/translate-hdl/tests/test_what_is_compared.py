@@ -409,3 +409,25 @@ def test_record_style_closes_with_a_wire_of_its_name(tmp_path):
                  "if (cnt == 7) dat <= dat + 2'd1; end assign o = cnt == 7 && dat == 3; endmodule\n")
     for last, want in ((3, PASS), (0, FAIL)):
         _is(tmp_path, {"g.vhd": RECORD % last, "c.v": candidate}, "g.vhd", "c.v", want, module={})
+
+
+@needs_yosys
+@pytest.mark.parametrize("state", ("a", "s", "zz"))
+def test_inverted_output_is_found(tmp_path, state):
+    """Where the output and a register are one net, the two sides of a proof may be tied in
+    a loop (`y = ~y`), which has no solution and so no counterexample."""
+    text = (f"module m(input clk, rst, d, output y, output z); reg {state}; always @(posedge clk)\n"
+            f"if (rst) {state} <= 0; else if (d) {state} <= ~{state}; assign y = %s; assign z = d; endmodule\n")
+    for golden, candidate, want in ((f"~{state}", state, FAIL), (state, f"~{state}", FAIL),
+                                    (f"~{state}", f"{state} ? 1'b0 : 1'b1", PASS), (state, f"{state} == 1'b1", PASS)):
+        _is(tmp_path, {"g.v": text % golden, "c.v": text % candidate}, "g.v", "c.v", want)
+
+
+@needs_yosys
+def test_inverted_wire_is_found(tmp_path):
+    """As above, on Yosys 0.72 too: `any` is `~g`, or `g` in the wrong translation."""
+    text = ("module m(input clk, rst, input [1:0] b, output [1:0] y, v); reg [1:0] g = 0; wire [1:0] t, any, s;\n"
+            "assign t = %s; assign any = (t ? g : ~g); assign s = ~any; assign y = any; assign v = g;\n"
+            "always @(posedge clk) if (rst) g <= 0; else g <= s ^ b; endmodule\n")
+    for candidate, want in (("~(g ^ g)", FAIL), ("g & ~g", PASS)):
+        _is(tmp_path, {"g.v": text % "g ^ g", "c.v": text % candidate}, "g.v", "c.v", want)

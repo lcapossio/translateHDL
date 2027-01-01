@@ -89,6 +89,10 @@ divergence into a silent one. Identify and match across sides:
   the source (the log lists the names) or SKIP. The translation needs the same start
   value: without one it starts at 0, which FAILs, or if no output shows it is BOUNDED (a SKIP
   without `formal.bounded_depth`).
+- **Loops between the sides**: `equiv_make` ties the two sides at the names they share. Where
+  an output and a register are one net, that may form a loop without a solution, which
+  proves anything. L2 looks for one and then lets another induction decide, which keeps
+  the sides apart; if that does not close, only the bounded search counts.
 - **Ports**: both sides must have the same port names (after unescaping, one
   to one) with the same directions, or L2 FAILs before proving anything.
   `inout` ports are not modelled (equiv_make leaves their external drive
