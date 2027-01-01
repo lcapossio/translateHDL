@@ -1026,12 +1026,18 @@ def test_vhdl_array_port_has_no_width_here(tmp_path):
 def test_port_map_names_ports_and_fields_of_records(tmp_path):
     golden = VHDL_PORTS % "Clk: in std_logic; busi: in rc; q: out std_logic"
     candidate = "module cnt(input clk, input busi_valid, output busi_ready, output q); endmodule"
-    for more, wrong in (({}, None), ({"busi.valid": "busi_valid"}, None), ({"busi.ready": "busi_ready"}, "direction"),
-                        ({"clk.x": "busi_valid"}, "golden port not found"), ({"d": "q"}, "golden port not found"),
-                        ({"busi.valid": "none"}, "candidate port not found")):
-        res = _l0(tmp_path, golden, candidate, interface={"port_map": {"clk": "clk", "q": "q", **more}})
-        assert res.status == (FAIL if wrong else PASS) and (wrong or "") in str(res.items), res.items
-        assert "busi.valid" not in more or wrong or "only the direction" in str(res.items), res.items
+    record = "package p is type rc is record valid%s: std_logic; end record; end;\n"
+    for fields, more, wrong in (
+            ("", {}, "busi - golden"), ("", {"busi.valid": "busi_valid"}, "busi_ready - candidate"),
+            (", ready", {"busi.valid": "busi_valid", "busi.ready": "busi_ready"}, "direction"),
+            ("", {"clk.x": "busi_valid"}, "golden port not found"), ("", {"d": "q"}, "golden port not found"),
+            ("", {"busi.valid": "none"}, "candidate port not found")):
+        res = _l0(tmp_path, record % fields + golden, candidate, interface={"port_map": {"clk": "clk", "q": "q", **more}})
+        said = [f"{name} - {detail}" for name, _, detail in res.items]
+        assert res.status == FAIL and any(wrong in s for s in said), res.items
+    res = _l0(tmp_path, record % "" + golden, candidate.replace(", output busi_ready", ""),
+              interface={"port_map": {"clk": "clk", "q": "q", "busi.valid": "busi_valid"}})
+    assert res.status == PASS and "only the direction" in str(res.items), res.items
 
 
 @needs_yosys

@@ -13,7 +13,9 @@ Scope honesty: Verilog ANSI port lists are parsed fully. VHDL entity ports are
 parsed for name + direction; VHDL *record* ports (as used in spacewire_light)
 cannot be width-resolved by regex, so for mixed VHDL/Verilog designs the
 manifest supplies ``interface.port_map`` (golden -> candidate, with record
-fields expanded). Where no map is given for a mixed design, this layer reports
+fields expanded). A port or field that the map leaves out must have a port of
+its own name on the other side, or this layer FAILs: a wrapper that leaves it
+open would hide it from every other layer. Where no map is given for a mixed design, this layer reports
 what it can and defers the authoritative check to Layer 2 (formal SEC), which
 fails outright if ports are wired wrong.
 
@@ -190,6 +192,11 @@ def parse_vhdl(text: str, top: str) -> tuple[dict[str, Port], dict[str, str]]:
     return ports, params
 
 
+def _sources_text(root: Path, side: dict) -> str:
+    return "\n".join(Path(s).read_text(encoding="utf-8", errors="ignore")
+                     for s in resolve_sources(root, side["sources"]))
+
+
 PARSERS = {"verilog": parse_verilog, "vhdl": parse_vhdl}
 
 
@@ -202,9 +209,39 @@ def _read_top(root: Path, side: dict, params: dict) -> tuple[dict[str, Port], di
             root, top, sources, params=params, std=languages.side_std(side),
             include_dirs=resolve_include_dirs(root, side))
         return {n: Port(n, d, w) for n, (d, w) in elaborated.items()}, {}, lang
-    blob = "\n".join(Path(s).read_text(encoding="utf-8", errors="ignore") for s in sources)
-    ports, params = PARSERS[lang](blob, top)
+    ports, params = PARSERS[lang](_sources_text(root, side), top)
     return ports, params, lang
+
+
+def _record_fields(text: str, typ: str) -> dict[str, str] | None:
+    """The fields of this VHDL record type and their types, in lower case; None if the
+    sources do not declare one of that name, or several."""
+    name = re.escape(typ.rpartition(".")[2].strip())
+    found = re.findall(rf"(?is)\btype\s+{name}\s+is\s+record\b(.*?)\bend\s+record\b", _strip_comments(text, "--"))
+    if not typ or len(found) != 1:
+        return None
+    fields = {}
+    for names, kind in re.findall(r"([\w\s,]+?)\s*:\s*([^;]*);", found[0]):
+        fields |= {n.strip().lower(): kind.split("(")[0].strip() for n in names.split(",")}
+    return fields
+
+
+def _unmapped(text: str, name: str, typ: str, keys: set[str]) -> list[str] | None:
+    """The parts of a VHDL port that a `port_map` with these keys leaves out; None if only some
+    of its fields are mapped and its type is not in the sources."""
+    if name.lower() in keys:
+        return []
+    below = any(k.startswith(f"{name.lower()}.") for k in keys)
+    fields = _record_fields(text, typ) if below else None
+    if not below or fields is None:
+        return None if below else [name]
+    out = []
+    for field, kind in fields.items():
+        rest = _unmapped(text, f"{name}.{field}", kind, keys)
+        if rest is None:
+            return None
+        out += rest
+    return out
 
 
 def _as_golden(golden: dict, candidate: dict) -> dict:
@@ -244,10 +281,10 @@ def check(manifest_path: str) -> LayerResult:
     iface = man.get("interface") or {}
     port_map: dict[str, str] = iface.get("port_map") or {}  # golden -> candidate
 
-    if glang == clang or not port_map:
+    if not port_map:
         # Direct name-based comparison.
         if "vhdl" in (glang, clang):
-            cp, cpar = _as_golden(gp, cp), _as_golden(gpar, cpar)
+            cp = _as_golden(gp, cp)
         missing = sorted(set(gp) - set(cp))
         extra = sorted(set(cp) - set(gp))
         if glang != clang and (missing or extra):
@@ -270,8 +307,34 @@ def check(manifest_path: str) -> LayerResult:
             else:
                 res.add(name, PASS, f"{_norm_dir(g.direction)} [{g.width}]")
     else:
-        # Mixed languages with an explicit map (records expanded on candidate).
-        for gname, cname in port_map.items():
+        # An explicit map (records expanded on candidate). A port that it does not name keeps its name.
+        vhdl = "vhdl" in (glang, clang)
+        keys = {str(k).lower() if glang == "vhdl" else str(k) for k in port_map}
+        text = _sources_text(root, man["golden"]) if glang == "vhdl" else ""
+        taken = {port.name for c in port_map.values() if (port := _find(cp, str(c), clang)[0])}
+        full = dict(port_map)
+        for name, port in gp.items():
+            left = _unmapped(text, name, port.typ, keys) if glang == "vhdl" else [name] * (name not in keys)
+            if left is None:
+                res.add(name, SKIP, f"some fields are mapped, and its type '{port.typ}' is not in the sources: "
+                                    "port_map may leave others out")
+            for part in left or []:
+                same = [c for c in cp if c == part or vhdl and c.lower() == part.lower()] if "." not in part else []
+                if len(same) == 1 and same[0] not in taken:
+                    full[name] = same[0]
+                    taken.add(same[0])
+                else:
+                    res.add(part, FAIL, "golden port that interface.port_map does not name, and the candidate has "
+                                        "none of that name")
+        for name in sorted(cp.keys() - taken):
+            res.add(name, FAIL, "candidate port that interface.port_map does not name, and the golden has none of "
+                                "that name")
+        used: dict[str, str] = {}
+        for gname, cname in full.items():
+            if (key := cname.lower() if clang == "vhdl" else cname) in used:
+                res.add(f"{gname}->{cname}", FAIL, f"'{used[key]}' is mapped to this candidate port too")
+            used.setdefault(key, gname)
+        for gname, cname in full.items():
             (g, field), (c, other) = _find(gp, gname, glang), _find(cp, cname, clang)
             if g is None:
                 res.add(gname, FAIL, "mapped golden port not found")
@@ -279,13 +342,15 @@ def check(manifest_path: str) -> LayerResult:
                 res.add(f"{gname}->{cname}", FAIL, "mapped candidate port not found")
             elif _norm_dir(g.direction) != _norm_dir(c.direction):
                 res.add(f"{gname}->{cname}", FAIL, f"direction {g.direction}/{c.direction}")
+            elif not (field or other) and None not in (g.width, c.width) and g.width != c.width:
+                res.add(f"{gname}->{cname}", FAIL, f"width {g.width} vs {c.width}")
             else:
                 res.add(f"{gname}->{cname}", PASS, _norm_dir(c.direction) + (field or other))
 
     # Parameters: names should correspond (values/types may legitimately differ,
     # e.g. VHDL real generics -> precomputed Verilog integers).
     if not (glang != clang and not port_map):
-        gset, cset = set(gpar), set(cpar)
+        gset, cset = set(gpar), set(_as_golden(gpar, cpar) if "vhdl" in (glang, clang) else cpar)
         if gset and cset and gset != cset:
             res.add("parameters", SKIP,
                     f"golden={sorted(gset)} candidate={sorted(cset)} (review: may be intentional)")

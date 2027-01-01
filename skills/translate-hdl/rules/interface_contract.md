@@ -36,7 +36,10 @@ interface:
 ```
 
 Layer 0 uses this to check directions/presence; of a record field it knows only the direction
-of the record. VHDL names match in any letter case. Layer 2 matches ports by name;
+of the record. A port that the map does not name must have a port of its own name on the other
+side. One that has none FAILs, as does a field that is left out of a record that is mapped in
+part, and a port that is mapped twice. If the sources do not declare the type of such a record,
+Layer 0 SKIPs. VHDL names match in any letter case. Layer 2 matches ports by name;
 when the two sides already agree (the recommended flattened-on-both-sides case,
 or std_logic-port VHDL) no map is needed and SEC is push-button.
 
@@ -88,4 +91,5 @@ until it is verified.
 The flattening is the one place a translation can silently drop or swap a signal
 and still compile on both sides. An explicit contract — checked by Layer 0 and
 enforced by Layer 2's name-based port matching — turns that silent failure mode
-into a hard error.
+into a hard error. Layer 2 alone would not: it sees the ports of the wrapper, and a
+wrapper may leave a port of the golden open (`err => open`).
