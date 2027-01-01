@@ -40,6 +40,7 @@ import sys
 import tempfile
 import uuid
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -88,6 +89,14 @@ def _yosys_source(path: str | Path, root: Path) -> str:
     folder stays out: Yosys puts the path into names it cannot read back."""
     spaced = any(c.isspace() for c in str(path))
     return yosys_path(scratch_path(path, root) if spaced else path)
+
+
+def _without_yosys(source: str, root: Path, out: Path) -> str:
+    """A file that reads this source (see _yosys_source) without YOSYS, which read_verilog
+    defines again for each file, whatever its options are."""
+    name = source.strip('"')
+    out.write_text(f'`undef YOSYS\n`include "{name}"\n', encoding="utf-8", newline="\n")
+    return _yosys_source(out, root)
 
 
 def is_string_param(val) -> bool:
@@ -433,7 +442,8 @@ def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | No
 
 _COMMENT = re.compile(r'"(?:[^"\\\n]|\\.)*"|//[^\n]*|/\*.*?\*/', re.DOTALL)
 _INCLUDE = re.compile(r'(?m)^\s*`include\s+(?:"([^"]+)"|<([^>]+)>|(\S+))')
-_SYNTHESIS = re.compile(r"`(?:ifdef|ifndef|elsif|undef|define)\s+SYNTHESIS\b|`SYNTHESIS\b")
+_SYNTHESIS, _YOSYS = (re.compile(rf"`(?:ifdef|ifndef|elsif|undef|define)\s+{name}\b|`{name}\b")
+                      for name in ("SYNTHESIS", "YOSYS"))
 _CASEX = re.compile(r"\bcasex\b")
 
 
@@ -441,6 +451,12 @@ def asks_for_synthesis(root: Path, sources: list[str], include_dirs: list[str] |
     """Whether these Verilog sources may differ between synthesis and simulation:
     Yosys defines SYNTHESIS, simulators do not."""
     return _mentions(_SYNTHESIS, root, sources, include_dirs)
+
+
+def asks_for_yosys(root: Path, sources: list[str], include_dirs: list[str] | None) -> bool:
+    """Whether these Verilog sources may differ between Yosys and every other tool:
+    only Yosys defines YOSYS."""
+    return _mentions(_YOSYS, root, sources, include_dirs)
 
 
 def uses_casex(root: Path, sources: list[str], include_dirs: list[str] | None) -> bool:
@@ -476,20 +492,26 @@ _NETLIST_X = re.compile(r"'b[01]*x", re.IGNORECASE)
 def vhdl_leaves_unset(workdir: Path, top: str) -> bool:
     """Whether GHDL's netlist has an x that is not for an unused code of a `case`.
     In sources that write none, it is a signal or variable that nothing sets."""
-    text = _vhdl_netlist(workdir, top).read_text(encoding="utf-8", errors="replace")
+    text = vhdl_netlist_text(workdir, top)
     # The start of a register that has none is x too, and taken for 0 later.
     text = re.sub(r"(?m)^.*\binitial\n[^\n]*\n", "", re.sub(r'"[^"\n]*"', "", text))
     return any(_NETLIST_X.search(line) for line in text.splitlines()
                if not line.lstrip().startswith("default:"))
 
 
+def vhdl_netlist_text(workdir: Path, top: str) -> str:
+    return _vhdl_netlist(workdir, top).read_text(encoding="utf-8", errors="replace")
+
+
 def _vhdl_netlist(workdir: Path, top: str) -> Path:
     return Path(workdir) / f"_vhdl_netlist_{top}.v"
 
 
-def _mentions(what: re.Pattern, root: Path, sources: list[str],
-              include_dirs: list[str] | None) -> bool:
-    """Whether the code has `what`; a file that cannot be found counts as one."""
+def _files_read(root: Path, sources: list[str], include_dirs: list[str] | None
+                ) -> Iterator[tuple[Path, str | None, list[tuple[str, list[Path]]]]]:
+    """Each file that Yosys may read: its path, its text without comments (None if there is no
+    such file), and the name of each file it includes with the files of that name, the one
+    that Yosys takes first. The name is "" if a macro gives it."""
     todo, seen = [Path(root) / s for s in sources], set()
     while todo:
         path = todo.pop()
@@ -499,17 +521,54 @@ def _mentions(what: re.Pattern, root: Path, sources: list[str],
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
-            return True
+            yield path, None, []
+            continue
         text = _COMMENT.sub(lambda m: m.group(0) if m.group(0)[0] == '"' else " ", text)
-        if what.search(text):
-            return True
-        for quoted, angled, macro in _INCLUDE.findall(text):
-            places = [Path(root), path.parent, *(Path(root) / d for d in include_dirs or [])]
-            found = [p / (quoted or angled) for p in places if (p / (quoted or angled)).is_file()]
-            if macro or not found:
-                return True
-            todo += found
-    return False
+        places = [Path(root), path.parent, *(Path(root) / d for d in include_dirs or [])]
+        includes = []
+        for quoted, angled, _ in _INCLUDE.findall(text):
+            name = quoted or angled
+            includes.append((name, [p / name for p in places if (p / name).is_file()] if name else []))
+            todo += includes[-1][1]
+        yield path, text, includes
+
+
+def _mentions(what: re.Pattern, root: Path, sources: list[str],
+              include_dirs: list[str] | None) -> bool:
+    """Whether the code has `what`; a file that cannot be found counts as one."""
+    return any(text is None or what.search(text) or not all(found for _, found in includes)
+               for _, text, includes in _files_read(root, sources, include_dirs))
+
+
+def hidden_header(root: Path, sources: list[str], include_dirs: list[str] | None) -> str:
+    """Why it depends on the tool which header these Verilog sources get, or "".
+
+    Yosys looks in the folder it runs in, that of the manifest, before the folder of the
+    including file and the `include_dirs`. The other tools look there last, or not at all."""
+    for path, _, includes in _files_read(root, sources, include_dirs):
+        for name, found in includes:
+            here = Path(root) / name
+            others = [p / name for p in (path.parent, *(Path(root) / d for d in include_dirs or []))]
+            other = next((p for p in others if p in found), None)
+            if here in found and other and here.read_bytes() != other.read_bytes():
+                return (f"{path.name} includes '{name}', and the one in the folder of the manifest differs "
+                        f"from {other.as_posix()}: Yosys would take the first, other tools the second "
+                        "(rename one, or move the manifest)")
+    return ""
+
+
+def verilator_include_dirs(root: Path, sources: list[str], include_dirs: list[str] | None) -> list[str] | None:
+    """The `-I` folders with which Verilator, which looks there before it looks beside the
+    including file, reads the same headers as Yosys; None if there are none."""
+    files = [(path, includes) for path, _, includes in _files_read(root, sources, include_dirs)]
+    places = list(dict.fromkeys([Path(root), *(p.parent for p, includes in files if includes),
+                                 *(Path(root) / d for d in include_dirs or [])]))
+    for _, includes in files:
+        for name, found in includes:
+            first = next((p / name for p in places if (p / name).is_file()), None)
+            if found and first != found[0] and first.read_bytes() != found[0].read_bytes():
+                return None
+    return [p.as_posix() for p in places]
 
 
 class CombinationalLoop(ToolMissing):
@@ -555,8 +614,8 @@ class Language:
                    params: dict[str, int] | None = None, std: str = "08",
                    workdir: Path | None = None,
                    include_dirs: list[str] | None = None,
-                   synthesis: bool = True) -> list[str]:
-        # synthesis: whether SYNTHESIS is defined (Verilog only).
+                   synthesis: bool = True, yosys: bool = True) -> list[str]:
+        # synthesis, yosys: whether SYNTHESIS and YOSYS are defined (Verilog only).
         raise NotImplementedError
 
     def yosys_read_formal(self, root: Path, top: str, sources: list[str], *,
@@ -577,9 +636,8 @@ def icarus_include_args(include_dirs: list[str] | None = None) -> list[str]:
     then fall back to its usual search. Listing every source's directory as
     `-I` instead would be wrong: with two same-named headers in two source
     directories, Icarus would take the first for every file while Yosys
-    takes each file's own. The one order the two tools still disagree on is
-    a header in the manifest's directory that shares its name with one
-    beside the including source: Yosys reads the first, Icarus the second.
+    takes each file's own. Where the two tools still disagree, the manifest
+    is refused (see hidden_header).
     """
     return ["-grelative-include", *(f"-I{Path(d).as_posix()}" for d in include_dirs or [])]
 
@@ -659,10 +717,14 @@ class Verilog(Language):
              *icarus_include_args(include_dirs), *icarus_sources(sources)], root)
 
     def yosys_read(self, root, top, sources, *, params=None, std="2001", workdir=None,
-                   include_dirs=None, synthesis=True) -> list[str]:
+                   include_dirs=None, synthesis=True, yosys=True) -> list[str]:
         require("yosys")
+        files = [_yosys_source(s, root) for s in sources]
+        if not yosys:
+            files = [_without_yosys(f, root, Path(workdir or root) / f"_not_yosys_{top}_{i}.v")
+                     for i, f in enumerate(files)]
         cmds = [f"read_verilog{'' if synthesis else ' -nosynthesis'}{_yosys_incdirs(root, include_dirs)} "
-                + " ".join(_yosys_source(s, root) for s in sources)]
+                + " ".join(files)]
         pre, chparam = verilog_param_cmds(top, params)
         cmds += [*pre, f"hierarchy -check -top {top}{chparam}"]
         return _case_as_simulated(root, cmds, top, workdir)
@@ -946,10 +1008,11 @@ class SystemVerilog(Verilog):
         _run_slang(root, [*setup, f"{read} --ast-compilation-only"], "lint")
 
     def yosys_read(self, root, top, sources, *, params=None, std="2017", workdir=None,
-                   include_dirs=None, synthesis=True) -> list[str]:
+                   include_dirs=None, synthesis=True, yosys=True) -> list[str]:
         # Assertions are L2b's business; read_verilog drops them here too.
         return self._read(root, top, sources, params, std, include_dirs, workdir,
-                          " --ignore-assertions" + ("" if synthesis else " --no-synthesis-define"))
+                          " --ignore-assertions" + ("" if synthesis else " --no-synthesis-define")
+                          + ("" if yosys else " -U YOSYS"))
 
     def yosys_read_formal(self, root, top, sources, *, props=None, params=None,
                           std="2017", workdir=None, include_dirs=None) -> list[str]:
@@ -1145,6 +1208,15 @@ def _run_slang(root: Path, cmds: list[str], what: str, *, supported_only: bool =
     raise Rejected(f"slang rejected {what}: " + ("; ".join(diags[:8]) or "no output"))
 
 
+def _named_as(netlist: str, top: str) -> str:
+    """GHDL's netlist with its top module spelled as the manifest does: GHDL takes `counter`
+    for an entity `Counter`, and names the module `Counter`."""
+    alike = [n for n in re.findall(r"(?m)^module (\w+)", netlist) if n.lower() == top.lower()]
+    if top in alike or len(alike) != 1:
+        return netlist
+    return re.sub(rf"(?m)^module {alike[0]}\b", f"module {top}", netlist)
+
+
 class Vhdl(Language):
     name = "vhdl"
     default_std = "08"
@@ -1255,10 +1327,10 @@ class Vhdl(Language):
                 except vhdl_starts.Unsupported as exc:
                     raise ToolMissing(["a GHDL whose netlist tells the start value of a register "
                                        f"with an asynchronous reset ({exc})"]) from exc
-        out.write_text(text, encoding="utf-8", errors="surrogateescape", newline="\n")
+        out.write_text(_named_as(text, top), encoding="utf-8", errors="surrogateescape", newline="\n")
 
     def yosys_read(self, root, top, sources, *, params=None, std="08", workdir=None,
-                   include_dirs=None, synthesis=True) -> list[str]:
+                   include_dirs=None, synthesis=True, yosys=True) -> list[str]:
         require("ghdl", "yosys")
         workdir = workdir or root
         net = _vhdl_netlist(workdir, top)

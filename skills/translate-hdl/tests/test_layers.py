@@ -459,8 +459,8 @@ def test_configs_must_name_the_sides(tmp_path):
                           ([{"golden": {"W": 4}}], PASS)):
         man = _manifest(tmp_path, ADD_VERILOG % 1, differ_at_8, module={"configs": configs})
         if want is None:
-            with pytest.raises(ValueError, match="takes `golden:`"):
-                formal_equiv.prove(man)
+            res = formal_equiv.prove(man)
+            assert res.is_error() and "takes `golden:`" in str(res.items), res.items
             assert manifest_mod.run(man).status == FAIL
         else:
             assert formal_equiv.prove(man).status == want, configs
@@ -476,16 +476,16 @@ def test_unknown_options_are_refused(monkeypatch, wrong):
 
 
 @needs_yosys
-@pytest.mark.parametrize("module", (
-    {"config": [{"golden": {"W": 8}, "candidate": {"W": 8}}]},
-    {"configs": [{"golden": {"W": 4}, "candidate": {"W": 4}}], "param_sets": [{"W": 8}]},
+@pytest.mark.parametrize(("module", "why"), (
+    ({"config": [{"golden": {"W": 8}, "candidate": {"W": 8}}]}, "unknown key 'config'"),
+    ({"configs": [{"golden": {"W": 4}, "candidate": {"W": 4}}], "param_sets": [{"W": 8}]}, "exclude each other"),
 ), ids=("misspelt", "two-kinds"))
-def test_parameters_that_would_be_ignored_are_refused(tmp_path, module):
+def test_parameters_that_would_be_ignored_are_refused(tmp_path, module, why):
     """The two differ for W = 8 only, which neither manifest gets proven."""
     man = _manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % "(W == 8 ? 2 : 1)", module=module)
     assert manifest_mod.run(man).status == FAIL
-    with pytest.raises(ValueError, match="unknown key 'config'|exclude each other"):
-        formal_equiv.prove(man)
+    res = formal_equiv.prove(man)
+    assert res.is_error() and why in " ".join(d for _, _, d in res.items), res.items
 
 
 def test_keys_that_nothing_reads_are_named(tmp_path):
@@ -578,8 +578,8 @@ def test_parameters_of_a_side_are_those_that_are_proven(tmp_path):
             assert formal_equiv.prove(man).status == want
         else:
             assert manifest_mod.run(man).status == FAIL
-            with pytest.raises(ValueError, match="would not be proven"):
-                formal_equiv.prove(man)
+            res = formal_equiv.prove(man)
+            assert res.is_error() and "would not be proven" in str(res.items), res.items
 
 
 def test_parameters_of_a_bench_are_refused(tmp_path):

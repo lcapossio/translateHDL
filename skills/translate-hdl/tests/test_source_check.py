@@ -248,18 +248,25 @@ UNREAD = """`timescale 1ns/1ps
 `ifdef VERILATOR
 `error "not the source of the proof"
 `endif
-`ifndef YOSYS
-`error "nor this"
+`ifdef YOSYS
+`define HIT 1
+`else
+`define HIT 2
 `endif
 module m #(parameter int W = 2)(input logic clk, rst, input logic [W-1:0] a, output logic [W-1:0] q, output logic u);
 logic [W-1:0] mem [0:2] = '{1, 2, 3};
 always_ff @(posedge clk) if (rst) q <= #`NEAR '0; else if (a inside {[1:`FAR]}) q <= #1 q + mem[a[1:0]];
-always_ff @(posedge clk) if (a == 1) u <= 1; endmodule
+always_ff @(posedge clk) if (a == `HIT) u <= 1; endmodule
 """
-READ = """module m #(parameter W = 2)(input clk, rst, input [W-1:0] a, output reg [W-1:0] q, output reg u);
+READ = """`ifdef YOSYS
+`define HIT 1
+`else
+`define HIT 2
+`endif
+module m #(parameter W = 2)(input clk, rst, input [W-1:0] a, output reg [W-1:0] q, output reg u);
 reg [W-1:0] mem [0:2]; initial begin mem[0] = 1; mem[1] = 2; mem[2] = 3; end
 always @(posedge clk) if (rst) q <= 0; else if (a >= 1 && a <= 5) q <= q + mem[a[1:0]];
-always @(posedge clk) if (a == 1) u <= 1; endmodule
+always @(posedge clk) if (a == `HIT) u <= 1; endmodule
 """
 
 

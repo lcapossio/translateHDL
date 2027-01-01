@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import difflib
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
 import languages
@@ -97,12 +98,34 @@ def misleading(man: dict, root: Path, layers: set[str] | None = None) -> list[tu
             issues.append(("candidate", FAIL, why))
     except ValueError:
         pass                            # of a formal module: `validate` tells it
+    issues += [(where, FAIL, why) for where, spec, dirs in _verilog_parts(man)
+               if (why := languages.hidden_header(root, [str(f) for f in _files(root, spec)], dirs))]
     issues += [(side, FAIL, why) for side in ("golden", "candidate") if (why := _entity_twice(man, root, side))]
     formal = man.get("formal") or {}
     if not formal.get("enabled", True) or not formal.get("modules") or layers and "L2" not in layers:
         issues += [(f"simulation.{sect}.{side}", FAIL, why) for sect in ("trace", "waveform")
                    for side in ("golden", "candidate") if (why := _unset_params(man, root, sect, side))]
     return issues
+
+
+def _verilog_parts(man: dict) -> Iterator[tuple[str, dict, list[str]]]:
+    """Each part that lists Verilog sources: where it is, what it says and its `include_dirs`."""
+    for side in ("golden", "candidate"):
+        own = _side_of(man, side)
+        listed = [*((man.get("formal") or {}).get("modules") or []), *((man.get("properties") or {}).get("modules") or [])]
+        more = [mod[key] for mod in listed if isinstance(mod, dict)
+                for key in (*(["wrapper"] if side == "golden" else []), f"{side}_props") if mod.get(key)]
+        more = [f for given in more for f in (given if isinstance(given, list) else [given])]
+        parts = [(side, {**own, "sources": [*own["sources"], *more]} if isinstance(own.get("sources"), list) else own)]
+        simulation = man.get("simulation") if isinstance(man.get("simulation"), dict) else {}
+        for sect in ("trace", "waveform"):
+            given = simulation.get(sect)
+            if isinstance(given, dict) and isinstance(given.get(side), dict):
+                parts.append((f"simulation.{sect}.{side}", given[side]))
+        for where, spec in parts:
+            dirs = spec.get("include_dirs") or own.get("include_dirs") or []
+            if str(spec.get("language")).lower() in ("verilog", "systemverilog") and isinstance(dirs, list):
+                yield where, spec, [str(d) for d in dirs]
 
 
 def _side_of(man: dict, side: str) -> dict:

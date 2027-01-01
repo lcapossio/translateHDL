@@ -101,6 +101,7 @@ from __future__ import annotations
 import re
 import subprocess
 import tempfile
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import cache
@@ -132,8 +133,23 @@ from _common import (
 )
 
 
+@dataclass(frozen=True)
+class View:
+    """What a Verilog or SystemVerilog source finds defined. Yosys defines both, another
+    synthesis tool only SYNTHESIS, and a simulator none."""
+    synthesis: bool = True
+    yosys: bool = True
+
+    def text(self, asked: list[str]) -> str:
+        """`asked`: the names that the sources ask for."""
+        defined = {"SYNTHESIS": self.synthesis, "YOSYS": self.yosys}
+        on, off = ([n for n in asked if defined[n] is is_on] for is_on in (True, False))
+        return (f"with {' and '.join(on)}" + (f" but not {' and '.join(off)}" if off else "")
+                if on else f"without {' and '.join(off)}") + " defined"
+
+
 def _read_cmds(root: Path, side: dict, top: str, params: dict, tmp: Path,
-               wrapper: str | None, tag: str, synthesis: bool = True) -> list[str]:
+               wrapper: str | None, tag: str, view: View) -> list[str]:
     lang = languages.get(side["language"])
     sources = resolve_sources(root, side["sources"])
     if wrapper:
@@ -146,7 +162,8 @@ def _read_cmds(root: Path, side: dict, top: str, params: dict, tmp: Path,
     workdir = tmp / tag
     workdir.mkdir(exist_ok=True)
     return lang.yosys_read(root, top, sources, params=params, std=std, workdir=workdir,
-                           include_dirs=resolve_include_dirs(root, side), synthesis=synthesis)
+                           include_dirs=resolve_include_dirs(root, side),
+                           synthesis=view.synthesis, yosys=view.yosys)
 
 
 CLOCK_MODELS = ("clk2fflogic", "global")
@@ -543,6 +560,41 @@ def _case_renames(own: dict[str, str], other: dict[str, str]) -> list[tuple[str,
     return out
 
 
+def _after(wires: list[str], renames: list[tuple[str, str]]) -> list[str]:
+    """What these wires are called after the renames, which run in their order."""
+    now = {w: w for w in wires}
+    for old, new in renames:
+        for w in [w for w, name in now.items() if name == old]:
+            now[w] = new
+    return list(now.values())
+
+
+def _renamed(names: tuple[list[str], dict[str, str]], renames: list[tuple[str, str]]) -> dict[str, str]:
+    """The public names of a side after these renames, without the ports, by what they unescape to."""
+    return {_unescaped(new): new for w, new in zip(names[0], _after(names[0], renames), strict=True)
+            if w not in names[1] and not new.startswith("$")}
+
+
+def _inner_case_renames(own: dict[str, str], other: dict[str, str]) -> list[tuple[str, str]]:
+    """The same as _case_renames for what is inside: GHDL writes `Cnt` as `cnt`. A pair by name
+    is only a hint for the proof, which has to show it."""
+    return [(old, new) for old, new in _case_renames({n: "" for n in own.values()}, {n: "" for n in other.values()})
+            if not _UNSAFE_NAME.search(old + new)]
+
+
+_OWN_SUFFIX = "_translatehdl"
+
+
+def _suffix_renames(names: tuple[list[str], dict[str, str]], renames: list[tuple[str, str]],
+                    stems: set[str]) -> list[tuple[str, str]]:
+    """Renames for `x_gold` and `x_gate` beside an `x` (in `stems`, the names of both sides):
+    equiv_make gives these names to the two sides of `x`, and stops if there are such already.
+    They depend on the name alone, so a name that both sides have stays the same on both."""
+    return [(name, _unescaped(name) + _OWN_SUFFIX) for name in sorted(set(_after(names[0], renames)))
+            if not name.startswith("$") and not _UNSAFE_NAME.search(name)
+            and re.sub(r"_(?:gold|gate)$", "", _unescaped(name)) in stems - {_unescaped(name)}]
+
+
 def _side_prep(cmds: list[str], top: str, name: str, clock_model: str,
                renames: list[tuple[str, str]] | None = None, opt: str = "opt -full",
                proc: tuple[str, ...] = ("proc",)) -> list[str]:
@@ -866,10 +918,10 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
                  gparams: dict, cparams: dict, tmp: Path,
                  wrapper: str | None, induct_depth: int,
                  bounded_depth: int, clock_model: str,
-                 synthesis: bool = True) -> tuple[str, str, dict[str, str]]:
+                 view: View = View()) -> tuple[str, str, dict[str, str]]:
     """(status, detail, side -> why its netlist was not simulated next to its source)"""
-    gold = _read_cmds(root, man["golden"], gold_top, gparams, tmp, wrapper, "gold", synthesis)
-    gate = _read_cmds(root, man["candidate"], gate_top, cparams, tmp, None, "gate", synthesis)
+    gold = _read_cmds(root, man["golden"], gold_top, gparams, tmp, wrapper, "gold", view)
+    gate = _read_cmds(root, man["candidate"], gate_top, cparams, tmp, None, "gate", view)
     # Same scope and collision rules on both sides (see the module docstring).
     gold_names = _list_names(root, gold, gold_top, clock_model, tmp, "gold")
     gate_names = _list_names(root, gate, gate_top, clock_model, tmp, "gate")
@@ -889,6 +941,10 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
             gold, gold_names = cmds, names
         else:
             gate, gate_names = cmds, names
+    if (wrapper or gparams == cparams) and _same_source(root, man, wrapper, tmp, gate_top, gold_top):
+        raise ValueError(f"'{gate_top}' of the candidate comes from the same lines of the same file as "
+                         "the golden, so it would be compared with itself (set `candidate_top` to the "
+                         "module of the translation)")
     mismatch = _port_mismatch(gold_names, gate_names)
     if mismatch:
         return FAIL, mismatch, {}
@@ -904,7 +960,7 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
     for side, (why, _) in checked.items():
         if why:
             return SKIP, f"L2 cannot model the {side}: {why} (see rules/proof_discipline.md)", {}
-    simulated = _simulated(root, man, wrapper, tmp, synthesis,
+    simulated = _simulated(root, man, wrapper, tmp, view,
                            {"golden": (gold_top, gparams), "candidate": (gate_top, cparams)})
     for side, (differs, _) in simulated.items():
         if differs:
@@ -919,8 +975,19 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
         if name in gold_names[0] and name not in gold_names[1]
         and not new.get(name, "").startswith("$") and not _UNSAFE_NAME.search(new.get(name, name))]
     gate_ren = _prepass_renames(gate_names, gold_names)
+    vhdl = [str(man[side]["language"]).lower() == "vhdl" for side in ("golden", "candidate")]
+    if vhdl[0] != vhdl[1]:
+        own, other = _renamed(gold_names, gold_ren), _renamed(gate_names, gate_ren)
+        if vhdl[0]:
+            gold_ren += _inner_case_renames(own, other)
+        else:
+            gate_ren += _inner_case_renames(other, own)
+    stems = {_unescaped(new) for names, ren in ((gold_names, gold_ren), (gate_names, gate_ren))
+             for new in _after(names[0], ren) if not new.startswith("$")}
     status, detail = _equivalence(root, gold, gate, gold_top, gate_top, tmp, induct_depth,
                                   bounded_depth, clock_model, gold_ren, gate_ren,
+                                  _suffix_renames(gold_names, gold_ren, stems),
+                                  _suffix_renames(gate_names, gate_ren, stems),
                                   _unknowns(root, man["golden"], gold_top, tmp, "gold"),
                                   _unknowns(root, man["candidate"], gate_top, tmp, "gate"),
                                   _any_source(root, man, wrapper, languages.uses_casex))
@@ -943,7 +1010,41 @@ def _vhdl_names(root: Path, side: dict, wrapper: str | None) -> frozenset[str] |
                                     + (resolve_sources(root, [wrapper]) if wrapper else []))
 
 
-def _simulated(root: Path, man: dict, wrapper: str | None, tmp: Path, synthesis: bool,
+_WIRE_AT = re.compile(r'(?m)^  attribute \\src "([^"\n]*)"\n(?:  attribute .*\n)*  wire (?:.* )?\\\S+$')
+_VHDL_AT = re.compile(r'\bsrc="([^"\n]*)"|/\*# (.*?:\d+:\d+) \*/')
+
+
+def _same_source(root: Path, man: dict, wrapper: str | None, tmp: Path, gate_top: str, gold_top: str) -> bool:
+    """Whether everything in the candidate is at a place that the golden reads too: it is
+    then the golden's own module, and no translation of it."""
+    seen = []
+    for side, tag, top in (("golden", "gold", gold_top), ("candidate", "gate", gate_top)):
+        sources = [(Path(root) / s).resolve() for s in resolve_sources(root, man[side]["sources"])
+                   + (resolve_sources(root, [wrapper]) if wrapper and side == "golden" else [])]
+        if str(man[side]["language"]).lower() == "vhdl":
+            # Yosys knows the ports only by their place in GHDL's netlist.
+            text = languages.vhdl_netlist_text(tmp / tag, top)
+            found = ["".join(m) for m in _VHDL_AT.findall(text)]
+            found = [re.sub(r":(\d+):(\d+)$", r":\1.\2", place) for place in found]
+            if side == "golden" or not found:       # `y <= a;` has no place there
+                found += [f"{s.as_posix()}:{name.lower()}" for name in re.findall(r"(?m)^module (\w+)", text)
+                          for s in sources if re.search(rf"(?im)^[^\n-]*\bentity\s+{name}\s+is\b",
+                                                        s.read_text(encoding="utf-8", errors="replace"))]
+        else:
+            text = netlist_check.rtlil_path(tmp, tag).read_text(encoding="utf-8", errors="replace")
+            found = [place for src in _WIRE_AT.findall(text) for place in src.split("|")]
+        places = set()
+        for name, _, at in (place.rpartition(":") for place in found):
+            file = (Path(root) / name).resolve()
+            if tmp.resolve() in file.parents:       # a copy with start values (vhdl_starts)
+                copied = [s for s in sources if s.name == re.sub(r"^starts_\d+_", "", file.name)]
+                file = copied[0] if len(copied) == 1 else Path(tag) / file.name
+            places.add((file, at))
+        seen.append(places)
+    return bool(seen[1]) and seen[1] <= seen[0]
+
+
+def _simulated(root: Path, man: dict, wrapper: str | None, tmp: Path, view: View,
                tops: dict[str, tuple[str, dict]]) -> dict[str, tuple[str, str]]:
     """What source_check finds for each side."""
     sides = []
@@ -952,7 +1053,7 @@ def _simulated(root: Path, man: dict, wrapper: str | None, tmp: Path, synthesis:
         extra = resolve_sources(root, [wrapper]) if wrapper and side == "golden" else []
         sides.append(source_check.Side(
             spec["language"].lower(), top, resolve_sources(root, spec["sources"]) + extra,
-            languages.side_std(spec), resolve_include_dirs(root, spec), params, synthesis))
+            languages.side_std(spec), resolve_include_dirs(root, spec), params, view.synthesis, view.yosys))
     with ThreadPoolExecutor(2) as pool:
         return dict(zip(tops, pool.map(
             lambda side, tag: source_check.check(root, side, tmp, tag), sides, ("gold", "gate")),
@@ -987,9 +1088,9 @@ def _unknowns(root: Path, side: dict, top: str, tmp: Path, tag: str) -> _Unknown
 
 def _equivalence(root: Path, gold: list[str], gate: list[str], gold_top: str, gate_top: str,
                  tmp: Path, induct_depth: int, bounded_depth: int, clock_model: str,
-                 gold_ren: list, gate_ren: list, gold_is: _Unknowns, gate_is: _Unknowns,
-                 casex: bool = False) -> tuple[str, str]:
-    """`casex`: a side uses it."""
+                 gold_ren: list, gate_ren: list, gold_own: list, gate_own: list,
+                 gold_is: _Unknowns, gate_is: _Unknowns, casex: bool = False) -> tuple[str, str]:
+    """`gold_own`, `gate_own`: more renames, for equiv_make only. `casex`: a side uses it."""
     gold_x, gate_x = gold_is.x, gate_is.x
     cells = _write_cells(tmp)
 
@@ -1128,7 +1229,7 @@ def _equivalence(root: Path, gold: list[str], gate: list[str], gold_top: str, ga
     base_miter = tmp / "l2_basemiter.il"
     base_miter.unlink(missing_ok=True)
     script = _yosys_equiv_script(gold, gate, gold_top, gate_top, induct_depth, clock_model,
-                                 gold_ren, gate_ren, logs, base_miter)
+                                 gold_ren + gold_own, gate_ren + gate_own, logs, base_miter)
     # Decide on OUTPUT, not exit code: some yosys builds (yowasp) do not
     # propagate a non-zero exit on assert failure.
     log, got = _run_logged(root, script, logs)
@@ -1190,33 +1291,49 @@ def _any_source(root: Path, man: dict, wrapper: str | None, has) -> bool:
 
 def _prove_views(root: Path, man: dict, gold_top: str, gate_top: str, gparams: dict,
                  cparams: dict, tmp: Path, wrapper: str | None, *depths) -> tuple[str, str, dict[str, str]]:
-    """Prove the design as synthesis reads it and, if its sources ask for
-    SYNTHESIS, also as simulation does. The worse verdict counts."""
-    views = [True]
-    if _any_source(root, man, wrapper, languages.asks_for_synthesis):
-        views.append(False)
+    """Prove the design as Yosys reads it and, if its sources ask for YOSYS or SYNTHESIS, also
+    as other synthesis tools and as simulation do. The worst verdict counts."""
+    asked = [name for name, asks in (("SYNTHESIS", languages.asks_for_synthesis), ("YOSYS", languages.asks_for_yosys))
+             if _any_source(root, man, wrapper, asks)]
+    views = [View()]
+    if "YOSYS" in asked:
+        views.append(View(yosys=False))
+    if "SYNTHESIS" in asked:
+        views.append(View(synthesis=False, yosys="YOSYS" not in asked))
     found = []
-    for synthesis in views:
+    for view in views:
         # A folder of its own: nothing the other run left may be read.
         work = Path(tempfile.mkdtemp(prefix="view_", dir=tmp))
-        try:
-            status, detail, unchecked = _prove_yosys(root, man, gold_top, gate_top, gparams, cparams, work,
-                                                     wrapper, *depths, synthesis=synthesis)
-        except ToolMissing as exc:
-            status, detail, unchecked = SKIP, str(exc), {}
-        except (RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
-            status, detail, unchecked = FAIL, f"{COULD_NOT_RUN}{exc}", {}
+        status, detail, unchecked = _or_why_not(lambda view=view, work=work: _prove_yosys(
+            root, man, gold_top, gate_top, gparams, cparams, work, wrapper, *depths, view=view))
         if len(views) > 1:
-            detail = f"with{'' if synthesis else 'out'} SYNTHESIS defined: {detail}"
+            detail = (COULD_NOT_RUN if detail.startswith(COULD_NOT_RUN) else "") \
+                + f"{view.text(asked)}: {detail.removeprefix(COULD_NOT_RUN)}"
         found.append((status, detail, unchecked))
-    status, detail, unchecked = min(found, key=lambda f: (FAIL, SKIP, BOUNDED, PASS).index(f[0]))
+    # A difference comes before a run that could not tell.
+    status, detail, unchecked = min(found, key=lambda f: (
+        (FAIL, SKIP, BOUNDED, PASS).index(f[0]), f[1].startswith(COULD_NOT_RUN)))
     if status in (PASS, BOUNDED):       # then the netlists of each view count
         unchecked = {}
-        for synthesis, (_, _, sides) in zip(views, found, strict=True):
-            where = f"with{'' if synthesis else 'out'} SYNTHESIS defined, " if len(views) > 1 else ""
+        for view, (_, _, sides) in zip(views, found, strict=True):
+            where = f"{view.text(asked)}, " if len(views) > 1 else ""
             for side, why in sides.items():
                 unchecked.setdefault(side, where + why)
     return status, detail, unchecked
+
+
+def _or_why_not(run: Callable[[], tuple[str, str, dict[str, str]]]) -> tuple[str, str, dict[str, str]]:
+    """What this proof says. One that cannot run must not hide what the others found."""
+    try:
+        return run()
+    except ToolMissing as exc:
+        return SKIP, str(exc), {}
+    except RecursionError:
+        return SKIP, "the design is nested too deeply for this tool", {}
+    except Exception as exc:  # noqa: BLE001 - whatever stops it is an error, not a pass
+        said = str(exc) if isinstance(exc, (RuntimeError, ValueError, subprocess.CalledProcessError)) \
+            else f"{type(exc).__name__}: {exc}"
+        return FAIL, f"{COULD_NOT_RUN}{said}", {}
 
 
 def _yosys_has_unescape(root: Path) -> bool:
@@ -1271,7 +1388,12 @@ def prove(manifest_path: str) -> LayerResult:
             wrapper = mod.get("wrapper")
             # Symmetric param_sets (same on both sides) or per-side configs
             # (e.g. VHDL generic `reset_time` vs Verilog param `RESET_TIME`).
-            for gparams, cparams in formal_configs(mod, man):
+            try:
+                configs = formal_configs(mod, man)
+            except (ValueError, TypeError, AttributeError) as exc:
+                res.add(name, FAIL, f"{COULD_NOT_RUN}{exc}")
+                continue
+            for gparams, cparams in configs:
                 merged = {**gparams, **cparams}
                 tag = name + ("[" + ",".join(f"{k}={v}" for k, v in merged.items()) + "]"
                               if merged else "")
@@ -1282,16 +1404,9 @@ def prove(manifest_path: str) -> LayerResult:
                     status, detail = SKIP, ("engine eqy is disabled until verified "
                                             "(BUG-046); use engine: yosys")
                 else:
-                    # Per proof: one that cannot run must not hide what the
-                    # others found.
-                    try:
-                        status, detail, unchecked = _prove_views(
-                            root, man, gold_top, gate_top, gparams, cparams, tmp, wrapper,
-                            induct_depth, bounded_depth, clock_model)
-                    except ToolMissing as exc:
-                        status, detail = SKIP, str(exc)
-                    except (RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
-                        status, detail = FAIL, f"{COULD_NOT_RUN}{exc}"
+                    status, detail, unchecked = _or_why_not(lambda: _prove_views(
+                        root, man, gold_top, gate_top, gparams, cparams, tmp, wrapper,
+                        induct_depth, bounded_depth, clock_model))
                 if clock_model == "global":
                     detail += " [clock model: global - clock-domain/edge NOT checked]"
                 for side, why in unchecked.items():

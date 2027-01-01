@@ -12,10 +12,13 @@ A difference voids the verdict, whatever it is. No difference proves nothing:
 this is a sample, and it never turns anything into a PASS. A source that no
 simulator here can run is reported as not checked.
 
-Icarus runs Verilog and SystemVerilog, and Verilator what Icarus cannot compile.
-Verilator can only confirm: it departs from the language in places (a write to a
-bit that is out of range goes to another one, `unique if` may take a wrong branch or none), so
-a source that it shows to differ is not checked either.
+Icarus runs Verilog and SystemVerilog, and Verilator the SystemVerilog that Icarus
+cannot compile. Verilator can only confirm: it departs from the language in places (a
+write to a bit that is out of range goes to another one, `unique if` may take a wrong
+branch or none), so a source that it shows to differ is not checked either. And it
+confirms no Verilog: it runs an `always @*` that reads a signal before it sets it, or one
+that a function reads out of sight, as Yosys builds it and not as it simulates. Of
+SystemVerilog the proof refuses such code (sv_ast, sv_feedback).
 
 The inputs that decide a clock, a reset or a latch change one at a time, since
 which of two comes first is not part of a design. After a first part in which
@@ -589,10 +592,10 @@ def _icarus(files: list[str], options: list[str], old_keywords: bool, bench: Cal
 
 
 # What Verilator defines and Icarus does not. A source may ask for it.
-_VERILATOR_DEFINES = ("VERILATOR", "verilator", "verilator3", "SYSTEMVERILOG")
+_VERILATOR_DEFINES = ("VERILATOR", "VERILATOR_TIMING", "verilator", "verilator3", "SYSTEMVERILOG")
 
 
-def _verilator(files: list[str], defines: list[str], include_dirs: list[str], old_keywords: bool,
+def _verilator(files: list[str], defines: list[str], include_dirs: list[str],
                bench: Callable[[str], str], todo: Plan, root: Path) -> list[str]:
     """The samples of the source. Verilator has no x: it runs with other values in place of
     each, and a bit that changes with them is one."""
@@ -603,17 +606,17 @@ def _verilator(files: list[str], defines: list[str], include_dirs: list[str], ol
             (tmp / file).write_text(text, encoding="utf-8", newline="\n")
         build = tmp / "build"
         said = _run([tool("verilator"), "--binary", "--timing", "--sched-zero-delay", "-j", "1",
-                     "-Wno-lint", "-Wno-style", "-Wno-fatal", "--no-assert", "--timescale", "1ns/1ps",
+                     "-Wno-lint", "-Wno-style", "-Wno-fatal", "-Wno-ENUMVALUE", "--no-assert", "--timescale", "1ns/1ps",
                      "--x-assign", "unique", "--x-initial", "unique",
                      "-MAKEFLAGS", "OPT_FAST=-O0 OPT_SLOW=-O0 OPT_GLOBAL=-O0",
-                     *(["--default-language", "1364-2005"] if old_keywords else []),
                      *defines, "--relative-includes", *(f"-I{Path(d).as_posix()}" for d in include_dirs),
                      "--top-module", _BENCH, "--prefix", "simulated", "--Mdir", build.as_posix(),
                      (tmp / "before.v").as_posix(), *files, (tmp / "bench.v").as_posix()],
                     root, "building the source with Verilator", seconds=BUILD_TIMEOUT)
         program = next((p for p in (build / "simulated", build / "simulated.exe") if p.is_file()), None)
         if not program:
-            raise NotChecked(f"Verilator cannot build it: {_first_error(said)}")
+            old = " (this Verilator is too old)" if "Invalid option: --sched-zero-delay" in said else ""
+            raise NotChecked(f"Verilator cannot build it: {_first_error(said)}{old}")
         runs = []
         for values, seed in ((0, 1), (1, 1), (2, 1), (2, 2)):       # each x is 0, 1, or random
             out = _run([program, f"+verilator+rand+reset+{values}", f"+verilator+seed+{seed}"], root,
@@ -676,6 +679,7 @@ class Side:
     include_dirs: list[str]
     params: dict
     synthesis: bool = True
+    yosys: bool = True
 
 
 def check(root: Path, side: Side, tmp: Path, tag: str) -> tuple[str, str]:
@@ -725,23 +729,30 @@ def _compare(root: Path, side: Side, tmp: Path, tag: str) -> str:
                          lambda table: _vhdl_bench(todo, side.top, side.params, types, table),
                          todo, root, "the source")
     else:
-        # The same names as Yosys defines. Only SystemVerilog gives a variable its
+        # The same names as in the proof. Only SystemVerilog gives a variable its
         # start value without an edge at time 0, which the proof does not have either.
-        defines = ["-DYOSYS=1", *(["-DSYNTHESIS=1"] if side.synthesis else [])]
+        defines = [*(["-DYOSYS=1"] if side.yosys else []), *(["-DSYNTHESIS=1"] if side.synthesis else [])]
         files, old = languages.icarus_sources(side.sources), side.language == "verilog"
 
         def source() -> list[str]:
             try:
-                return _icarus(files, ["-g2012", *defines, *languages.icarus_include_args(side.include_dirs)],
+                # An assertion that fails may stop it. One that does more is refused (sv_ast).
+                return _icarus(files, ["-g2012", *([] if old else ["-gno-assertions"]), *defines,
+                                       *languages.icarus_include_args(side.include_dirs)],
                                old, lambda table: _verilog_bench(todo, side.top, side.params, table),
                                todo, root, "the source")
             except NotCompiled as exc:
+                if old:
+                    raise       # Verilator would run it as Yosys builds it
                 if not have("verilator"):
                     raise NotChecked(f"{exc} (Verilator, which reads more, is not installed)") from exc
+                places = languages.verilator_include_dirs(root, side.sources, side.include_dirs)
+                if places is None:
+                    raise NotChecked(f"{exc}; Verilator would read another header of the same name") from exc
                 unread.append(str(exc))
                 try:
                     # Its time is a count of the smallest unit in any file, in 64 bits.
-                    return _verilator(files, defines, side.include_dirs, old,
+                    return _verilator(files, defines, places,
                                       lambda table: _verilog_bench(todo, side.top, side.params, table, "1us"),
                                       todo, root)
                 except NotChecked as other:

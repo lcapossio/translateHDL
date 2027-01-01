@@ -802,6 +802,7 @@ def _fake_yosys(monkeypatch, tmp_path, runs, may_be_x=False, bounded_depth=0):
     monkeypatch.setattr(formal_equiv, "_list_names",
                         lambda *a, **k: ([], {"a": "i", "y": "o"}))
     monkeypatch.setattr(formal_equiv, "_run_logged", run_logged)
+    monkeypatch.setattr(formal_equiv, "_same_source", lambda *a: False)
     monkeypatch.setattr(formal_equiv.netlist_check, "problems", lambda *a: ("", ""))
     monkeypatch.setattr(formal_equiv.netlist_check, "makes_x", lambda *a: may_be_x)
     monkeypatch.setattr(formal_equiv.netlist_check, "undriven", lambda *a: [])
@@ -1317,7 +1318,7 @@ def test_sv_state_named_error_is_not_a_tool_error(tmp_path):
                    "typedef enum logic {IDLE, ERROR} t; t s = IDLE;\n"
                    "always_ff @(posedge clk) case (s)\nIDLE: s <= ERROR;\n"
                    "ERROR: begin y <= 4'd99; s <= IDLE; end\nendcase endmodule\n")
-    man = _sv_manifest(tmp_path, fsm, fsm)
+    man = _sv_manifest(tmp_path, fsm, ("c.sv", fsm[1]))
     for layer in (iface_check.check, lint.lint, formal_equiv.prove, synth_compare.compare):
         assert _run(layer, man) == PASS, layer
 
@@ -1371,7 +1372,7 @@ def test_sv_and_verilog_agree_on_the_yosys_define(tmp_path):
 def test_sv_parameter_without_default(tmp_path):
     src = ("g.sv", "module m #(parameter int W) (input logic [W-1:0] a,\n"
                    "output logic [W-1:0] y); assign y = a; endmodule\n")
-    man = _sv_manifest(tmp_path, src, src, module={"param_sets": [{"W": 4}]})
+    man = _sv_manifest(tmp_path, src, ("c.sv", src[1]), module={"param_sets": [{"W": 4}]})
     for layer in (iface_check.check, lint.lint, formal_equiv.prove):
         assert _run(layer, man) == PASS, layer
 
