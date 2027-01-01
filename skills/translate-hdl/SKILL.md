@@ -74,7 +74,7 @@ INCOMPLETE: the netlists are proven equal, but one may not be what its source sa
 
 | Verdict | Exit | Meaning |
 | --- | --- | --- |
-| **PASS** | 0 | every executed layer agrees, and if L2 ran, each side was simulated next to its netlist. A *closed* `equiv_induct` plus its base case (checked from the initial values) is **unbounded** — holds for all time. |
+| **PASS** | 0 | every executed layer agrees, and if L2 ran, each side was simulated next to its netlist. A *closed* `equiv_induct` (or the induction that replaces it, see [`proof_discipline.md`](rules/proof_discipline.md)) plus its base case (checked from the initial values) is **unbounded** — holds for all time. |
 | **BOUNDED** | 77 | induction did not close, but no counterexample within `formal.bounded_depth` solver steps (2 steps per clock edge under the default `clk2fflogic` clock model). Strong evidence, **not a full proof**. |
 | **FAIL** | 1 | a real divergence: L2 has a counterexample (cycle + input vectors), or the ports, a trace or a waveform differ. If only L4 fails, the size differs, which says nothing about behaviour. |
 | **ERROR** | 1 | a layer could not run (a crash, a wrong manifest, a bench that stops with an error). Says nothing about equivalence. |
