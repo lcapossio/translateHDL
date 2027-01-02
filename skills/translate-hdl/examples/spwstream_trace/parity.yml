@@ -6,7 +6,8 @@
 #
 # Run (needs ghdl + iverilog; add yosys for nothing here - formal is disabled
 # because the record-port modules need an interface wrapper, see notes):
-#   python ../../scripts/parity.py parity.yml
+#   python ../../scripts/parity.py parity.yml --strict --expect simulated
+# Without a proof the verdict is SIMULATED at best, which is exit 77 on its own.
 #
 # The benches are listed for the simulation only: lint reads the design itself.
 version: 1

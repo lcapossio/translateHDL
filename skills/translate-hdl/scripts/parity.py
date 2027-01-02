@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2026 Leonardo Capossio - bard0 design
+# Copyright (C) 2026-2027 Leonardo Capossio - bard0 design
 # Author: Leonardo Capossio - bard0 design - hello@bard0.com
 """Parity ladder orchestrator.
 
@@ -9,11 +9,13 @@ Runs every layer against a manifest and prints a single verdict table.
     python scripts/parity.py <manifest.yml> [--only L0,L2] [--strict]
 
 Exit codes:
-    0  every executed layer PASSed and nothing equivalence-relevant was skipped, nor
-       did L2 leave a netlist that was not simulated next to its source
+    0  L2 proved the listed modules, every other executed layer PASSed, nothing
+       equivalence-relevant was skipped, and L2 left no netlist that was not
+       simulated next to its source
     1  at least one layer FAILed (a real divergence)
     77 no FAILs, but a tool was missing or could not run, or L2 proved something about
-       a netlist that was not checked, so the proof is incomplete (SKIP)
+       a netlist that was not checked, so the proof is incomplete (SKIP), or the
+       simulations agree and L2 proved nothing (SIMULATED)
 
 ``--strict`` turns any of these into a failure (use in CI where all tools must be
 present, so a missing tool can never silently weaken the guarantee).
@@ -110,7 +112,7 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--strict", action="store_true",
                         help="fail on anything less than a full proof")
     parser.add_argument("--expect", type=str.lower, action=_Once,
-                        choices=("pass", "fail", "bounded", "incomplete"),
+                        choices=("pass", "fail", "bounded", "incomplete", "simulated"),
                         help="fail unless this is the verdict")
     args = parser.parse_args()
     # Each layer would FAIL on it, and `--expect fail` be content.
@@ -164,13 +166,14 @@ def main() -> int:
     any_bounded = any(r.rollup() == BOUNDED for _, r in equiv)
     any_skip = any(r.rollup() == SKIP for _, r in equiv)
     # N_A carries no evidence: a run of nothing but N_A layers is not a pass.
-    any_evidence = any(r.rollup() in (PASS, BOUNDED) for tag, r in equiv if tag in BEHAVIOUR_TAGS)
+    any_evidence = any(r.items and r.rollup() in (PASS, BOUNDED) for tag, r in equiv if tag in BEHAVIOUR_TAGS)
     for tag, r in results:
         print(f"  {tag:<4} {r.rollup():<7} {r.layer}")
 
     formal = next((r for t, r in results if t == "L2"), None)
     gap = formal.gap() if formal is not None else ""
-    if formal is not None and formal.rollup() == PASS and any(s == PASS for _, s, _ in formal.items):
+    proven = formal is not None and formal.rollup() == PASS and any(s == PASS for _, s, _ in formal.items)
+    if proven:
         print("\n  Layer 2 formally proved the listed modules equivalent." if not gap else
               "\n  Layer 2 formally proved the netlists of the listed modules equivalent.")
     if gap:
@@ -208,13 +211,12 @@ def main() -> int:
     elif not any_evidence:
         verdict, msg = "incomplete", ("no layer that compares behaviour (L2, L3a, L3b) ran. "
                                       "Not a proof.")
-    elif formal is None or formal.rollup() == N_A:
+    elif not proven:
         # Every executed layer agrees, but the layer that produces the PROOF
-        # never ran. Simulation agreement is evidence, not equivalence - saying
-        # "proven equivalent" here would be the claim this project exists to
-        # avoid making.
-        verdict, msg = "pass", ("all executed layers agree, but NO formal proof ran "
-                                "(L2 not run) - simulation evidence only.")
+        # never ran. Simulation agreement is evidence, not equivalence - a
+        # PASS here would be the claim this project exists to avoid making.
+        verdict, msg = "simulated", ("all executed layers agree, but NO formal proof ran "
+                                     "(L2 not run) - simulation evidence only.")
     else:
         verdict, msg = "pass", "all executed parity layers agree; proven modules are equivalent."
 
@@ -244,11 +246,11 @@ def main() -> int:
     if strict and props is not None and props.rollup() in (SKIP, BOUNDED):
         print(f"RESULT: FAIL (--strict) - L2b {props.rollup()}: {props.detail}")
         return EXIT[FAIL]
-    # Nor does it take a pass from a `formal` section that proves nothing
-    # (switched off, or without a module), whatever is expected.
-    if strict and verdict == "pass" and formal is not None and formal.rollup() == N_A \
-            and "formal" in load_manifest(manifest_path):
-        print("RESULT: FAIL (--strict) - not a full proof: the `formal` section proves nothing.")
+    # Nor any other layer that SKIPped: `--expect incomplete`, or bounded, would
+    # be content with a simulation that never ran. A divergence stays one.
+    skipped = [tag for tag, r in equiv if any(s == SKIP for _, s, _ in r.items) or r.rollup() == SKIP]
+    if strict and skipped and verdict not in ("fail", "error"):
+        print(f"RESULT: FAIL (--strict) - {', '.join(skipped)} skipped something (see the layer detail).")
         return EXIT[FAIL]
 
     # Nor a proof about a netlist that was not checked. Before --expect, for the same reason;
@@ -265,12 +267,12 @@ def main() -> int:
         print(f"EXPECT {expect.upper()}: {'OK' if ok else 'MISMATCH (got ' + verdict.upper() + ')'}")
         return EXIT[PASS] if ok else EXIT[FAIL]
 
-    # --strict turns BOUNDED / INCOMPLETE into failures.
-    if strict and verdict in ("bounded", "incomplete"):
+    # --strict turns BOUNDED / INCOMPLETE / SIMULATED into failures.
+    if strict and verdict in ("bounded", "incomplete", "simulated"):
         print("RESULT: FAIL (--strict) - not a full proof.")
         return EXIT[FAIL]
     return {"fail": EXIT[FAIL], "error": EXIT[FAIL], "bounded": EXIT[BOUNDED],
-            "incomplete": EXIT[SKIP], "pass": EXIT[PASS]}[verdict]
+            "incomplete": EXIT[SKIP], "simulated": EXIT[SKIP], "pass": EXIT[PASS]}[verdict]
 
 
 if __name__ == "__main__":

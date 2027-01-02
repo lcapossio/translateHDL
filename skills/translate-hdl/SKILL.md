@@ -75,17 +75,19 @@ source says. Quote that.
 
 | Verdict | Exit | Meaning |
 | --- | --- | --- |
-| **PASS** | 0 | every executed layer agrees, and if L2 ran, each side was simulated next to its netlist. A *closed* `equiv_induct` (or the induction that replaces it, see [`proof_discipline.md`](rules/proof_discipline.md)) plus its base case (checked from the initial values) is **unbounded** — holds for all time. |
+| **PASS** | 0 | L2 proved the listed modules, each side was simulated next to its netlist, and every other executed layer agrees. A *closed* `equiv_induct` (or the induction that replaces it, see [`proof_discipline.md`](rules/proof_discipline.md)) plus its base case (checked from the initial values) is **unbounded** — holds for all time. |
 | **BOUNDED** | 77 | induction did not close, but no counterexample within `formal.bounded_depth` solver steps (2 steps per clock edge under the default `clk2fflogic` clock model). Strong evidence, **not a full proof**. |
+| **SIMULATED** | 77 | the simulations (L3a, L3b) agree, and L2 did not run or proves nothing. Evidence for the stimulus that ran, **not a proof**. |
 | **FAIL** | 1 | a real divergence: L2 has a counterexample (cycle + input vectors), or the ports, a trace or a waveform differ. If only L4 fails, the size differs, which says nothing about behaviour. |
 | **ERROR** | 1 | a layer could not run (a crash, a wrong manifest, a bench that stops with an error). Says nothing about equivalence. |
 | **INCOMPLETE** | 77 | a layer SKIPped (a missing tool, a design it cannot judge, a proof that did not close without `formal.bounded_depth`), or no layer that compares behaviour (L2, L3a, L3b) ran, or L2 proved a netlist that no simulator confirmed. Never a false PASS. |
 | **N/A** | — | an *optional* layer had nothing configured. Carries no evidence, so it can never produce a PASS on its own. |
 
-`--strict` turns BOUNDED and INCOMPLETE into FAIL, and so does a `formal` section that proves
-nothing (use in CI). It also fails on a netlist that was not confirmed, unless the verdict is
+`--strict` turns BOUNDED, INCOMPLETE and SIMULATED into FAIL (use in CI). It also fails on a
+netlist that was not confirmed and on a layer that SKIPped, unless the verdict is
 FAIL or ERROR, whatever `--expect` says. `--expect
-pass|fail|bounded|incomplete` asserts a specific verdict; `--only L0,L2` runs a
+pass|fail|bounded|incomplete|simulated` asserts a specific verdict: `--strict --expect simulated` is
+for a design that is only simulated; `--only L0,L2` runs a
 subset. An unknown or repeated option, an unknown layer or a manifest that cannot
 be read is an error (exit 2). A manifest key that no layer reads or that is given twice,
 and `params` of a side that no proven configuration has, are errors too. So are two sides

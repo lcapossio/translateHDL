@@ -333,10 +333,10 @@ When a proof is too expensive, reduce it honestly rather than hiding it:
 | Run a subset of layers | `parity.py m.yml --only L0,L1,L3a` | per layer |
 | Check contracts only | `parity.py m.yml --only L2b --expect incomplete --strict` | **INCOMPLETE** |
 | Defer the cost | sim layers locally, formal in CI with `--strict` | full proof in CI |
-| Skip the proof entirely | `formal: {enabled: false}` | **N/A** |
+| Skip the proof entirely | `formal: {enabled: false}` | **N/A**; the RESULT is SIMULATED |
 
 A disabled or unconfigured layer reports **N/A**, never PASS, and a run with no
-formal proof says so in the verdict: *"NO formal proof ran — simulation
+formal proof is **SIMULATED** at best, never PASS: *"NO formal proof ran - simulation
 evidence only."* That is the honest outcome of skipping it. Simulation
 agreement is evidence; it is not equivalence.
 

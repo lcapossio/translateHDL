@@ -95,4 +95,4 @@ jobs:
         run: python scripts/parity.py examples/spwlink/parity.yml --expect bounded
 
       - name: Simulate real spacewire_light streamtest (trace and waveform)
-        run: python scripts/parity.py examples/spwstream_trace/parity.yml --strict
+        run: python scripts/parity.py examples/spwstream_trace/parity.yml --strict --expect simulated

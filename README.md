@@ -109,8 +109,8 @@ python scripts/parity.py path/to/parity.yml --strict
 ```
 
 Verdict exit codes: `0` PASS · `1` FAIL (divergence) or ERROR (could not run) · `77` BOUNDED
-(bounded-equivalent, not fully proven) or INCOMPLETE (a layer SKIPped, or a proven netlist
-was not checked against its source).
+(bounded-equivalent, not fully proven), INCOMPLETE (a layer SKIPped, or a proven netlist
+was not checked against its source) or SIMULATED (the simulations agree, no proof ran).
 
 ## The parity ladder
 
@@ -136,7 +136,7 @@ makes L2 catch registers placed on the wrong clock or edge)
 [skills/translate-hdl/examples/spwlink](skills/translate-hdl/examples/spwlink/parity.yml)). The other layers are the safety
 net and the only evidence for code formal can't reach (testbenches,
 non-synthesizable constructs). Missing tools yield SKIP, never a false PASS;
-`--strict` makes BOUNDED and INCOMPLETE failures (use it in CI). A layer that could not run
+`--strict` makes BOUNDED, INCOMPLETE and SIMULATED failures (use it in CI). A layer that could not run
 gives `RESULT: ERROR`, which says nothing about equivalence.
 
 **L2b (optional)** answers a different question from the rest of the ladder.
@@ -246,7 +246,7 @@ Real-module results (see [skills/translate-hdl/examples/](skills/translate-hdl/e
   42/49 cells, a 40-cycle bounded miter finds no counterexample → **BOUNDED**
   ([examples/spwlink](skills/translate-hdl/examples/spwlink/parity.yml)).
 - **`spwstream_trace`** — simulation only: identical trace (8 marker lines) and VCD waveforms
-  (17 signals), no formal proof
+  (17 signals), no formal proof → **SIMULATED**
   ([examples/spwstream_trace](skills/translate-hdl/examples/spwstream_trace/parity.yml)).
 
 ## Extending to other languages

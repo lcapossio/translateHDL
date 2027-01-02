@@ -88,5 +88,6 @@ option — it never uses testbenches.
 ## spwstream_trace — simulation parity
 [spwstream_trace/parity.yml](spwstream_trace/parity.yml). Reproduces
 spacewire_light's deterministic trace + normalized-VCD waveform parity through
-the generic harness (needs GHDL + Icarus). It is simulation, not a proof. Formal SEC for the record-port stream
+the generic harness (needs GHDL + Icarus). It is simulation, not a proof: the verdict is
+**SIMULATED**, and CI runs it with `--strict --expect simulated`. Formal SEC for the record-port stream
 core would follow the same wrapper recipe as spwlink.
