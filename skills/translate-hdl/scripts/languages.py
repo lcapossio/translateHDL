@@ -231,8 +231,21 @@ def _check_strings(root: Path, cmds: list[str], top: str, params: dict | None) -
     defaults = found.get(top, {}).get("parameter_default_values", {})
     for key, val in strings.items():
         # Yosys names one that is not there, and ends a text of such digits in a space.
-        if re.fullmatch("[01xz]+", str(defaults.get(key, ""))):
+        default = str(defaults.get(key, ""))
+        if re.fullmatch("[01xz]+", default) and (_NUMBER.fullmatch(val) or not _is_padded_text(default)):
             raise ValueError(not_a_string(key, val))
+
+
+_NUMBER = re.compile(r"[-+]?\s*(?:0[xX][\da-fA-F_]+|[\d_]+(?:\.\d+)?(?:[eE][-+]?\d+)?|[\d_]*'[sS]?[bodhBODH][\da-fA-FxXzZ?_]+)")
+
+
+def _is_padded_text(bits: str) -> bool:
+    """Whether these bits are a text with zeros before it, as in `parameter [95:0] P = "7SERIES"`,
+    of which Yosys keeps only the bits. One letter is not enough: 65 is an `A` too."""
+    bits = bits.lstrip("0")
+    bits = bits.zfill(-(-len(bits) // 8) * 8)
+    return len(bits) >= 16 and set(bits) <= {"0", "1"} and all(
+        32 <= int(bits[i:i + 8], 2) < 127 for i in range(0, len(bits), 8))
 
 
 def not_a_string(key: str, val: str) -> str:
@@ -580,6 +593,11 @@ def _files_read(root: Path, sources: list[str], include_dirs: list[str] | None
             includes.append((name, [p / name for p in places if (p / name).is_file()] if name else []))
             todo += includes[-1][1]
         yield path, text, includes
+
+
+def included_files(root: Path, source: str, include_dirs: list[str] | None) -> set[Path]:
+    """The files that this Verilog source reads, itself among them."""
+    return {path.resolve() for path, _, _ in _files_read(root, [source], include_dirs)}
 
 
 def _mentions(what: re.Pattern, root: Path, sources: list[str],

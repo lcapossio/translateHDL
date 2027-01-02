@@ -151,3 +151,29 @@ def test_other_parameters_are_named(tmp_path, monkeypatch, capsys):
     assert res.status == PASS and "parameters" not in str(res.items), res.items
     _, out = _run(monkeypatch, capsys, _write(tmp_path, files, "g.vhd", "other.v"), "--only", "L0")
     assert "FAIL" not in out and "NOTE: only the golden has G; only the candidate has EXTRA; the default of N is 8" in out, out
+
+
+PADDED = ("module m #(parameter %s DEVICE = \"7SERIES\")(input [7:0] a, output [7:0] y);\n"
+          "generate if (DEVICE == \"ULTRASCALE\") assign y = %s; else assign y = a; endgenerate endmodule\n")
+
+
+@needs_yosys
+@pytest.mark.parametrize("size", ("", "[95:0]", "[8*16:1]"))
+def test_text_in_a_larger_parameter_is_text(tmp_path, size):
+    """Yosys pads such a default, and keeps no mark that it was a text."""
+    files = {"g.v": PADDED % (size, "a + 1"), "same.v": PADDED % (size, "1 + a"), "other.v": PADDED % (size, "a + 2")}
+    for value, other in (("ULTRASCALE", FAIL), ("7SERIES", PASS)):
+        module = {"param_sets": [{"DEVICE": value}]}
+        _is(tmp_path, files, "g.v", "same.v", PASS, module=module)
+        _is(tmp_path, files, "g.v", "other.v", other, module=module)
+
+
+def test_what_is_a_number_and_what_a_text():
+    bits = {text: "".join(f"{ord(c):08b}" for c in text).zfill(96) for text in ("7SERIES", "FAST", "A")}
+    assert languages._is_padded_text(bits["7SERIES"]) and languages._is_padded_text(bits["FAST"])
+    assert not languages._is_padded_text(bits["A"]) and not languages._is_padded_text("0" * 96)
+    assert not languages._is_padded_text(f"{8:032b}") and not languages._is_padded_text("x" * 32)
+    for text in ("08", "1e1", "8'hFF", "'b01", "0x1F", "-3", "1_000", "1.5"):
+        assert languages._NUMBER.fullmatch(text), text
+    for text in ("7SERIES", "FAST", "a.hex", "1a", "x"):
+        assert not languages._NUMBER.fullmatch(text), text

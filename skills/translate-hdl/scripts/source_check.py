@@ -74,6 +74,7 @@ module \$pmux (A, B, S, Y);
   translatehdl_pmux #(.WIDTH(WIDTH), .S_WIDTH(S_WIDTH)) p (.A(A), .B(B), .S(S), .Y(Y));
 endmodule
 """
+_X_SELECT = "      if ((^s) === 1'bx) pick = {WIDTH{1'bx}};\n"
 _FF = f"""
 module translatehdl_ff #(parameter WIDTH = 1, parameter [WIDTH-1:0] INIT = 0)
   (input [WIDTH-1:0] D, output reg [WIDTH-1:0] Q);
@@ -87,8 +88,7 @@ module translatehdl_pmux #(parameter WIDTH = 1, parameter S_WIDTH = 1)
     begin
       pick = a;
       for (i = 0; i < S_WIDTH; i = i + 1) if (s[i]) pick = b[i*WIDTH +: WIDTH];
-      if ((^s) === 1'bx) pick = {{WIDTH{{1'bx}}}};
-    end
+{_X_SELECT}    end
   endfunction
   assign Y = pick(A, B, S);
 endmodule
@@ -97,6 +97,14 @@ endmodule
 
 class NotChecked(Exception):
     """Why a source could not be simulated next to its netlist."""
+
+
+class NeverKnown(NotChecked):
+    """These output bits were x on one side or the other at each step."""
+
+    def __init__(self, why: str, bits: set[int]):
+        super().__init__(why)
+        self.bits = bits
 
 
 class NotCompiled(NotChecked):
@@ -834,12 +842,24 @@ def _compare(root: Path, side: Side, tmp: Path, tag: str) -> str:
                 except NotChecked as other:
                     raise NotChecked(f"{exc}; {other}") from exc
 
-    def netlist() -> list[str]:
-        return _icarus([file.as_posix()], ["-g2012"], False,
+    def netlist(of: Path = file) -> list[str]:
+        return _icarus([of.as_posix()], ["-g2012"], False,
                        lambda table: _verilog_bench(todo, side.top, None, table), todo, root, "the netlist")
 
     first, second = _both(source, netlist)
-    found = _difference(todo, first, second)
+    try:
+        found = _difference(todo, first, second)
+    except NeverKnown as exc:
+        # A `case` leaves an unknown state by its `default`, and the source is known from there on.
+        # Let the netlist do so too, for these bits. It proves no difference: see _FF_MAP.
+        if not any(a[i] != "x" for a in first[todo.skipped:] for i in exc.bits):
+            raise
+        chosen = file.with_name(f"{tag}_chosen.v")
+        chosen.write_text(text + _FF.replace(_X_SELECT, ""), encoding="utf-8", errors="surrogateescape", newline="\n")
+        if left := exc.bits - _agreed(todo, first, netlist(chosen), exc.bits):
+            raise NeverKnown(str(exc).replace(_named_bits(todo.outputs, exc.bits), _named_bits(todo.outputs, left)),
+                             left) from exc
+        found = ""
     if found and not vhdl and (start := _start_values(mod)):
         # `initial q = 0;` is an edge of q at time 0, and so is what follows from it. With
         # `reg q = 0;` an `always @*` that reads only q does not run yet. The proof has neither,
@@ -892,9 +912,16 @@ def _difference(todo: Plan, source: list[str], netlist: list[str]) -> str:
         raise NotChecked(f"the simulation stopped after {min(len(source), len(netlist))} of "
                          f"{len(todo.steps) + 1} steps")
     if unknown:
-        raise NotChecked(f"{_named_bits(todo.outputs, unknown)} always x in simulation, so nothing could be "
-                         "compared there (a start value or a reset in the source helps)")
+        raise NeverKnown(f"{_named_bits(todo.outputs, unknown)} always x in simulation, so nothing could be "
+                         "compared there (a start value or a reset in the source helps)", unknown)
     return ""
+
+
+def _agreed(todo: Plan, source: list[str], netlist: list[str], bits: set[int]) -> set[int]:
+    """Those of these output bits that are known on both sides at some step, and never differ."""
+    steps = list(zip(source, netlist, strict=False))[todo.skipped:]
+    return {i for i in bits if any("x" not in (a[i], b[i]) for a, b in steps)
+            and all(a[i] == b[i] or "x" in (a[i], b[i]) for a, b in steps)}
 
 
 def _named_bits(ports: list[Port], bits: set[int]) -> str:

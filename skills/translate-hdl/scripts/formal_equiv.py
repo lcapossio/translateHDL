@@ -966,7 +966,7 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
             gold, gold_names = cmds, names
         else:
             gate, gate_names = cmds, names
-    if _same_source(root, man, wrapper, tmp, gate_top, gold_top, gparams, cparams, clock_model, view):
+    if _same_source(root, man, wrapper, tmp, gate_top, gold_top, gparams, cparams, clock_model, view, module):
         raise ValueError(f"'{gate_top}' of the candidate comes from the same lines of the same files as "
                          "the golden, so it would be compared with itself (set `candidate_top` to the "
                          "module of the translation)")
@@ -1047,12 +1047,12 @@ def _is_vhdl(man: dict, side: str) -> bool:
 def _hidden_by_wrapper(root: Path, man: dict, gold_top: str, gate_top: str, tmp: Path,
                        wrapper: str | None, module: str) -> str:
     """What the wrapper keeps this proof from seeing (see wrapper_check); "" if nothing."""
-    if not wrapper:
+    inner = str(man["golden"].get("top", gold_top))
+    if not wrapper and gold_top in (module, inner):
         return ""
     text = netlist_check.apart_path(tmp, "gold").read_text(encoding="utf-8", errors="replace")
-    inner = str(man["golden"]["top"])
     return wrapper_check.problem(text, gold_top, [module, inner], _map_of(man, inner, gate_top),
-                                 _is_vhdl(man, "golden") or _is_vhdl(man, "candidate"))
+                                 _is_vhdl(man, "golden") or _is_vhdl(man, "candidate"), sure=bool(wrapper))
 
 
 def _against_port_map(man: dict, gold_top: str, gate_top: str, ports: dict[str, str]) -> str:
@@ -1122,24 +1122,39 @@ def _logic(path: Path) -> Counter:
     # A name such as `$view_1/gate/m.v:8$not$1_Y` says where the file is.
     text = re.sub(r"\$[^\s$]*:[\d.|-]+(?=\$)", "$", text[max(0, text.find("\nmodule ")):])
     lines = re.sub(r"\$\d+", "$", text).splitlines()
-    return Counter(line for line in lines if not line.lstrip().startswith("attribute "))
+    # The PRIORITY of a start value in a memory counts on from one file to the next.
+    return Counter(line for line in lines if not re.match(r"\s*(?:attribute |parameter \\PRIORITY )", line))
+
+
+def _reads(root: Path, spec: dict, source: str) -> set[Path]:
+    """This source and what it includes."""
+    if str(spec["language"]).lower() == "vhdl":
+        return {(Path(root) / source).resolve()}
+    return languages.included_files(root, source, spec.get("include_dirs"))
 
 
 def _same_source(root: Path, man: dict, wrapper: str | None, tmp: Path, gate_top: str, gold_top: str,
-                 gparams: dict, cparams: dict, clock_model: str, view: View) -> bool:
+                 gparams: dict, cparams: dict, clock_model: str, view: View, module: str) -> bool:
     """Whether the candidate is the golden's own module, and no translation of it: it stands
     where the golden does, and what both sides read gives all of it. Sides that share a file may
-    still have a package, a header or an architecture of their own."""
+    still have a package, a header or an architecture of their own, if the manifest names this
+    module for the candidate. If it does not, the name of the translation is missing."""
     if not _places(root, man, wrapper, tmp, gate_top, gold_top):
         return False
     vhdl = _is_vhdl(man, "golden")
     if not wrapper_check.has_module(netlist_check.apart_path(tmp, "gold").read_text(
             encoding="utf-8", errors="replace"), gate_top, vhdl):
         return False
+    if str(man["candidate"]["top"]) != gate_top and not any(
+            m.get("name") == module and "candidate_top" in m for m in man["formal"]["modules"]):
+        return True
     one, two = man["golden"], man["candidate"]
-    theirs = {(Path(root) / s).resolve() for s in [*one["sources"], *([wrapper] if wrapper else [])]}
+    theirs = {file for s in [*one["sources"], *([wrapper] if wrapper else [])] for file in _reads(root, one, s)}
     dirs = {(Path(root) / d).resolve() for d in one.get("include_dirs") or []}
-    shared = {**two, "sources": [s for s in two["sources"] if (Path(root) / s).resolve() in theirs]}
+    # Of a file of its own, the candidate still shares what that includes.
+    shared = {**two, "sources": list(dict.fromkeys(
+        s for source in two["sources"] for s in ([source] if (Path(root) / source).resolve() in theirs else
+                                                 sorted(f.as_posix() for f in _reads(root, two, source) & theirs))))}
     if "include_dirs" in two:
         shared["include_dirs"] = [d for d in two["include_dirs"] or [] if (Path(root) / d).resolve() in dirs]
         if not shared["include_dirs"]:

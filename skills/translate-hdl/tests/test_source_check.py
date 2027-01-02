@@ -619,6 +619,23 @@ def test_output_that_is_never_known_is_named(tmp_path, start):
 
 
 @needs_all
+def test_state_that_only_the_default_sets_is_compared(tmp_path, monkeypatch):
+    """The source is known once `default` ran. The netlist is x for ever, unless its choice does so too."""
+    text = ("module m(input clk, go, done, output reg busy, output reg [1:0] st);\nalways @(posedge clk) case (st)\n"
+            "0: if (go) begin st <= 1; busy <= 1; end\n1: %s\n2: begin st <= 0; busy <= 0; end\n"
+            "default: begin st <= 0; busy <= 0; end endcase endmodule\n")
+    for same, want in (("st <= done ? 2 : 1;", PASS), ("st <= done ? 0 : 1;", FAIL)):
+        res = formal_equiv.prove(_files(tmp_path, ("g.v", text % "if (done) st <= 2;"), ("c.v", text % same)))
+        assert res.status == want and not res.unchecked, (res.items, res.unchecked)
+    # A netlist that is wrong there is not taken for checked.
+    real = source_check._icarus
+    monkeypatch.setattr(source_check, "_icarus", lambda *args: [
+        s.translate(str.maketrans("01", "10")) if args[-1] == "the netlist" else s for s in real(*args)])
+    res = formal_equiv.prove(_files(tmp_path, ("g.v", text % "if (done) st <= 2;"), ("c.v", text % "st <= done ? 2 : 1;")))
+    assert [u.side for u in res.unchecked] == ["golden", "candidate"], res.items
+
+
+@needs_all
 def test_x_as_a_selector_stays_x_in_the_netlist(tmp_path):
     """`t` has no start value, and the first choice made with it is x in the source too."""
     text = ("module m(input clk, rst, car, ped, output yel, grn); reg [1:0] st = 0; reg [2:0] t;\n"

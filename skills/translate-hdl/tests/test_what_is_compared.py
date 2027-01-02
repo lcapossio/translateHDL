@@ -692,3 +692,55 @@ def test_search_that_takes_too_long_is_stopped(tmp_path, monkeypatch):
         res = formal_equiv.prove(man)
         assert res.status == want and said in str(res.items), (tail, stop, depth, res.items)
         assert seen[0] == (300 if depth else 60), seen
+
+
+# --- the translation that the manifest does not name ---------------------------------
+RAM = ("module %s(input clk, we, input [1:0] a, input [3:0] d, output reg [3:0] q); reg [3:0] mem [0:3]; integer i;\n"
+       "initial for (i = 0; i < 4; i = i + 1) mem[i] = 0;\n"
+       "always @(posedge clk) begin if (we) mem[a] <= d; q <= %smem[a]; end endmodule\n")
+REG_K = '%smodule %s(input clk, input [3:0] d, output reg [3:0] q); always @(posedge clk) q <= %sd + `K; endmodule\n'
+K_VHDL = (USE + "use work.p.all;\nentity %s is port(a: in unsigned(3 downto 0); y: out unsigned(3 downto 0)); end;\n"
+          "architecture r of %s is begin y <= %sa + K; end;\n")
+K_IS = {"k1.v": "`define K 1\n", "k2.v": "`define K 1\n"}
+UNNAMED = {
+    "memory": ({"o.v": RAM % ("m", ""), "n.v": RAM % ("n", "~")}, ["o.v"], ["n.v", "o.v"]),
+    "golden includes it": ({"o.v": DIRECT, "all.v": '`include "o.v"\n', "n.v": DIRECT.replace("module m", "module n")},
+                           ["all.v"], ["n.v", "o.v"]),
+    "candidate includes it": ({"o.v": DIRECT, "all.v": '`include "n.v"\n`include "o.v"\n',
+                               "n.v": DIRECT.replace("module m", "module n")}, ["o.v"], ["all.v"]),
+    "own header": ({**K_IS, "o.v": REG_K % ("", "m", ""), "n.v": REG_K % ("", "n", "~")}, ["k1.v", "o.v"], ["k2.v", "n.v", "o.v"]),
+    "own package": ({"o.vhd": K_VHDL % ("m", "m", ""), "n.vhd": K_VHDL % ("n", "n", "not "),
+                     **{f"p{i}.vhd": "package p is constant K: integer := 1; end;\n" for i in (1, 2)}},
+                    ["p1.vhd", "o.vhd"], ["p2.vhd", "n.vhd", "o.vhd"]),
+}
+
+
+@needs_yosys
+@pytest.mark.parametrize("name", UNNAMED)
+def test_translation_that_is_not_named_is_missed(tmp_path, name):
+    files, golden, candidate = UNNAMED[name]
+    if ".vhd" in str(files) and not have("ghdl"):
+        pytest.skip("needs ghdl")
+    path = Path(_write(tmp_path, files, golden, candidate))
+    man = yaml.safe_load(path.read_text())
+    man["candidate"]["top"] = "n"
+    for given, itself in ({}, True), ({"candidate_top": "m"}, "own" not in name), ({"candidate_top": "n"}, False):
+        man["formal"]["modules"] = [{"name": "m", **given}]
+        path.write_text(yaml.safe_dump(man))
+        res = formal_equiv.prove(str(path))
+        assert ("compared with itself" in str(res.items)) == res.is_error() == itself, (given, res.items)
+
+
+@needs_yosys
+@pytest.mark.parametrize("key", (True, False))
+def test_wrapper_among_the_sources_is_one_too(tmp_path, key):
+    inner = "module m(input a, b, output y, err); assign y = a & ~b, err = a; endmodule\n"
+    flat = "module flat(input a, b, output y, err); wire e; m u(%s, .y(y), .err(%s)); assign err = %s; endmodule\n"
+    given = {"wrapper": "w.v", "golden_top": "flat"} if key else {"golden_top": "flat"}
+    for pins, err, makes, c_err, said in ((".a(a), .b(b)", "e", "e", "a", ""), (".a(a), .b(b)", "e", "1'b0", "1'b0", "'err'"),
+                                          (".a(b), .b(a)", "e", "e", "b", "swapped")):
+        files = {"g.v": inner, "w.v": flat % (pins, err, makes),
+                 "c.v": inner.replace("a & ~b, err = a", f"{'b & ~a' if said == 'swapped' else 'a & ~b'}, err = {c_err}")}
+        res = formal_equiv.prove(_write(tmp_path, files, ["g.v"] if key else ["g.v", "w.v"], "c.v",
+                                        module={**given, "candidate_top": "m"}))
+        assert res.is_error() == bool(said) and said in str(res.items) and (said or res.status == PASS), (said, res.items)

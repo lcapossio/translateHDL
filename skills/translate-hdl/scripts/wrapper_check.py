@@ -68,10 +68,12 @@ class _Wrapper:
         return seen
 
 
-def problem(text: str, top: str, inner: list[str], port_map: dict[str, str] | None, vhdl: bool) -> str:
+def problem(text: str, top: str, inner: list[str], port_map: dict[str, str] | None, vhdl: bool,
+            sure: bool = True) -> str:
     """Why the wrapper `top` in this netlist (not flat) hides something; "" if it does not.
     `inner`: what the golden may be called. `port_map`: golden name -> candidate name, None if
-    the manifest gives none for this module. `vhdl`: names match in any letters."""
+    the manifest gives none for this module. `vhdl`: names match in any letters. Unless `sure`,
+    `top` is a wrapper only if it has an instance of one of `inner`."""
     mods, known = _modules(text)
     if top not in mods:
         raise ValueError(f"the netlist has no module '{top}'")
@@ -88,6 +90,9 @@ def problem(text: str, top: str, inner: list[str], port_map: dict[str, str] | No
         if own:
             found = own
             break
+    else:
+        if not sure:
+            return ""
     open_, paired = [], {same(g): (g, same(c)) for g, c in (port_map or {}).items()}
     for number, kind, pins in found:
         read, mod = wrapper.read(number), mods[kind]
