@@ -184,11 +184,11 @@ simulation:                  # each side must list its own design, not that of t
       golden: {sources: [bench/mymod_tb.vhd]}
       candidate: {sources: [bench/mymod_tb.v]}
 
-# ---- Layer 4: synthesis resource sanity (not a proof) ------------------------
-# Counts the flattened `top` after `proc; flatten; memory; opt -full`. GHDL
+# ---- Layer 4: cell counts, for information (neither proof nor area) ----------
+# Counts the flattened `top` after `proc; flatten; memory; opt -full`. L4 reports
+# INFO and never decides the RESULT. Beyond tolerance_pct it only says so. GHDL
 # lowers `case` to a one-hot decode, so FSM-heavy modules can sit 20-40% above
-# the Verilog in cells with identical flops; widen tolerance_pct and say why.
-# Beyond the tolerance L4 FAILs: a difference in size, which says nothing about behaviour.
+# the Verilog in cells with identical flops. Measure area with your target's tool.
 synth:
   enabled: true
   tolerance_pct: 5.0

@@ -39,7 +39,9 @@ signedness across faithfully.
 
 ## downto vs to, and bit order
 VHDL `(N-1 downto 0)` ↔ Verilog `[N-1:0]`. A VHDL `(0 to N-1)` ascending range
-reverses bit significance — translate the indexing, don't just copy the numbers.
+reverses bit significance — translate the indexing, don't just copy the numbers. An array
+port `(0 to N-1)` has element 0 in the top bits of the vector that GHDL makes of it: see
+[vhdl_to_verilog.md](vhdl_to_verilog.md), section 2.
 
 ## Enum encoding
 VHDL enumerated state types get an encoding chosen by the synthesizer. If you

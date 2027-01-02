@@ -74,6 +74,60 @@ linki : in spw_link_in_type;   -->   input wire linki_linkstart,
                                       input wire linki_autostart, ...
 ```
 
+### Arrays of records: bit order and area
+
+A Verilog-2001 port cannot be an array: an array port becomes one vector. L2 compares it with
+the vector GHDL makes, so pack it in the same order (seen with GHDL 6.0.0):
+
+- The **leftmost element is in the top bits**, whatever its index. Of elements of `W` bits,
+  element `i` starts at bit `(R-i)*W` for `L to R`, and at `(i-R)*W` for `L downto R`. This holds
+  for each level of nesting. With two dimensions, the last index moves fastest.
+- The **first field of a record is in the bottom bits**. A SystemVerilog `struct packed` has it
+  in the top bits, so declare the fields there in reverse.
+
+With a wrapper with `std_logic_vector` ports on the VHDL side you choose the order; write it in
+the interface contract. L2 then also simulates the golden next to its netlist, which it cannot do
+with an array port (the RESULT is INCOMPLETE).
+
+**Read with one select per VHDL index, not at one computed bit offset.** All of these are
+equivalent to `bus_i(n).cfg(w)`, but not equally large:
+
+```vhdl
+type words_t is array (0 to 7) of std_logic_vector(31 downto 0);
+type rec_t is record cfg : words_t; pad : std_logic_vector(210 downto 0); end record;
+type recs_t is array (0 to 15) of rec_t;      -- 467 bits each
+```
+```verilog
+wire [3:0] nr = 4'd15 - n;                    // both arrays are `0 to N`
+wire [2:0] wr = 3'd7 - w;
+
+assign q = bus_i[nr*13'd467 + {wr, 5'd0} +: 32];   // large: a shifter over the whole vector
+
+wire [466:0] r = bus_i[nr*13'd467 +: 467];    // small: the record,
+assign q = r[{wr, 5'd0} +: 32];               // then the word
+```
+
+| Read | LUTs |
+| --- | --- |
+| the VHDL | 1,088 |
+| one computed offset | 6,496 |
+| record, then word | 1,088 |
+| a table: `wire [31:0] word [0:127]`, with `assign word[8*i+j] = bus_i[(15-i)*467 + (7-j)*32 +: 32];` in two `generate` loops, read as `word[{n, w}]` | 1,088 |
+| SystemVerilog: `struct packed {logic [210:0] pad; logic [0:7][31:0] cfg;} rec_t`, `input rec_t [0:15] bus_i`, read as `bus_i[n].cfg[w]` | 1,088 |
+
+Vivado 2025.2, `synth_design -mode out_of_context`, xc7a100tcsg324-1. That is one design and one
+tool: measure yours. L2 proves the three Verilog reads; the SystemVerilog one was only simulated.
+
+An index outside the array is an error in VHDL. In the flat vector it can read a part of another
+element without a sign of it. Keep the guards of the VHDL.
+
+**Arrays sized for the maximum** (reported in issue #3; no small example shows it yet). The VHDL
+loops over `0 to nslaves-1`; a translation that declares and indexes all 16 slots gave an APB
+bridge with 2 slaves 415 LUTs against 159 (Vivado 2024.2), and 173 with the loop over `nslaves`
+and the unused slots tied to 0. So keep the bounds of the VHDL loops. Tie off a slot only where the
+VHDL cannot read it: with overlapping address ranges it may. Prove every configuration again
+after that, and measure it.
+
 ## 3. Types and arithmetic
 
 | VHDL | Verilog-2001 |
@@ -112,5 +166,7 @@ A sync-vs-async mismatch is a real functional difference and SEC will fail.
 2. `python scripts/parity.py <manifest>.yml --strict` in an env with the full
    toolchain. Layer 2 PASS = formally equivalent. Don't declare done on
    simulation alone.
+3. Measure the area of both sides with the tool of your target. A proof says nothing about
+   it, and nor do L4's cell counts.
 
 See also [pitfalls.md](pitfalls.md) for the sharp edges.

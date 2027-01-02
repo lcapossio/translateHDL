@@ -303,8 +303,14 @@ unreachable or don't-care space. **Record it, don't hide it.**
   L2 SKIPs. Use a newer build, such as that of the OSS CAD Suite.
 - A port of another width, or a parameter in the manifest that the design does not have,
   SKIPs L2, and the RESULT is INCOMPLETE if no other layer FAILs.
-- **L4** compares the number of cells, not of wires or memories, and a cell counts as one
-  however wide it is. A FAIL there says nothing about behaviour.
+- **Area**: a proof says nothing about it. A proven translation can need several times the LUTs of
+  the original (see [vhdl_to_verilog.md](vhdl_to_verilog.md), section 2). Synthesise both sides,
+  from their own sources, with the tool of your target.
+- **L4** counts cells, not wires or memories, for information (INFO): the counts never decide a RESULT.
+  It is not area either. Nothing is mapped to a technology, a cell counts as one however wide it is, and
+  a VHDL side is counted as GHDL's netlist, which can itself be several times larger than what
+  the target's tool makes of the VHDL. A side that cannot be synthesised is still an ERROR, and a
+  missing tool a SKIP.
 - **Record-flattened interfaces** need a wrapper — see
   [interface_contract.md](interface_contract.md).
 - **`eqy` engine** is disabled: every proof SKIPs until it is verified.
@@ -320,7 +326,16 @@ Prove **leaf modules first, then upward**. `formal.modules:` is a list of
 independent proof obligations, so a design is proven module by module:
 `equiv_induct` closes easily on leaves and struggles on deep FSMs, and a
 failure at the top of a proven hierarchy is a composition problem rather than a
-hunt through the whole design. Faithful translation (same FSM encoding, widths,
+hunt through the whole design.
+
+**Proven modules are not a proven design.** A proof of a module says nothing about how its parent
+connects it: a swapped port, a wrong parameter or a tied input there is found by no proof of the
+leaves. So list the real top in `formal.modules:` too. L2 flattens it, and that proof
+covers the connections. If it does not close, say that the connections are not proven, name what else
+looked at them (L0 of the top, simulation of the whole design, `iverilog -Wall`), and do not
+call the design proven.
+
+Faithful translation (same FSM encoding, widths,
 reset kind) is what keeps each step push-button.
 
 When a proof is too expensive, reduce it honestly rather than hiding it:

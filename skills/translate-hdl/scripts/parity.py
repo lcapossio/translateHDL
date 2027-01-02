@@ -9,7 +9,8 @@ Runs every layer against a manifest and prints a single verdict table.
     python scripts/parity.py <manifest.yml> [--only L0,L2] [--strict]
 
 Exit codes:
-    0  L2 proved the listed modules, every other executed layer PASSed, nothing
+    0  L2 proved the listed modules, every other executed layer that judges
+       PASSed (L4 only counts cells: its INFO decides nothing), nothing
        equivalence-relevant was skipped, and L2 left no netlist that was not
        simulated next to its source
     1  at least one layer FAILed (a real divergence)
@@ -165,7 +166,7 @@ def main() -> int:
     any_fail = any(r.rollup() == FAIL for tag, r in equiv if tag not in errors)
     any_bounded = any(r.rollup() == BOUNDED for _, r in equiv)
     any_skip = any(r.rollup() == SKIP for _, r in equiv)
-    # N_A carries no evidence: a run of nothing but N_A layers is not a pass.
+    # N_A and INFO carry no evidence: a run of nothing but such layers is not a pass.
     any_evidence = any(r.items and r.rollup() in (PASS, BOUNDED) for tag, r in equiv if tag in BEHAVIOUR_TAGS)
     for tag, r in results:
         print(f"  {tag:<4} {r.rollup():<7} {r.layer}")
@@ -184,10 +185,7 @@ def main() -> int:
               "(a contract result about each side, NOT an equivalence result).")
 
     # Natural verdict (independent of --strict / --expect).
-    if any_fail and not any(r.rollup() == FAIL for tag, r in equiv if tag not in (*errors, "L4")):
-        verdict, msg = "fail", ("the cell counts differ by more than synth.tolerance_pct (L4). "
-                                "That is a difference in size and says nothing about behaviour.")
-    elif any_fail:
+    if any_fail:
         verdict, msg = "fail", "a divergence was found. Translation is NOT equivalent."
     elif errors:
         # Its own verdict, so that `--expect fail` is not content with it.
@@ -215,10 +213,11 @@ def main() -> int:
         # Every executed layer agrees, but the layer that produces the PROOF
         # never ran. Simulation agreement is evidence, not equivalence - a
         # PASS here would be the claim this project exists to avoid making.
-        verdict, msg = "simulated", ("all executed layers agree, but NO formal proof ran "
+        verdict, msg = "simulated", ("all executed layers that judge agree, but NO formal proof ran "
                                      "(L2 not run) - simulation evidence only.")
     else:
-        verdict, msg = "pass", "all executed parity layers agree; proven modules are equivalent."
+        verdict, msg = "pass", ("all executed layers that judge agree; "
+                                "proven modules are equivalent.")
 
     # A property failure fails the run in its OWN words; it never rewrites the
     # equivalence sentence above into "translation is NOT equivalent".
