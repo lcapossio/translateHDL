@@ -4,7 +4,8 @@
 # Run:  python /path/to/translateHDL/scripts/parity.py this_manifest.yml --strict
 #
 # Sections are optional except `golden` and `candidate`. Omit a layer's section
-# to skip that layer (e.g. no `formal:` -> Layer 2 not run).
+# to skip that layer (e.g. no `formal:` -> Layer 2 not run). A key that no layer
+# reads is an error, except `x-...` at the top, a place for YAML anchors.
 
 version: 1
 name: mydesign_parity
@@ -12,8 +13,9 @@ description: one-line summary of what is being compared
 
 # ---- the two designs ---------------------------------------------------------
 golden:                      # the original / reference implementation
-  language: vhdl             # vhdl | verilog
-  std: "08"                  # vhdl std (93/08) or verilog gen (2001); optional
+  language: vhdl             # vhdl | verilog | systemverilog
+  std: "08"                  # vhdl std (93/08), verilog gen (2001) or
+                             # systemverilog year (2012/2017/2023); optional
   top: mymod                 # entity/module name used for elaboration & SEC
   sources:
     - rtl/mymod.vhd
@@ -23,19 +25,22 @@ candidate:                   # the translation under test
   top: mymod
   sources:
     - rtl/mymod.v
-  # Verilog only, optional, on either side: `include search directories
-  # beyond the including file's own (always searched first), e.g. generated
-  # headers. Every layer uses them; a Verilog side under `simulation:` takes
-  # them from here unless it sets its own. Relative to this manifest; no
-  # whitespace (Yosys cannot take it in an -I path).
+  # (System)Verilog only, optional, on either side: `include search directories
+  # beyond the including file's own (searched before them), e.g. generated
+  # headers. A header of the same name in this manifest's folder must be the
+  # same text: Yosys would take that one. Every layer uses `include_dirs`; a
+  # Verilog side under `simulation:` takes them from here unless it sets its
+  # own. Relative to this manifest; no whitespace (Yosys cannot take it in an
+  # -I path).
   # include_dirs:
   #   - build/gen
 
 # ---- Layer 0: interface check ------------------------------------------------
 interface:
-  top: mymod
+  top: mymod                 # only a comment: L0 compares golden.top and candidate.top
   # Only needed when port names differ across the two sides (e.g. VHDL records
-  # flattened in Verilog). golden_name: candidate_name
+  # flattened in Verilog). golden_name: candidate_name. A port that is not
+  # listed keeps its name; one that the other side does not have FAILs.
   # port_map:
   #   "busi.valid": busi_valid
 
@@ -52,22 +57,28 @@ formal:
                              #   clock assignment is NOT checked (verdicts say so).
   induct_depth: 20           # equiv_induct -seq depth (solver steps)
   bounded_depth: 0           # >0: if induction can't close, run an N-step miter
-                             #     check -> BOUNDED (proof limitation) vs FAIL (real bug)
+                             #     check -> BOUNDED (proof limitation) vs FAIL (real bug).
+                             # 0: a short search only -> SKIP, or FAIL if it finds a bug
+  # search_timeout_s: 600    # when that search stops, which is a SKIP (at most 60 if
+                             #   bounded_depth is 0)
   modules:
     - name: mymod
-      # Prove every configuration that is actually used (same params both sides):
+      # Prove every configuration that is actually used (same params both sides;
+      # use either `param_sets` or `configs`, see below, in one module):
       param_sets:
         - {}                 # default params
         # - {WIDTH: 16, MODE: 1}
-        # - {PHY: "RGMII"}   # string parameter/generic (no quotes/spaces inside)
+        # - {PHY: "RGMII"}   # string parameter/generic (no quotes/spaces inside). Numbers
+                             #   without quotes: 8, not 08 or 8'hFF, which are strings
 
     # Record-flattened interface? Use a wrapper in the GOLDEN side's language
     # (see rules/interface_contract.md). Example:
     # - name: mymod
     #   golden_top: mymod_flat        # synth the wrapper, not the record-port entity
-    #   candidate_top: mymod
-    #   wrapper: mymod_flat.vhd       # VHDL wrapper for a VHDL golden (NOT .v)
-    #   configs:                      # per-side params (e.g. VHDL generic vs Verilog param)
+    #   candidate_top: mymod      # the module of the translation, if `name` is not
+    #   wrapper: mymod_flat.vhd       # VHDL wrapper for a VHDL golden (NOT .v). It must
+    #                                 # connect every output of the design to a port
+    #   configs:                      # per-side params, under golden and candidate only
     #     - golden: {reset_time: 640}
     #       candidate: {RESET_TIME: 640}
 
@@ -123,7 +134,7 @@ formal:
 #         # - {WIDTH: 16}
 
 # ---- Layer 3: simulation parity (covers what formal can't) -------------------
-simulation:
+simulation:                  # each side must list its own design, not that of the other
   trace:                     # 3a: exact match of marker lines from matched benches
     marker: "TRACE "
     # OPTION A (default, native): mirrored VHDL+Verilog benches. Need both
@@ -131,7 +142,8 @@ simulation:
     # the testbenches/stimulus-isomorphism check below is your safety net.
     #
     # OPTION B (recommended for nontrivial cores): one cocotb (Python) bench
-    # drives BOTH sims; stimulus is identical by construction.
+    # drives BOTH sims; the stimulus is the same, also from `random`
+    # (both sides get one seed; set COCOTB_RANDOM_SEED for another).
     # Uncomment the next line (and drop bench files from each side's sources)
     # to use it. Requires pip install cocotb cocotb-tools, plus GHDL with VHPI
     # (OSS CAD Suite ships this) and Icarus.
@@ -147,7 +159,11 @@ simulation:
       sources: [bench/mymod_trace_tb.v, rtl/mymod.v]
   waveform:                  # 3b: normalized VCD compare of top-level observables
     start_ps: 25000          # ignore power-on settling before this time
-    # Same cocotb_bench option applies here (a single .py drives both VCDs):
+    # end_ps: 990000         # and what comes after this one. Needed if the benches stop at
+                             # different times, or on a clock edge: one simulator may stop
+                             # before it applies the edge
+    # Same cocotb_bench option applies here (a single .py drives both VCDs). It needs
+    # `fst2vcd` (part of GTKWave and of the OSS CAD Suite) for Icarus:
     # cocotb_bench: bench/mymod_cocotb.py
     golden:
       language: vhdl
@@ -172,6 +188,7 @@ simulation:
 # Counts the flattened `top` after `proc; flatten; memory; opt -full`. GHDL
 # lowers `case` to a one-hot decode, so FSM-heavy modules can sit 20-40% above
 # the Verilog in cells with identical flops; widen tolerance_pct and say why.
+# Beyond the tolerance L4 FAILs: a difference in size, which says nothing about behaviour.
 synth:
   enabled: true
   tolerance_pct: 5.0

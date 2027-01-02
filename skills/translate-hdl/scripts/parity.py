@@ -9,19 +9,23 @@ Runs every layer against a manifest and prints a single verdict table.
     python scripts/parity.py <manifest.yml> [--only L0,L2] [--strict]
 
 Exit codes:
-    0  every executed layer PASSed and nothing equivalence-relevant was skipped
+    0  every executed layer PASSed and nothing equivalence-relevant was skipped, nor
+       did L2 leave a netlist that was not simulated next to its source
     1  at least one layer FAILed (a real divergence)
-    77 no FAILs, but a tool was missing or could not run, so the proof is
-       incomplete (SKIP)
+    77 no FAILs, but a tool was missing or could not run, or L2 proved something about
+       a netlist that was not checked, so the proof is incomplete (SKIP)
 
-``--strict`` turns any SKIP into a failure (use in CI where all tools must be
+``--strict`` turns any of these into a failure (use in CI where all tools must be
 present, so a missing tool can never silently weaken the guarantee).
 """
 
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
+
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -33,11 +37,27 @@ import lint
 import manifest as manifest_mod
 import properties
 import synth_compare
-from _common import BOUNDED, EXIT, FAIL, N_A, PASS, SKIP, LayerResult, ToolMissing
+from _common import (
+    BOUNDED,
+    COULD_NOT_RUN,
+    EXIT,
+    FAIL,
+    N_A,
+    PASS,
+    SKIP,
+    LayerResult,
+    ToolMissing,
+    load_manifest,
+    manifest_root,
+)
 
 # Tags whose result is a CONTRACT claim about one side, not an equivalence
 # claim about the pair. Kept out of the equivalence verdict below.
 PROPERTY_TAGS = {"L2b"}
+
+# Layers that compare what the two sides do. The others look at the manifest, the
+# ports, each side by itself, or the number of cells.
+BEHAVIOUR_TAGS = {"L2", "L3a", "L3b"}
 
 LAYERS = [
     ("MAN", "manifest", manifest_mod.run),
@@ -55,33 +75,66 @@ def _run_layer(fn, manifest_path: str, name: str) -> LayerResult:
     try:
         return fn(manifest_path)
     except ToolMissing as exc:
-        r = LayerResult(name, SKIP, str(exc))
-        return r
+        return LayerResult(name, SKIP, str(exc))
+    except RecursionError:
+        return LayerResult(name, SKIP, "the design is nested too deeply for this tool")
     except Exception as exc:  # noqa: BLE001 - a crashing layer is a failure, not a pass
-        return LayerResult(name, FAIL, f"layer crashed: {exc}")
+        # But no evidence against the translation either.
+        return LayerResult(name, FAIL, f"{COULD_NOT_RUN}{type(exc).__name__}: {exc}")
+
+
+def _tags(text: str) -> set[str]:
+    tags = {tag.strip() for tag in text.split(",")}
+    known = [tag for tag, _, _ in LAYERS]
+    if not tags <= set(known):
+        raise argparse.ArgumentTypeError(
+            f"unknown layer {sorted(tags - set(known))} (known: {', '.join(known)})")
+    return tags
+
+
+class _Once(argparse.Action):
+    """An option that may not be given twice: the first would be lost."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error(f"{option_string} is given twice")
+        setattr(namespace, self.dest, values)
+
+
+def _arguments() -> argparse.Namespace:
+    # Nothing is guessed or ignored: `--strct` would silently drop --strict.
+    parser = argparse.ArgumentParser(prog="parity.py", allow_abbrev=False)
+    parser.add_argument("manifest", metavar="manifest.yml")
+    parser.add_argument("--only", type=_tags, action=_Once, metavar="L0,L2",
+                        help="run these layers only")
+    parser.add_argument("--strict", action="store_true",
+                        help="fail on anything less than a full proof")
+    parser.add_argument("--expect", type=str.lower, action=_Once,
+                        choices=("pass", "fail", "bounded", "incomplete"),
+                        help="fail unless this is the verdict")
+    args = parser.parse_args()
+    # Each layer would FAIL on it, and `--expect fail` be content.
+    try:
+        man = load_manifest(args.manifest)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        parser.error(f"cannot read the manifest {args.manifest}: {exc}")
+    # A misspelt key does nothing, which only the manifest layer would say. Nor would
+    # another layer say that it compares something else than the two sides.
+    if args.only:
+        root = manifest_root(args.manifest)
+        wrong = manifest_mod.misleading(man, root, args.only)
+        if "MAN" in args.only:          # the rest is for that layer to say
+            wrong = [w for w in wrong if w not in manifest_mod.misleading(man, root)]
+        else:
+            wrong = manifest_mod.unknown_keys(man) or wrong
+        if wrong:
+            parser.error("; ".join(f"{where}: {what}" for where, _, what in wrong))
+    return args
 
 
 def main() -> int:
-    args = sys.argv[1:]
-    if not args:
-        print("usage: python scripts/parity.py <manifest.yml> [--only L0,L2] [--strict] "
-              "[--expect pass|fail|bounded|incomplete]", file=sys.stderr)
-        return 2
-    manifest_path = args[0]
-    strict = "--strict" in args
-    only = None
-    expect = None
-    for i, a in enumerate(args):
-        if a.startswith("--only"):
-            only = set((a.split("=", 1)[1] if "=" in a else args[i + 1]).split(","))
-        elif a == "--expect":
-            expect = args[i + 1].lower()
-        elif a.startswith("--expect="):
-            expect = a.split("=", 1)[1].lower()
-    valid = {"pass", "fail", "bounded", "incomplete"}
-    if expect is not None and expect not in valid:
-        print(f"--expect must be one of {sorted(valid)}", file=sys.stderr)
-        return 2
+    args = _arguments()
+    manifest_path, strict, only, expect = args.manifest, args.strict, args.only, args.expect
 
     results: list[tuple[str, LayerResult]] = []
     for tag, name, fn in LAYERS:
@@ -105,25 +158,38 @@ def main() -> int:
     equiv = [(tag, r) for tag, r in results if tag not in PROPERTY_TAGS]
     props = next((r for tag, r in results if tag == "L2b"), None)
 
-    any_fail = any(r.rollup() == FAIL for _, r in equiv)
+    errors = [tag for tag, r in equiv if r.is_error() or (
+        r.rollup() == FAIL and tag in ("MAN", "L1"))]       # these two compare nothing
+    any_fail = any(r.rollup() == FAIL for tag, r in equiv if tag not in errors)
     any_bounded = any(r.rollup() == BOUNDED for _, r in equiv)
     any_skip = any(r.rollup() == SKIP for _, r in equiv)
     # N_A carries no evidence: a run of nothing but N_A layers is not a pass.
-    any_evidence = any(r.rollup() in (PASS, BOUNDED) for _, r in equiv)
+    any_evidence = any(r.rollup() in (PASS, BOUNDED) for tag, r in equiv if tag in BEHAVIOUR_TAGS)
     for tag, r in results:
         print(f"  {tag:<4} {r.rollup():<7} {r.layer}")
 
     formal = next((r for t, r in results if t == "L2"), None)
+    gap = formal.gap() if formal is not None else ""
     if formal is not None and formal.rollup() == PASS and any(s == PASS for _, s, _ in formal.items):
-        print("\n  Layer 2 formally proved the listed modules equivalent.")
+        print("\n  Layer 2 formally proved the listed modules equivalent." if not gap else
+              "\n  Layer 2 formally proved the netlists of the listed modules equivalent.")
+    if gap:
+        print(f"  But {gap}")
 
     if props is not None and props.rollup() == PASS and props.items:
         print("  Layer 2b proved the declared properties for the listed sides "
               "(a contract result about each side, NOT an equivalence result).")
 
     # Natural verdict (independent of --strict / --expect).
-    if any_fail:
+    if any_fail and not any(r.rollup() == FAIL for tag, r in equiv if tag not in (*errors, "L4")):
+        verdict, msg = "fail", ("the cell counts differ by more than synth.tolerance_pct (L4). "
+                                "That is a difference in size and says nothing about behaviour.")
+    elif any_fail:
         verdict, msg = "fail", "a divergence was found. Translation is NOT equivalent."
+    elif errors:
+        # Its own verdict, so that `--expect fail` is not content with it.
+        verdict, msg = "error", (f"{', '.join(errors)} failed without comparing the designs (see "
+                                 "the layer detail). This says nothing about equivalence.")
     elif any_bounded:
         verdict, msg = "bounded", ("no divergence found and bounded-equivalent, but a module "
                                    "is not fully proven (see L2 detail). Stronger engine needed.")
@@ -136,16 +202,19 @@ def main() -> int:
         # all, and must not borrow the word "pass" from a layer that never ran.
         verdict, msg = "incomplete", ("no equivalence layer was run (property layers only). "
                                       "This run makes no equivalence claim.")
+    elif gap:
+        verdict, msg = "incomplete", ("no divergence found and the netlists are proven equivalent, but "
+                                      "not every netlist was checked against its source (see above).")
     elif not any_evidence:
-        verdict, msg = "incomplete", ("no equivalence layer produced any evidence - "
-                                      "nothing was configured to run. Not a proof.")
+        verdict, msg = "incomplete", ("no layer that compares behaviour (L2, L3a, L3b) ran. "
+                                      "Not a proof.")
     elif formal is None or formal.rollup() == N_A:
         # Every executed layer agrees, but the layer that produces the PROOF
         # never ran. Simulation agreement is evidence, not equivalence - saying
         # "proven equivalent" here would be the claim this project exists to
         # avoid making.
         verdict, msg = "pass", ("all executed layers agree, but NO formal proof ran "
-                                "(L2 not configured) - simulation evidence only.")
+                                "(L2 not run) - simulation evidence only.")
     else:
         verdict, msg = "pass", "all executed parity layers agree; proven modules are equivalent."
 
@@ -153,9 +222,14 @@ def main() -> int:
     # equivalence sentence above into "translation is NOT equivalent".
     if props is not None and props.rollup() == FAIL:
         print(f"\n  EQUIVALENCE: {verdict.upper()} - {msg}")
-        verdict, msg = "fail", ("a stated property was violated (see L2b). That localizes "
-                                "a broken contract to one side; it is not by itself an "
-                                "equivalence divergence.")
+        if props.is_error():
+            # It takes nothing away from a divergence that another layer found.
+            if verdict != "fail":
+                verdict, msg = "error", "L2b could not run (see the layer detail)."
+        else:
+            verdict, msg = "fail", ("a stated property was violated (see L2b). That localizes "
+                                    "a broken contract to one side; it is not by itself an "
+                                    "equivalence divergence.")
     print(f"\nRESULT: {verdict.upper()} - {msg}")
 
     # --strict refuses a properties layer that was configured but could not run,
@@ -163,8 +237,24 @@ def main() -> int:
     # expected verdict of a property-only run is "incomplete" either way, so a
     # later check would let `--expect incomplete` accept a layer that proved
     # nothing - exactly the false pass this project exists to prevent.
+    if props is not None and props.rollup() == N_A and only and "L2b" in only and (
+            strict or expect is not None):
+        print(f"RESULT: FAIL - L2b was asked for by name, but checked nothing: {props.detail}")
+        return EXIT[FAIL]
     if strict and props is not None and props.rollup() in (SKIP, BOUNDED):
         print(f"RESULT: FAIL (--strict) - L2b {props.rollup()}: {props.detail}")
+        return EXIT[FAIL]
+    # Nor does it take a pass from a `formal` section that proves nothing
+    # (switched off, or without a module), whatever is expected.
+    if strict and verdict == "pass" and formal is not None and formal.rollup() == N_A \
+            and "formal" in load_manifest(manifest_path):
+        print("RESULT: FAIL (--strict) - not a full proof: the `formal` section proves nothing.")
+        return EXIT[FAIL]
+
+    # Nor a proof about a netlist that was not checked. Before --expect, for the same reason;
+    # a divergence stays one.
+    if strict and gap and verdict not in ("fail", "error"):
+        print(f"RESULT: FAIL (--strict) - {gap}")
         return EXIT[FAIL]
 
     # --expect: assert the verdict (lets CI demand e.g. a BOUNDED module, or a
@@ -179,7 +269,7 @@ def main() -> int:
     if strict and verdict in ("bounded", "incomplete"):
         print("RESULT: FAIL (--strict) - not a full proof.")
         return EXIT[FAIL]
-    return {"fail": EXIT[FAIL], "bounded": EXIT[BOUNDED],
+    return {"fail": EXIT[FAIL], "error": EXIT[FAIL], "bounded": EXIT[BOUNDED],
             "incomplete": EXIT[SKIP], "pass": EXIT[PASS]}[verdict]
 
 

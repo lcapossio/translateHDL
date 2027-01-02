@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Leonardo Capossio - bard0 design
 # Author: Leonardo Capossio - bard0 design - hello@bard0.com
 # translateHDL parity CI TEMPLATE. Copy to .github/workflows/parity.yml.
-# OSS CAD Suite bundles iverilog, ghdl, ghdl-yosys-plugin, yosys, eqy and sby,
+# OSS CAD Suite bundles iverilog, ghdl, ghdl-yosys-plugin, yosys-slang, yosys, eqy and sby,
 # so the WHOLE ladder (incl. Layer 2 formal SEC) runs here. --strict turns a
 # skipped/bounded layer into a failure, so a missing tool can't weaken the proof.
 
@@ -33,6 +33,10 @@ jobs:
 
       - name: Install OSS CAD Suite (yosys, ghdl, eqy, sby, iverilog)
         uses: YosysHQ/setup-oss-cad-suite@v3
+        # Pinned: a new build can change a verdict. That of 2026-12-23 crashes on VHDL.
+        with:
+          version: '2026-12-22'
+          github-token: ${{ secrets.GITHUB_TOKEN }}     # without it GitHub limits the download
 
       - name: Harness self-tests (the broken-fixture negative test lives here)
         run: pytest tests/ -v

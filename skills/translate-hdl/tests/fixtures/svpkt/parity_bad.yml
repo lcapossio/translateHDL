@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: MIT
+# Diverges only at W = 6: must FAIL there and pass at W = 8.
+version: 1
+name: svpkt_bad
+
+golden:
+  language: systemverilog
+  top: svpkt
+  sources: [svpkt.sv]
+
+candidate:
+  language: verilog
+  top: svpkt
+  sources: [svpkt_bad.v]
+
+formal:
+  enabled: true
+  engine: yosys
+  induct_depth: 8
+  bounded_depth: 24
+  modules:
+    - name: svpkt
+      param_sets:
+        - {W: 8}
+        - {W: 6}

@@ -81,11 +81,12 @@ catch. See [../tests/fixtures/counter/parity_cocotb.yml](../tests/fixtures/count
 working cross-language example.
 
 **Tooling:** `pip install cocotb cocotb-tools`, plus GHDL with VHPI (OSS CAD
-Suite ships this) and Icarus. Layer 2 (formal SEC) is unchanged by this
+Suite ships this) and Icarus, with `fst2vcd` (in GTKWave and the OSS CAD Suite)
+for its waveforms. Layer 2 (formal SEC) is unchanged by this
 option — it never uses testbenches.
 
 ## spwstream_trace — simulation parity
 [spwstream_trace/parity.yml](spwstream_trace/parity.yml). Reproduces
 spacewire_light's deterministic trace + normalized-VCD waveform parity through
-the generic harness (needs GHDL + Icarus). Formal SEC for the record-port stream
+the generic harness (needs GHDL + Icarus). It is simulation, not a proof. Formal SEC for the record-port stream
 core would follow the same wrapper recipe as spwlink.

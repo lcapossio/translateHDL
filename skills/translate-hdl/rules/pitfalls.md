@@ -22,12 +22,15 @@ diverges. Declare identical widths; watch implicit width extension in expression
 ## Blocking vs nonblocking
 `=` (blocking) and `<=` (nonblocking) are not interchangeable. A clocked block
 must use nonblocking for state; a combinational mirror uses blocking. Swapping
-them changes evaluation order and creates races. Mirror the original's intent.
+them changes evaluation order and creates races, which L2 refuses with a SKIP that names
+the register. Mirror the original's intent.
 
 ## Sensitivity lists
 A combinational `always @*` / VHDL `process(all-inputs)` must be complete.
 Missing signals create latches in synthesis and mismatches in simulation. Use
-`@*` / VHDL-2008 `process(all)` or list every read signal.
+`@*` / VHDL-2008 `process(all)` or list every read signal. L2 compares Verilog as
+synthesised and does not see an incomplete list; only simulation does. A block that
+reads nothing (`always @* y = 1;`) never runs: use `assign`.
 
 ## Signed vs unsigned
 VHDL `numeric_std` makes signedness explicit; Verilog defaults to unsigned unless
@@ -58,6 +61,13 @@ parameter set (list them in the manifest `param_sets`).
 Verilog silently allows multiple drivers (wired logic / bugs). The Layer 1 Yosys
 `check -assert` pass flags these. VHDL resolves multiple drivers via resolution
 functions — usually a sign something was mistranslated.
+
+## Functions that remember
+
+A Verilog or SystemVerilog function without `automatic` keeps its variables and
+its result between calls. One that returns without setting its result returns the
+old one in some simulators and x or 0 in synthesis. Set the result first, and pass
+every signal it uses as an argument: an `assign` does not wait for the others.
 
 ## Don't trust simulation alone
 Two designs can match on every testbench you wrote and still differ on an input

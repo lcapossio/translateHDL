@@ -22,11 +22,14 @@ manifest:
 
 from __future__ import annotations
 
+import itertools
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import languages
@@ -34,6 +37,7 @@ from _common import (
     FAIL,
     N_A,
     PASS,
+    SKIP,
     LayerResult,
     ToolMissing,
     cli_main,
@@ -63,21 +67,57 @@ def timescale_to_ps(text: str) -> float:
     return value * factors[unit]
 
 
-def canonical(value: str) -> str:
-    value = value.lower()
-    if value in {"x", "z", "u", "w", "-"}:
-        return "x"
-    if value.startswith("b"):
-        bits = "".join("x" if b not in "01" else b for b in value[1:])
-        return bits.lstrip("0") or "0"
-    return value
+# Bits, the highest first, each one of 0 1 x z u; or a real; or, of an event, the
+# time in ps when it was last triggered.
+Value = str | float | int
 
 
-def parse_vcd(path: Path, wanted: dict[str, str]) -> dict[str, list[tuple[int, str]]]:
+# GHDL writes the nine values of std_logic. A weak 0 or 1 is one to every reader.
+_BITS = str.maketrans("HLXWZUhlw-", "10xxzu10xx")
+
+
+def read_value(line: str) -> tuple[str, Value] | None:
+    """(code, value) of a value change; None if this is no such line."""
+    if line[0] in "01xXzZuUwWhHlL-":
+        return line[1:].strip(), line[0].translate(_BITS)
+    if line[0] in "bBrR" and len(line.split()) == 2:
+        value, code = line.split()
+        return code, float(value[1:]) if value[0] in "rR" else value[1:].translate(_BITS)
+    return None
+
+
+def same_value(one: Value, two: Value) -> bool:
+    """Reals to 9 digits, which every simulator writes. `u` was never driven: VHDL
+    says so where Verilog has x or z."""
+    if isinstance(one, int) or isinstance(two, int):
+        return one == two
+    if isinstance(one, float) or isinstance(two, float):
+        return isinstance(one, float) and isinstance(two, float) and (
+            one == two or math.isclose(one, two, rel_tol=1e-9, abs_tol=1e-15))
+    # Leading bits may be left out: 0 stands before a 0 or 1, else the same as the first.
+    width = max(len(one), len(two))
+    one, two = (v.rjust(width, "0" if v[0] in "01" else v[0]) for v in (one, two))
+    return all(a == b or (a + b).strip("u") in ("x", "z") for a, b in zip(one, two, strict=True))
+
+
+def time_step(*vcds: Path) -> float:
+    """In ps, the steps in which to compare the times of these files: 1, or less if all
+    of them are finer. One that is not had to round its times."""
+    found = []
+    for path in vcds:
+        with path.open() as file:
+            head = "".join(itertools.takewhile(lambda line: "$enddefinitions" not in line, file))
+        found.append(timescale_to_ps(" ".join(head.split())))
+    return min(1.0, max(found))
+
+
+def parse_vcd(path: Path, wanted: dict[str, str], step: float = 1.0) -> dict[str, list[tuple[int, Value]]]:
+    """Name -> its changes, each with the time in steps of `step` ps."""
     lines = path.read_text().splitlines()
     scale_ps = None
     scopes: list[str] = []
     code_to_names: dict[str, list[str]] = {}
+    events: set[str] = set()
     start_idx = 0
     in_defs = True
 
@@ -97,6 +137,8 @@ def parse_vcd(path: Path, wanted: dict[str, str]) -> dict[str, list[tuple[int, s
         elif s.startswith("$var"):
             parts = s.split()
             code = parts[3]
+            if parts[1] == "event":
+                events.add(code)
             ref = " ".join(parts[4:-1])
             code_to_names.setdefault(code, []).append(".".join([*scopes, ref]))
         elif s.startswith("$enddefinitions"):
@@ -121,40 +163,56 @@ def parse_vcd(path: Path, wanted: dict[str, str]) -> dict[str, list[tuple[int, s
             avail = "\n  ".join(sorted(n for ns in code_to_names.values() for n in ns))
             raise ValueError(f"{path}: missing signal {full}\nAvailable:\n  {avail}")
 
-    target = {code: name for name, code in codes.items()}
-    state = {name: "x" for name in wanted}
-    samples: dict[str, list[tuple[int, str]]] = {name: [] for name in wanted}
-    now = 0
-
-    def emit(name: str, value: str) -> None:
-        v = canonical(value)
-        if state[name] != v:
-            state[name] = v
-            samples[name].append((now, v))
-
+    # Several names may be one net, which the file has once.
+    changes: dict[str, list[tuple[int, Value]]] = {code: [] for code in codes.values()}
+    now, exact = 0, 0
+    last: dict[str, tuple[int, int]] = {}       # code -> the time of its last change, in ps and as it is
+    comment = False
     for line in lines[start_idx:]:
         s = line.strip()
-        if not s:
-            continue
-        if s.startswith("#"):
-            now = round(int(s[1:]) * scale_ps)
-        elif s[0] in "01xzXZ":
-            if s[1:] in target:
-                emit(target[s[1:]], s[0])
-        elif s[0] == "b":
-            value, code = s.split(None, 1)
-            if code in target:
-                emit(target[code], value)
-    return samples
+        comment = comment or s.startswith("$comment")
+        if not s or comment:
+            comment = comment and not s.endswith("$end")
+        elif re.fullmatch(r"#\d+", s):
+            exact = int(s[1:])
+            now = round(exact * scale_ps / step)
+        elif change := read_value(s):
+            code, value = change
+            if code in changes:
+                before, last[code] = last.get(code), (now, exact)
+                if before and before[0] == now and before[1] != exact:
+                    raise ToolMissing([f"a comparison finer than {step:g} ps, for "
+                                       + ", ".join(sorted(n for n, c in codes.items() if c == code))
+                                       + f", which changes twice within {now * step:.12g} ps"])
+                changes[code].append((now, now if code in events else value))
+        elif s.split()[-1] in changes and not s.startswith("$"):
+            raise ToolMissing([f"a value of a kind this reads, not `{s[:60]}`, for "
+                               + ", ".join(sorted(n for n, c in codes.items()
+                                                  if c == s.split()[-1]))])
+    return {name: changes[code] for name, code in codes.items()}
 
 
-def value_at(changes: list[tuple[int, str]], t: int) -> str:
-    value = "x"
+def end_of_vcd(path: Path, step: float = 1.0) -> int:
+    """The last time in it: a signal may well be silent long before."""
+    text = path.read_text()
+    scale = re.search(r"\$timescale.*?\$end", text, re.DOTALL)
+    times = re.findall(r"(?m)^#(\d+)", text)
+    return round(int(times[-1]) * timescale_to_ps(scale.group(0)) / step) if scale and times else 0
+
+
+def value_at(changes: list[tuple[int, Value]], t: int) -> Value:
+    value: Value = "x"
     for ct, cv in changes:
         if ct > t:
             break
         value = cv
     return value
+
+
+def ever_known(changes: list[tuple[int, Value]], start: int, end: int) -> bool:
+    """Whether any bit has a value at any time of the window."""
+    values = [value_at(changes, start), *(v for t, v in changes if start < t <= end)]
+    return any(not isinstance(v, str) or set(v) & {"0", "1"} for v in values)
 
 
 def _include_args(root: Path, side: dict) -> list[str]:
@@ -166,9 +224,9 @@ def _build(root: Path, side: dict, vcd: Path,
            cocotb_bench: Path | None = None, build_dir: Path | None = None,
            side_label: str = "") -> None:
     if cocotb_bench is not None:
-        lang = side["language"]
-        sim = "ghdl" if lang == "vhdl" else "icarus"
-        std = str(side.get("std", "08" if lang == "vhdl" else "2001"))
+        lang = side["language"].lower()
+        sim = languages.get(lang).cocotb_sim
+        std = languages.side_std(side)
         sources = [str(p) for p in resolve_sources(root, side["sources"])]
         build_dir.mkdir(parents=True, exist_ok=True)
         cmd = [
@@ -183,13 +241,13 @@ def _build(root: Path, side: dict, vcd: Path,
         print("+ " + " ".join(cmd), flush=True)
         proc = subprocess.run(cmd, cwd=str(root), check=False)
         if proc.returncode == 77:
-            raise ToolMissing("cocotb")
+            raise ToolMissing(["cocotb and its simulator (see the message above)"])
         if proc.returncode != 0:
             raise RuntimeError(f"cocotb {side_label} side exited {proc.returncode}")
         return
     lang_obj = languages.get(side["language"])
     sources = resolve_sources(root, side["sources"])
-    std = str(side.get("std", "08" if side["language"] == "vhdl" else "2001"))
+    std = languages.side_std(side)
     lang_obj.simulate_vcd(root, side["top"], sources, vcd, std=std,
                           include_dirs=resolve_include_dirs(root, side))
 
@@ -205,8 +263,9 @@ def compare(manifest_path: str) -> LayerResult:
         res.detail = "no simulation.waveform section - layer not configured"
         return res
 
-    signals: dict[str, list[str]] = spec["signals"]
-    start_ps = int(spec.get("start_ps", 0))
+    signals: dict[str, list[str]] = spec.get("signals") or {}
+    if not signals:
+        raise ValueError("waveform: `signals` names nothing to compare")
 
     cocotb_bench: Path | None = None
     if spec.get("cocotb_bench"):
@@ -214,9 +273,7 @@ def compare(manifest_path: str) -> LayerResult:
         if not cocotb_bench.exists():
             raise FileNotFoundError(f"cocotb_bench not found: {cocotb_bench}")
 
-    tmp = root / ".wavecmp_tmp"
-    shutil.rmtree(tmp, ignore_errors=True)
-    tmp.mkdir(exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=".wavecmp_", dir=root))
     try:
         gvcd, cvcd = tmp / "golden.vcd", tmp / "candidate.vcd"
         # ToolMissing from either side propagates untouched: cli_main / the
@@ -228,24 +285,60 @@ def compare(manifest_path: str) -> LayerResult:
                build_dir=(tmp / "cocotb_candidate") if cocotb_bench else None,
                side_label="candidate")
 
-        golden = parse_vcd(gvcd, {n: p[0] for n, p in signals.items()})
-        candidate = parse_vcd(cvcd, {n: p[1] for n, p in signals.items()})
+        step = time_step(gvcd, cvcd)
+        golden = parse_vcd(gvcd, {n: p[0] for n, p in signals.items()}, step)
+        candidate = parse_vcd(cvcd, {n: p[1] for n, p in signals.items()}, step)
 
-        end_ps = min(
-            max(t for ch in golden.values() for t, _ in ch),
-            max(t for ch in candidate.values() for t, _ in ch),
-        )
+        def ps(at: int) -> str:
+            return f"{at * step:.12g}"
+
+        stops = {"golden": end_of_vcd(gvcd, step), "candidate": end_of_vcd(cvcd, step)}
+        start = round(int(spec.get("start_ps", 0)) / step)
+        wanted = round(int(spec["end_ps"]) / step) if "end_ps" in spec else max(stops.values())
+        end = min(wanted, *stops.values())
+        if start >= end:
+            raise ValueError(f"waveform: nothing to compare, start_ps {ps(start)} is not before "
+                             f"the end ({ps(end)} ps)")
+        for side, stop in stops.items():
+            if stop < wanted:
+                res.add("window", SKIP, f"the {side} simulation stops at {ps(stop)} ps, before {ps(wanted)} "
+                                        "ps: what comes after is not compared (run it longer, or "
+                                        "set end_ps to where both still run)")
         for name in signals:
+            silent = [side for side, ch in (("golden", golden[name]), ("candidate", candidate[name]))
+                      if not ch]
+            if silent:
+                res.add(name, SKIP, f"no value in the waveform of the {' and '.join(silent)}")
+                continue
+            events = [bool(ch) and isinstance(ch[0][1], int) for ch in (golden[name], candidate[name])]
+            if any(events):
+                if not all(events):
+                    res.add(name, SKIP, "an event on one side only")
+                    continue
+                # What it did before the window is not compared.
+                for side in (golden, candidate):
+                    side[name] = [(t, v) for t, v in side[name] if t >= start]
             times = sorted({t for ch in (golden[name], candidate[name])
-                            for t, _ in ch if start_ps <= t <= end_ps})
-            diff = next((t for t in times
-                         if value_at(golden[name], t) != value_at(candidate[name], t)), None)
-            if diff is None:
+                            for t, _ in ch if start < t <= end} | {start})
+            diff = next((t for t in times if not same_value(
+                value_at(golden[name], t), value_at(candidate[name], t))), None)
+            unknown = [side for side, ch in (("golden", golden[name]), ("candidate", candidate[name]))
+                       if not ever_known(ch, start, end)]
+            if diff is None and unknown:
+                res.add(name, SKIP, f"never known (x) in the {' and the '.join(unknown)}: nothing to compare "
+                                    "(does the bench reset the design?)")
+            elif diff is None:
                 res.add(name, PASS)
+            elif diff > start and any(
+                    stop == diff and all(t != diff for t, _ in ch) for stop, ch in
+                    ((stops["golden"], golden[name]), (stops["candidate"], candidate[name]))):
+                # A simulator that stops in an instant may not have finished it.
+                res.add(name, SKIP, f"only one side changes @{ps(diff)}ps, where the other stops; "
+                                    "set end_ps to end before it")
             else:
-                res.add(name, FAIL, f"@{diff}ps golden={value_at(golden[name], diff)} "
+                res.add(name, FAIL, f"@{ps(diff)}ps golden={value_at(golden[name], diff)} "
                                     f"candidate={value_at(candidate[name], diff)}")
-        res.detail = f"{len(signals)} signals, {start_ps}..{end_ps} ps"
+        res.detail = f"{len(signals)} signals, {ps(start)}..{ps(end)} ps"
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

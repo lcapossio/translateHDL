@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: MIT
+# SystemVerilog golden vs Verilog-2001 candidate: must PASS.
+version: 1
+name: svpkt_sv_to_v
+
+golden:
+  language: systemverilog
+  top: svpkt
+  sources: [svpkt.sv]
+
+candidate:
+  language: verilog
+  top: svpkt
+  sources: [svpkt_good.v]
+
+formal:
+  enabled: true
+  engine: yosys
+  induct_depth: 8
+  bounded_depth: 24
+  modules:
+    - name: svpkt
+      param_sets:
+        - {W: 8}
+        - {W: 6}
+
+synth:
+  enabled: true
+  tolerance_pct: 20.0
+  param_sets:
+    - {W: 8}

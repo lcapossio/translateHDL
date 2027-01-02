@@ -5,8 +5,8 @@ for using the skill it ships.
 
 ## What this repo is
 
-`translateHDL` translates RTL between hardware description languages (VHDL
-to/from Verilog-2001) **and proves the translation equivalent** to the original.
+`translateHDL` translates RTL between hardware description languages (VHDL,
+Verilog-2001 and SystemVerilog) **and proves the translation equivalent** to the original.
 The proof — not the translated file — is the deliverable.
 
 The portable skill lives in [`skills/translate-hdl/`](skills/translate-hdl/).

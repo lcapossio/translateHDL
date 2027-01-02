@@ -62,7 +62,11 @@ stay identical**.
 `parameter` → `generic` with matching name/default. Integer params map directly.
 String params become `string` generics; manifests can set them directly
 (`param_sets: [{MODE: "ADD"}]`), no wrapper needed. A quoted value is always
-a string and an unquoted one an integer. GHDL reads `-gK=V` by the
+a string and an unquoted one an integer. YAML takes `08`, `1e1` and `8'hFF` for strings too:
+L2 refuses a string for a Verilog parameter whose default is a number. In `parameter [95:0] P = "ABC"`
+the default is a text, but Yosys keeps only its bits: a value that looks like a number is refused there. `1`, `0`, `true` and
+`false` also set a `boolean`, `std_logic` or `bit` generic. One that is a vector cannot be
+set: use a wrapper. GHDL reads `-gK=V` by the
 generic's type (`"+1"` or `"10_100"` would become a number, `"true"` a
 boolean, `"LF"` a character, `"Run"` the enum literal `RUN`), so a string is
 accepted only when GHDL's own analysis (`ghdl --file-to-xml`) resolves that
