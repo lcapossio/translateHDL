@@ -48,7 +48,7 @@ _KEYS = {
     "golden": _SIDE,
     "candidate": _SIDE,
     "interface": f"{_ABOUT} top port_map",
-    "formal": f"{_ABOUT} enabled engine clock_model induct_depth bounded_depth modules",
+    "formal": f"{_ABOUT} enabled engine clock_model induct_depth bounded_depth search_timeout_s modules",
     # formal.modules: see formal_configs
     "properties": f"{_ABOUT} enabled engine mode depth timeout_s single_clock sides "
                   "expect_asserts modules",
@@ -172,7 +172,7 @@ def _entity_twice(man: dict, root: Path, side: str) -> str:
     return ""
 
 
-def _number(text: object) -> int | None:
+def number(text: object) -> int | None:
     """The value of a plain number, as VHDL, Verilog or YAML have it."""
     text = str(text).strip().replace("_", "").lower()
     if based := re.fullmatch(r"\d*'s?([bodh])([0-9a-f]+)", text):
@@ -194,11 +194,11 @@ def _given_values(bench: str, name: str, ignore: str) -> list[int | None] | None
     out = []
     for value in (a or b for a, b in given):
         set_to = [value]
-        if re.fullmatch(r"[A-Za-z_]\w*", value) and _number(value) is None:
+        if re.fullmatch(r"[A-Za-z_]\w*", value) and number(value) is None:
             # A constant of the bench.
             set_to = re.findall(rf"{ignore}\b(?:parameter|localparam|constant)\b[^;=]*\b{value}\s*(?::[^:=;]*:)?=\s*"
                                 r"([^;,)]*)", bench)
-        out.append(_number(set_to[0]) if len(set_to) == 1 else None)
+        out.append(number(set_to[0]) if len(set_to) == 1 else None)
     return out
 
 
@@ -219,7 +219,7 @@ def _unset_params(man: dict, root: Path, sect: str, side: str) -> str:
             given = _given_values(bench, str(name), ignore)
             if given == []:
                 unset.append(name)
-            elif given and _number(value) is not None and None not in given and _number(value) not in given:
+            elif given and number(value) is not None and None not in given and number(value) not in given:
                 return (f"gives '{name}' the value {given[0]}, and the `params` of the {side} say {value}: "
                         "it simulates another configuration")
     return (f"does not set the `params` {unset} of the {side}: its bench must do that, or a wrapper"

@@ -54,7 +54,9 @@ _WAIT = 10_000          # between two events; longer than any `#25` in a source
 _MARK = "@translatehdl"
 _BENCH = "translatehdl_bench"
 
-# `$ff` with its start value, x if it has none: the proof takes a 0 for that.
+# `$ff` with its start value, x if it has none: the proof takes a 0 for that. And `$pmux`,
+# which `write_verilog` makes a `casez`: with an x as its select that takes the `default`, a
+# value that neither the source nor the proof has.
 _FF_MAP = r"""
 module \$ff (D, Q);
   parameter WIDTH = 1; parameter _TECHMAP_WIREINIT_Q_ = 1'bx;
@@ -66,12 +68,29 @@ module \$initstate (Y);
   output Y;
   translatehdl_ff #(.WIDTH(1), .INIT(1'b1)) f (.D(1'b0), .Q(Y));
 endmodule
+module \$pmux (A, B, S, Y);
+  parameter WIDTH = 1; parameter S_WIDTH = 1;
+  input [WIDTH-1:0] A; input [WIDTH*S_WIDTH-1:0] B; input [S_WIDTH-1:0] S; output [WIDTH-1:0] Y;
+  translatehdl_pmux #(.WIDTH(WIDTH), .S_WIDTH(S_WIDTH)) p (.A(A), .B(B), .S(S), .Y(Y));
+endmodule
 """
 _FF = f"""
 module translatehdl_ff #(parameter WIDTH = 1, parameter [WIDTH-1:0] INIT = 0)
   (input [WIDTH-1:0] D, output reg [WIDTH-1:0] Q);
   initial Q = INIT;
   always @(posedge {_BENCH}.step) Q <= D;
+endmodule
+module translatehdl_pmux #(parameter WIDTH = 1, parameter S_WIDTH = 1)
+  (input [WIDTH-1:0] A, input [WIDTH*S_WIDTH-1:0] B, input [S_WIDTH-1:0] S, output [WIDTH-1:0] Y);
+  function [WIDTH-1:0] pick(input [WIDTH-1:0] a, input [WIDTH*S_WIDTH-1:0] b, input [S_WIDTH-1:0] s);
+    integer i;
+    begin
+      pick = a;
+      for (i = 0; i < S_WIDTH; i = i + 1) if (s[i]) pick = b[i*WIDTH +: WIDTH];
+      if ((^s) === 1'bx) pick = {{WIDTH{{1'bx}}}};
+    end
+  endfunction
+  assign Y = pick(A, B, S);
 endmodule
 """
 
@@ -95,7 +114,10 @@ def commands(tmp: Path, tag: str) -> list[str]:
     out.unlink(missing_ok=True)
     cells = tmp / "simulated_cells.v"
     cells.write_text(_FF_MAP, encoding="utf-8", newline="\n")
-    return ["design -push-copy", "clk2fflogic", "simplemap t:$bwmux", f"techmap -map {cells.as_posix()} t:$ff t:$initstate",
+    return ["design -push-copy", "clk2fflogic",
+            # An instance without outputs, which `netlist_check` lets stay: no simulator knows it.
+            "delete c:* t:$* %d t:$paramod* %u",
+            "simplemap t:$bwmux", f"techmap -map {cells.as_posix()} t:$ff t:$initstate t:$pmux",
             "delete t:$print t:$check t:$assert t:$assume t:$cover",
             f"write_verilog -noattr {out.as_posix()}", "design -pop"]
 
@@ -367,13 +389,18 @@ class _VhdlType:
     limits: tuple[int, int] = (0, 0)
     falling: bool = False       # limits given as `9 downto 0`
 
+    def width(self) -> int:
+        """The bits of a number of this type."""
+        low, high = self.limits
+        return high.bit_length() if low >= 0 else max((~low).bit_length(), max(0, high).bit_length()) + 1
+
 
 _VECTORS = {"std_logic_vector", "std_ulogic_vector", "unsigned", "signed", "bit_vector",
             "unresolved_unsigned", "unresolved_signed"}
 _NUMBERS = {"integer": (-2**31, 2**31 - 1), "natural": (0, 2**31 - 1), "positive": (1, 2**31 - 1)}
 
 
-def _vhdl_type(port: ET.Element, ids: dict[str, ET.Element]) -> _VhdlType | None:
+def _vhdl_type(port: ET.Element, ids: dict[str, ET.Element], given: dict[str, int]) -> _VhdlType | None:
     names = []
     ref = port.find("subtype_indication")
     ref = ids.get(ref.get("ref"), ref) if ref is not None else None
@@ -383,7 +410,7 @@ def _vhdl_type(port: ET.Element, ids: dict[str, ET.Element]) -> _VhdlType | None
             return None
         if ref.get("kind") == "integer_subtype_definition" and limits is None \
                 and "range" in ref.find("range_constraint").attrib.get("kind", ""):
-            limits = _range(ref.find("range_constraint"), ids)
+            limits = _range(ref.find("range_constraint"), ids, given)
             falling = ref.find("range_constraint").get("direction") == "downto"
             if limits is None:
                 return None
@@ -414,19 +441,58 @@ def _vhdl_type(port: ET.Element, ids: dict[str, ET.Element]) -> _VhdlType | None
     return None
 
 
-def _range(node: ET.Element, ids: dict[str, ET.Element]) -> tuple[int, int] | None:
-    ends = []
-    for side in ("left_limit_expr", "right_limit_expr"):
-        end = node.find(side)
-        end = ids.get(end.get("ref"), end) if end is not None else None
-        try:
-            ends.append(int(end.get("value", "").replace("_", "")) if end is not None else None)
-        except ValueError:
-            return None
+def _range(node: ET.Element, ids: dict[str, ET.Element], given: dict[str, int]) -> tuple[int, int] | None:
+    ends = [_value(node.find(side), ids, given) for side in ("left_limit_expr", "right_limit_expr")]
     return (min(ends), max(ends)) if None not in ends else None
 
 
-def _vhdl_ports(root: Path, sources: list[str], top: str, std: str
+def _rem(a: int, b: int) -> int:
+    return abs(a) % abs(b) * (-1 if a < 0 else 1)
+
+
+_SUMS: dict[str, Callable[..., int]] = {
+    "addition_operator": lambda a, b: a + b, "substraction_operator": lambda a, b: a - b,
+    "multiplication_operator": lambda a, b: a * b, "division_operator": lambda a, b: (a - _rem(a, b)) // b,
+    "remainder_operator": _rem, "modulus_operator": lambda a, b: a % b,
+    "exponentiation_operator": lambda a, b: a ** b if 0 <= b < 32 else 2**32,
+    "negation_operator": lambda a: -a, "identity_operator": lambda a: a, "absolute_operator": abs,
+}
+
+
+def _value(node: ET.Element | None, ids: dict[str, ET.Element], given: dict[str, int], depth: int = 0) -> int | None:
+    """What this expression of numbers, constants and generics is; None if it is more than that.
+    `given`: the generics that are set."""
+    node = ids.get(node.get("ref"), node) if node is not None else None
+    if node is None or depth > 50:
+        return None
+    kind = node.get("kind", "")
+    if kind == "integer_literal":
+        text = node.get("value", "").strip().replace("_", "")
+        return int(text) if re.fullmatch(r"-?\d+", text) else None
+    if kind == "parenthesis_expression":
+        return _value(node.find("expression"), ids, given, depth + 1)
+    if kind in ("simple_name", "selected_name"):
+        named = node.find("named_entity")
+        named = ids.get(named.get("ref")) if named is not None else None
+        if named is None or named.get("kind") not in ("interface_constant_declaration", "constant_declaration"):
+            return None
+        if named.get("kind") == "interface_constant_declaration" and named.get("identifier") in given:
+            return given[named.get("identifier")]
+        return _value(named.find("default_value"), ids, given, depth + 1)
+    does = node.find("implementation")
+    does = ids.get(does.get("ref")) if does is not None else None
+    if kind not in _SUMS or does is None or "*std_standard*" not in does.get("file", ""):
+        return None             # or an operator that the design declares
+    parts = [_value(node.find(tag), ids, given, depth + 1) for tag in ("left", "right", "operand")
+             if node.find(tag) is not None]
+    try:
+        out = _SUMS[kind](*parts) if None not in parts else None
+    except (ArithmeticError, TypeError):
+        return None
+    return out if out is not None and -2**31 <= out < 2**31 else None
+
+
+def _vhdl_ports(root: Path, sources: list[str], top: str, std: str, params: dict | None = None
                 ) -> dict[str, tuple[str, _VhdlType | None]]:
     """Each port, in lower case unless it is an extended identifier -> its name for a
     bench, and its type."""
@@ -438,12 +504,13 @@ def _vhdl_ports(root: Path, sources: list[str], top: str, std: str
                 and (u.get("identifier") or "").lower() == top.lower()]
     if len(entities) != 1:
         raise NotChecked(f"GHDL lists {len(entities)} entities '{top}'")
-    return {p.get("identifier").strip("\\"): (p.get("identifier"), _vhdl_type(p, ids))
+    given = {k.lower(): v for k, v in (params or {}).items()}
+    return {p.get("identifier").strip("\\"): (p.get("identifier"), _vhdl_type(p, ids, given))
             for p in entities[0].findall("port_chain/el")}
 
 
 def _vhdl_bench(todo: Plan, top: str, params: dict | None,
-                types: dict[str, tuple[str, _VhdlType | None]], table: str) -> str:
+                types: dict[str, tuple[str, _VhdlType | None]], table: str, kinds: dict[str, str]) -> str:
     wires = {p.name: f"{'i' if p.is_input else 'o'}{n}" for n, p in enumerate(todo.ports)}
     slv = "ieee.std_logic_1164.std_logic_vector"
     width = {p.name: p.width for p in todo.ports}
@@ -500,10 +567,11 @@ def _vhdl_bench(todo: Plan, top: str, params: dict | None,
         return {"bit": f"std_logic'image({wire})(2)", "one": f"bit'image({wire})(2)",
                 "boolean": f"flag({wire})"}.get(typ.kind, f"bits({wire})")
 
-    def given(val) -> str:
-        return f'"{val}"' if languages.is_string_param(val) else str(int(val))
+    def given(key: str, val) -> str:
+        text = languages.ghdl_generic(key, val, kinds)
+        return f'"{text}"' if languages.is_string_param(val) else text
 
-    generics = ", ".join(f"{k} => {given(v)}" for k, v in (params or {}).items())
+    generics = ", ".join(f"{k} => {given(k, v)}" for k, v in (params or {}).items())
     out = ["library ieee; use ieee.std_logic_1164.all;", f"entity {_BENCH} is end;", f"architecture run of {_BENCH} is"]
     out += [f"signal {wires[p.name]}: {declared(p)}"
             + (f" := {literal(p.name, todo.start[p.name])}" if p.is_input else "") + ";"
@@ -575,10 +643,12 @@ def _icarus(files: list[str], options: list[str], old_keywords: bool, bench: Cal
             todo: Plan, root: Path, what: str) -> list[str]:
     with tempfile.TemporaryDirectory(prefix="thdl_check_") as name:
         tmp = Path(name)
-        # `logic` is a name in Verilog-2005. Yosys does not define what Icarus does.
+        # `logic` is a name in Verilog-2005. Yosys does not define what Icarus does, unless
+        # the proof is about the design as Icarus reads it.
         before, after = ('`begin_keywords "1364-2005"\n', "`end_keywords\n") if old_keywords else ("", "")
         for file, text in ((_TABLE, _table(todo)), ("bench.v", bench((tmp / _TABLE).as_posix())),
-                           ("before.v", f"`undef __ICARUS__\n{before}"), ("after.v", after)):
+                           ("before.v", f"{'' if '-D__ICARUS__=1' in options else '`undef __ICARUS__'}\n{before}"),
+                           ("after.v", after)):
             (tmp / file).write_text(text, encoding="utf-8", newline="\n")
         files = [(tmp / "before.v").as_posix(), *files, (tmp / "after.v").as_posix()]
         program = tmp / "bench.vvp"
@@ -602,7 +672,7 @@ def _verilator(files: list[str], defines: list[str], include_dirs: list[str],
     with tempfile.TemporaryDirectory(prefix="thdl_check_") as name:
         tmp = Path(name)
         for file, text in ((_TABLE, _table(todo)), ("bench.v", bench((tmp / _TABLE).as_posix())),
-                           ("before.v", "".join(f"`undef {d}\n" for d in _VERILATOR_DEFINES))):
+                           ("before.v", "".join(f"`undef {d}\n" for d in _VERILATOR_DEFINES if f"-D{d}=1" not in defines))):
             (tmp / file).write_text(text, encoding="utf-8", newline="\n")
         build = tmp / "build"
         said = _run([tool("verilator"), "--binary", "--timing", "--sched-zero-delay", "-j", "1",
@@ -638,6 +708,11 @@ def _ghdl(files: list[str], std: str, bench: Callable[[str], str], todo: Plan, r
         tmp = Path(name)
         for file, text in ((_TABLE, _table(todo)), ("bench.vhd", bench((tmp / _TABLE).as_posix()))):
             (tmp / file).write_text(text, encoding="utf-8", newline="\n")
+        # GHDL makes no program from two files of one name, whatever their folders are.
+        for n, file in enumerate(files := list(files)):
+            if [Path(f).stem.lower() for f in files].count(Path(file).stem.lower()) > 1:
+                files[n] = (tmp / f"source{n}_{Path(file).name}").as_posix()
+                Path(files[n]).write_bytes((Path(root) / file).read_bytes())
         options = languages.ghdl_options(std, tmp)
         said = _run([tool("ghdl"), "-a", *options, *files, tmp / "bench.vhd"], root,
                     f"compiling {what}")
@@ -680,6 +755,7 @@ class Side:
     params: dict
     synthesis: bool = True
     yosys: bool = True
+    simulator: str = ""         # what this one defines is defined
 
 
 def check(root: Path, side: Side, tmp: Path, tag: str) -> tuple[str, str]:
@@ -708,17 +784,19 @@ def _compare(root: Path, side: Side, tmp: Path, tag: str) -> str:
     ports = _netlist_ports(text, side.top, mod, known)
     limits: dict[str, tuple[int, int]] = {}
     if vhdl:
-        types = _vhdl_ports(root, side.sources, side.top, side.std)
+        types = _vhdl_ports(root, side.sources, side.top, side.std, side.params)
         # GHDL lists `Clk` as `clk`; Yosys may keep the letters of the source.
         types.update({p.name: types[p.name.lower()] for p in ports if p.name not in types
                       and p.name.lower() in types and not types[p.name.lower()][0].startswith("\\")})
         for name in {p.name.lower() for p in ports} - {p.name for p in ports}:
             types.pop(name, None)
-        unknown = [p.name for p in ports if types.get(p.name, ("", None))[1] is None]
+        unknown = [p.name for p in ports if (typ := types.get(p.name, ("", None))[1]) is None
+                   or typ.kind == "integer" and typ.width() not in (p.width, 0)]
         if unknown or len(types) != len(ports):
             raise NotChecked("the type of port "
                              f"{(unknown or sorted(set(types) - {p.name for p in ports}))[0]}"
                              " (use a wrapper with std_logic ports)")
+        kinds = languages.vhdl_generics(root, side.sources, side.top, side.std) if side.params else {}
         limits = {p.name: types[p.name][1].limits for p in ports
                   if p.is_input and types[p.name][1].kind == "integer"}
     todo, unread = plan(mod, known, ports, limits), []
@@ -726,12 +804,13 @@ def _compare(root: Path, side: Side, tmp: Path, tag: str) -> str:
     if vhdl:
         def source() -> list[str]:
             return _ghdl(side.sources, side.std,
-                         lambda table: _vhdl_bench(todo, side.top, side.params, types, table),
+                         lambda table: _vhdl_bench(todo, side.top, side.params, types, table, kinds),
                          todo, root, "the source")
     else:
         # The same names as in the proof. Only SystemVerilog gives a variable its
         # start value without an edge at time 0, which the proof does not have either.
-        defines = [*(["-DYOSYS=1"] if side.yosys else []), *(["-DSYNTHESIS=1"] if side.synthesis else [])]
+        defines = [f"-D{name}=1" for name, on in (
+            ("YOSYS", side.yosys), ("SYNTHESIS", side.synthesis), (side.simulator, side.simulator)) if on]
         files, old = languages.icarus_sources(side.sources), side.language == "verilog"
 
         def source() -> list[str]:
@@ -792,7 +871,7 @@ def _both(one: Callable[[], list[str]], two: Callable[[], list[str]]) -> tuple[l
 
 
 def _difference(todo: Plan, source: list[str], netlist: list[str]) -> str:
-    known = 0
+    unknown = set(range(sum(p.width for p in todo.outputs)))       # the bits that no step has compared
     now = dict(todo.start)
     for n, (a, b) in enumerate(zip(source, netlist, strict=False)):
         change = todo.steps[n - 1] if n else {}
@@ -811,10 +890,26 @@ def _difference(todo: Plan, source: list[str], netlist: list[str]) -> str:
                 return (f"at step {n} of a random simulation the source has {port.name}="
                         f"{port.width}'b{one} and its netlist {port.width}'b{two}, "
                         f"with {shown or 'no inputs'}")
-        known += sum(p != "x" and q != "x" for p, q in zip(a, b, strict=True))
+        unknown -= {i for i in unknown if a[i] != "x" and b[i] != "x"}
     if min(len(source), len(netlist)) <= (todo.needed or len(todo.steps)):
         raise NotChecked(f"the simulation stopped after {min(len(source), len(netlist))} of "
                          f"{len(todo.steps) + 1} steps")
-    if not known:
-        raise NotChecked("the outputs were never known in simulation")
+    if unknown:
+        raise NotChecked(f"{_named_bits(todo.outputs, unknown)} always x in simulation, so nothing could be "
+                         "compared there (a start value or a reset in the source helps)")
     return ""
+
+
+def _named_bits(ports: list[Port], bits: set[int]) -> str:
+    """These bits of a sample, which has the highest bit of the first port first."""
+    out, at = [], 0
+    for port in ports:
+        mine = sorted(port.width - 1 - (i - at) for i in bits if at <= i < at + port.width)
+        at += port.width
+        if mine:
+            part = "" if len(mine) == port.width else f"[{mine[0]}]" if len(mine) == 1 \
+                else f"[{mine[-1]}:{mine[0]}]" if mine[-1] - mine[0] == len(mine) - 1 \
+                else f" (bits {', '.join(map(str, mine[:8]))}{', ...' if len(mine) > 8 else ''})"
+            out.append(port.name + part)
+    more = f" and {len(out) - 4} more outputs" if len(out) > 4 else ""
+    return f"{', '.join(out[:4])}{more} {'is' if len(out) == 1 else 'are'}"

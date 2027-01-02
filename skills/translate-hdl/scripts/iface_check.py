@@ -22,7 +22,8 @@ fails outright if ports are wired wrong.
 SystemVerilog ports are NOT parsed by regex: a port of a struct, enum or other
 named type would be missed. They are read from the design as slang elaborates
 it, so a packed struct is one port of its full width. Needs Yosys with
-``read_slang``; without it this layer SKIPs. Parameter names are not compared.
+``read_slang``; without it this layer SKIPs. Verilog ports are read by Yosys too where
+they depend on a macro, an `` `ifdef `` or an included file.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ from _common import (
     resolve_include_dirs,
     resolve_sources,
 )
+from manifest import number
 
 
 @dataclass(frozen=True)
@@ -119,6 +121,19 @@ def _verilog_ports(text: str) -> dict[str, Port]:
     return ports
 
 
+def needs_preprocessor(text: str, top: str) -> bool:
+    """Whether the ports of this Verilog module depend on a directive, or have a name of
+    their own beside what they connect (`.q(r)`)."""
+    text = _strip_comments(text, "//")
+    found = re.findall(rf"\b(?:macro)?module\s+{re.escape(top)}(?![\w$])(.*?)\bendmodule\b", text, re.DOTALL)
+    if len(found) != 1:
+        return "`" in text
+    head = found[0].partition(";")[0]
+    if re.search(r"\(\s*\.|,\s*\.", head) or "`" in head:
+        return True
+    return not re.search(r"\b(?:input|output|inout)\b", head) and "`" in found[0]
+
+
 def parse_verilog(text: str, top: str) -> tuple[dict[str, Port], dict[str, str]]:
     text = re.sub(r"\(\*(?!\s*\)).*?\*\)", " ", _strip_comments(text, "//"), flags=re.DOTALL)
     # Both arms of an `ifdef count, as only the front ends know what is defined.
@@ -150,6 +165,8 @@ def parse_verilog(text: str, top: str) -> tuple[dict[str, Port], dict[str, str]]
     return ports, params
 
 
+_NAME = r"(?:\\(?:[^\\\n]|\\\\)+\\|\w+)"       # `\in\` is an extended identifier
+
 # With one element for each bit. Of another type `x(3 downto 0)` has 4 elements of any size.
 _VECTOR = r"(?:\w+\s*\.\s*)*(?:std_u?logic_vector|(?:u_|unresolved_)?(?:un)?signed|bit_vector)"
 
@@ -165,16 +182,16 @@ def parse_vhdl(text: str, top: str) -> tuple[dict[str, Port], dict[str, str]]:
     gm = re.search(r"\bgeneric\s*\((.*?)\)\s*;", body, re.DOTALL | re.IGNORECASE)
     if gm:
         for line in gm.group(1).split(";"):
-            gmatch = re.match(r"\s*(\w+)\s*:", line)
-            if gmatch:
-                params[gmatch.group(1)] = ""
+            gmatch = re.match(r"\s*(?:constant\s+)?(\w+(?:\s*,\s*\w+)*)\s*:[^:=]*(?::=(.*))?$", line, re.DOTALL | re.IGNORECASE)
+            for name in gmatch.group(1).split(",") if gmatch else ():
+                params[name.strip()] = (gmatch.group(2) or "").strip()
 
     ports: dict[str, Port] = {}
     pm = re.search(r"\bport\s*\((.*)\)\s*;", body, re.DOTALL | re.IGNORECASE)
     if pm:
         depth_text = pm.group(1)
         for decl in re.split(r";", depth_text):
-            dmatch = re.match(r"\s*(?:signal\s+)?([\w\s,]+?)\s*:\s*(?:(in|out|inout|buffer)\b)?\s*([^:]*)",
+            dmatch = re.match(rf"\s*(?:signal\s+)?({_NAME}(?:\s*,\s*{_NAME})*)\s*:\s*(?:(in|out|inout|buffer)\b)?\s*([^:]*)",
                               decl, re.DOTALL | re.IGNORECASE)
             if not dmatch:
                 continue
@@ -186,7 +203,7 @@ def parse_vhdl(text: str, top: str) -> tuple[dict[str, Port], dict[str, str]]:
                 width = abs(int(wm.group(1)) - int(wm.group(2))) + 1
             elif re.search(r"\bstd_u?logic\b", typ, re.IGNORECASE) and "(" not in typ:
                 width = 1
-            for name in (n.strip() for n in names.split(",")):
+            for name in (n.strip("\\") for n in re.findall(_NAME, names)):
                 if name:
                     ports[name] = Port(name, direction, width, typ.split("(")[0].strip())
     return ports, params
@@ -200,6 +217,10 @@ def _sources_text(root: Path, side: dict) -> str:
 PARSERS = {"verilog": parse_verilog, "vhdl": parse_vhdl}
 
 
+class _Unread(Exception):
+    """Only a tool that is not here reads the ports of this module."""
+
+
 def _read_top(root: Path, side: dict, params: dict) -> tuple[dict[str, Port], dict[str, str], str]:
     lang = side["language"].lower()
     top = side["top"]
@@ -208,9 +229,37 @@ def _read_top(root: Path, side: dict, params: dict) -> tuple[dict[str, Port], di
         elaborated = languages.get(lang).ports(
             root, top, sources, params=params, std=languages.side_std(side),
             include_dirs=resolve_include_dirs(root, side))
-        return {n: Port(n, d, w) for n, (d, w) in elaborated.items()}, {}, lang
-    ports, params = PARSERS[lang](_sources_text(root, side), top)
+        return {n: Port(n, d, w) for n, (d, w) in elaborated.items()}, _parameters(root, side), lang
+    text = _sources_text(root, side)
+    if lang == "verilog" and needs_preprocessor(text, top):
+        try:
+            elaborated = languages.get(lang).ports(root, top, sources, params=params,
+                                                   include_dirs=resolve_include_dirs(root, side))
+        except RuntimeError as exc:     # Verilog that only other tools read: no fault of the design
+            raise _Unread(f"the ports of '{top}' depend on a directive or a port expression, "
+                          f"and Yosys could not read them: {exc}") from exc
+        return {n: Port(n, d, w) for n, (d, w) in elaborated.items()}, _parameters(root, side), lang
+    ports, params = PARSERS[lang](text, top)
     return ports, params, lang
+
+
+def _parameters(root: Path, side: dict) -> dict[str, str]:
+    """What the source says of the parameters of a design whose ports come from elsewhere."""
+    try:
+        return parse_verilog(_sources_text(root, side), side["top"])[1]
+    except ValueError:
+        return {}
+
+
+def _other_parameters(gold: dict[str, str], cand: dict[str, str]) -> str:
+    """How the parameters of the two sides differ, which a proof of some values does not show."""
+    said = [f"only the {side} has {', '.join(sorted(own.keys() - other.keys()))}"
+            for side, own, other in (("golden", gold, cand), ("candidate", cand, gold)) if own.keys() - other.keys()]
+    for name in sorted(gold.keys() & cand.keys()):
+        one, two = (number(text) if (text := side[name]) else None for side in (gold, cand))
+        if None not in (one, two) and one != two:
+            said.append(f"the default of {name} is {gold[name]} in the golden and {cand[name]} in the candidate")
+    return "; ".join(said)
 
 
 def _record_fields(text: str, typ: str) -> dict[str, str] | None:
@@ -274,12 +323,18 @@ def check(manifest_path: str) -> LayerResult:
     root = manifest_root(manifest_path)
     res = LayerResult("L0 interface", PASS)
 
-    gp, gpar, glang = _read_top(root, man["golden"], elaboration_params(man, "golden"))
-    cp, cpar, clang = _read_top(root, man["candidate"],
-                                elaboration_params(man, "candidate"))
+    try:
+        gp, gpar, glang = _read_top(root, man["golden"], elaboration_params(man, "golden"))
+        cp, cpar, clang = _read_top(root, man["candidate"],
+                                    elaboration_params(man, "candidate"))
+    except _Unread as exc:
+        res.status, res.detail = SKIP, str(exc)
+        return res
 
     iface = man.get("interface") or {}
-    port_map: dict[str, str] = iface.get("port_map") or {}  # golden -> candidate
+    # golden -> candidate; a name may be written as in its source (`\in\`)
+    port_map = {str(g).replace("\\", "").strip(): str(c).replace("\\", "").strip()
+                for g, c in (iface.get("port_map") or {}).items()}
 
     if not port_map:
         # Direct name-based comparison.
@@ -349,16 +404,17 @@ def check(manifest_path: str) -> LayerResult:
 
     # Parameters: names should correspond (values/types may legitimately differ,
     # e.g. VHDL real generics -> precomputed Verilog integers).
-    if not (glang != clang and not port_map):
-        gset, cset = set(gpar), set(_as_golden(gpar, cpar) if "vhdl" in (glang, clang) else cpar)
-        if gset and cset and gset != cset:
-            res.add("parameters", SKIP,
-                    f"golden={sorted(gset)} candidate={sorted(cset)} (review: may be intentional)")
+    cpar = _as_golden(gpar, cpar) if "vhdl" in (glang, clang) else cpar
+    gset, cset = set(gpar), set(cpar)
+    if (glang == clang or port_map) and "systemverilog" not in (glang, clang) and gset and cset and gset != cset:
+        res.add("parameters", SKIP,
+                f"golden={sorted(gset)} candidate={sorted(cset)} (review: may be intentional)")
+    elif other := _other_parameters(gpar, cpar):
+        res.add("parameters", PASS, f"NOTE: {other}. That may be intended, but Layer 2 proves only the values in the "
+                                    "manifest: whoever instantiates the candidate with other ones should know")
 
     res.status = res.rollup()
     res.detail = f"{glang}:{man['golden']['top']} vs {clang}:{man['candidate']['top']}"
-    if "systemverilog" in (glang, clang):
-        res.detail += " (SystemVerilog parameter names not compared)"
     return res
 
 

@@ -1323,6 +1323,25 @@ def _literal(text: object) -> int | str | None:
     return -val if m.group(1) else val
 
 
+def number_params(root: dict | None, instance: str, names: list[str]) -> list[str]:
+    """Those of these parameters of `instance` whose value is no string, as far as it tells."""
+    body = next((n["body"] for n in _nodes(root or {}) if n.get("kind") == "Instance"
+                 and n.get("name") == instance and isinstance(n.get("body"), dict)), {})
+    by_addr = {n["addr"]: n for n in _nodes(root or {}) if "addr" in n}
+
+    def text(node: dict, depth: int = 0) -> bool:
+        """Whether a string is in this value, or in a constant it is made of, or may be."""
+        if node.get("type") == "string" or depth > 20 or not isinstance(node.get("initializer"), dict):
+            return True
+        parts = list(_nodes(node["initializer"]))
+        named = [by_addr.get(_addr(p["symbol"])) for p in parts if "symbol" in p]
+        return any(p.get("kind") == "StringLiteral" for p in parts) or any(
+            n is None or text(n, depth + 1) for n in named)
+
+    return [n["name"] for n in body.get("members", []) if isinstance(n, dict)
+            and n.get("kind") == "Parameter" and n["name"] in names and not text(n)]
+
+
 def check_params(root: dict | None, instance: str, params: dict) -> dict[str, str | None]:
     """Refuse values that `instance` did not get exactly.
 

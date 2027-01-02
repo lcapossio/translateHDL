@@ -431,3 +431,253 @@ def test_inverted_wire_is_found(tmp_path):
             "always @(posedge clk) if (rst) g <= 0; else g <= s ^ b; endmodule\n")
     for candidate, want in (("~(g ^ g)", FAIL), ("g & ~g", PASS)):
         _is(tmp_path, {"g.v": text % "g ^ g", "c.v": text % candidate}, "g.v", "c.v", want)
+
+
+# --- the golden next to itself, more than the lines it stands on -------------------
+ADD_K = "module m(input [3:0] a, output [3:0] y); assign y = a + %s; endmodule\n"
+ADD_K_VHDL = (USE + "use work.p.all;\nentity m is port(a: in std_logic_vector(3 downto 0); y: out std_logic_vector(3 downto 0)); end;\n"
+              "architecture r of m is begin y <= std_logic_vector(unsigned(a) + K); end;\n")
+WIDE = "module %s #(parameter W = 8)(input clk, input [W-1:0] d, output reg [W-1:0] q); always @(posedge clk) q <= %sd; endmodule\n"
+OWN = {
+    "package": ({"m.sv": "import p::*;\n" + ADD_K % "K", "p1.sv": "package p; parameter K = 1; endpackage\n",
+                 "p2.sv": "package p; parameter K = %d; endpackage\n"}, ["p1.sv", "m.sv"], ["p2.sv", "m.sv"]),
+    "vhdl package": ({"m.vhd": ADD_K_VHDL, "p1.vhd": "package p is constant K: integer := 1; end;\n",
+                      "p2.vhd": "package p is constant K: integer := %d; end;\n"}, ["p1.vhd", "m.vhd"], ["p2.vhd", "m.vhd"]),
+    "define": ({"m.v": ADD_K % "`K", "p1.v": "`define K 1\n", "p2.v": "`define K %d\n"}, ["p1.v", "m.v"], ["p2.v", "m.v"]),
+    "header": ({"m.v": '`include "k.vh"\n' + ADD_K % "`K", "one/k.vh": "`define K 1\n", "two/k.vh": "`define K %d\n"},
+               {"sources": ["m.v"], "include_dirs": ["one"]}, {"sources": ["m.v"], "include_dirs": ["two"]}),
+    "architecture": ({"e.vhd": USE + "entity m is port(a: in unsigned(3 downto 0); y: out unsigned(3 downto 0)); end;\n",
+                      "a1.vhd": USE + "architecture r of m is begin y <= a + 1; end;\n",
+                      "a2.vhd": USE + "architecture r of m is begin y <= a + %d; end;\n"}, ["e.vhd", "a1.vhd"], ["e.vhd", "a2.vhd"]),
+}
+
+
+@needs_yosys
+@pytest.mark.parametrize("name", OWN)
+def test_sides_may_share_all_but_one_file(tmp_path, name):
+    files, golden, candidate = OWN[name]
+    if name == "package":
+        needs_slang_now()
+    if ".vhd" in str(files) and not have("ghdl"):
+        pytest.skip("needs ghdl")
+    for value, want in ((1, PASS), (2, FAIL)):
+        res = formal_equiv.prove(_write(tmp_path, {n: t.replace("%d", str(value)) for n, t in files.items()},
+                                        golden, candidate))
+        assert res.status == want and not res.is_error(), (value, res.items)
+
+
+def needs_slang_now():
+    if needs_slang.mark.args[0]:
+        pytest.skip("needs read_slang")
+
+
+ITSELF = {
+    "set to its default": ("verilog", "verilog", {"golden": {"W": 8}, "candidate": {}}),
+    "set on one side": ("verilog", "verilog", {"golden": {}, "candidate": {"W": 8}}),
+    "two languages": ("verilog", "systemverilog", {}),
+    "two languages and a value": ("systemverilog", "verilog", {"golden": {"W": 8}, "candidate": {}}),
+}
+
+
+@needs_yosys
+@pytest.mark.parametrize("name", ITSELF)
+def test_forgotten_candidate_top_is_noticed_however_it_is_written(tmp_path, name):
+    one, two, config = ITSELF[name]
+    if "systemverilog" in (one, two):
+        needs_slang_now()
+    files = {"o.v": WIDE % ("old", ""), "n.v": WIDE % ("newer", "~")}
+    sides = ({"sources": ["o.v"], "top": "old", "language": one}, {"sources": ["n.v", "o.v"], "top": "newer", "language": two})
+    module = {"name": "old", **({"configs": [config]} if config else {})}
+    res = formal_equiv.prove(_write(tmp_path, files, *sides, module=[module]))
+    assert res.is_error() and "candidate_top" in str(res.items), res.items
+    res = formal_equiv.prove(_write(tmp_path, files, *sides, module=[{**module, "candidate_top": "newer"}]))
+    assert res.status == FAIL and not res.is_error(), res.items
+
+
+@needs_yosys
+def test_one_module_may_hold_both_designs(tmp_path):
+    """A parameter chooses, by a `generate` or in an expression."""
+    for body in ("generate if (NEW) assign y = a %s b; else assign y = b + a; endgenerate",
+                 "assign y = NEW ? a %s b : b + a;"):
+        for operator, want in (("+", PASS), ("-", FAIL)):
+            text = f"module m #(parameter NEW = 0)(input [3:0] a, b, output [3:0] y); {body % operator} endmodule\n"
+            res = formal_equiv.prove(_write(tmp_path, {"m.v": text}, "m.v", "m.v", module={
+                "configs": [{"golden": {"NEW": 0}, "candidate": {"NEW": 1}}]}))
+            assert res.status == want and not res.is_error(), (body, operator, res.items)
+
+
+# --- what a wrapper hides ----------------------------------------------------------
+LATCHED = ("module m(input clk, start, stop, input [3:0] d, output reg run, output [3:0] q);\n"
+           "always @(posedge clk) if (stop) run <= 0; else if (start) run <= 1; assign q = %s; endmodule\n")
+AROUND = ("module w(input clk, c_start, c_stop, input [3:0] d, output run%s);\n%s\n"
+          "m u(.clk(clk), .start(%s), .stop(%s), .d(d), .run(run)%s); endmodule\n")
+WRAPPED = {
+    "all": (", output [3:0] q", "", "c_start", "c_stop", ", .q(q)", ""),
+    "by a wire": (", output [3:0] q", "wire [3:0] t; wire s = c_start; assign q = t;", "s", "c_stop", ", .q(t)", ""),
+    "open": ("", "", "c_start", "c_stop", ", .q()", "'q'"),
+    "left out": ("", "", "c_start", "c_stop", "", "'q'"),
+    "unread": ("", "wire [3:0] t;", "c_start", "c_stop", ", .q(t)", "'q'"),
+    "in part": (", output [3:0] q", "wire [3:0] t; assign q = {1'b0, t[2:0]};", "c_start", "c_stop", ", .q(t)", "'q'"),
+    "swapped": (", output [3:0] q", "", "c_stop", "c_start", ", .q(q)", "'start'"),
+}
+
+
+@needs_yosys
+@pytest.mark.parametrize("name", WRAPPED)
+def test_wrapper_hides_nothing(tmp_path, name):
+    ports, body, start, stop, pin, said = WRAPPED[name]
+    other = LATCHED.replace("start", "c_start").replace("stop", "c_stop") % "d"
+    if not ports:
+        other = other.replace(", output [3:0] q", "").replace("assign q = d;", "")
+    if name == "swapped":
+        other = other.replace("if (c_stop)", "if (x)").replace("if (c_start)", "if (c_stop)").replace("if (x)", "if (c_start)")
+    files = {"g.v": LATCHED % "d", "w.v": AROUND % (ports, body, start, stop, pin), "c.v": other}
+    res = formal_equiv.prove(_write(tmp_path, files, "g.v", "c.v", module={"golden_top": "w", "wrapper": "w.v"},
+                                    interface={"port_map": {"start": "c_start", "stop": "c_stop"}}))
+    assert (res.is_error() and said in str(res.items)) if said else res.status == PASS, res.items
+
+
+@needs_yosys
+@needs_ghdl
+@pytest.mark.parametrize(("line", "said"), (
+    ("q <= o.data; v <= o.valid;", ""), ("q <= o.data; v <= '1';", "valid"), ("q <= o.data(3 downto 1) & '0'; v <= o.valid;", "data")))
+def test_wrapper_of_records_hides_nothing(tmp_path, line, said):
+    package = "package p is type t is record valid: std_logic; data: std_logic_vector(3 downto 0); end record; end;\n"
+    lib = "library ieee; use ieee.std_logic_1164.all;\n"
+    files = {"g.vhd": f"{lib}{package}{lib}use work.p.all;\nentity m is generic (N: integer := 1); port(i: in t; o: out t); end;\n"
+                      "architecture r of m is begin o <= i; end;\n",
+             "w.vhd": f"{lib}use work.p.all;\nentity w is port(i_valid: in std_logic; i_data: in std_logic_vector(3 downto 0);\n"
+                      "q: out std_logic_vector(3 downto 0); v: out std_logic); end;\narchitecture r of w is signal o: t; begin\n"
+                      f"{line} u: entity work.m generic map (N => 2) port map (i.valid => i_valid, i.data => i_data, o => o); end;\n",
+             "c.v": "module m(input i_valid, input [3:0] i_data, output [3:0] q, output v);\n"
+                    "assign q = i_data, v = i_valid; endmodule\n"}
+    res = formal_equiv.prove(_write(tmp_path, files, "g.vhd", "c.v", module={"golden_top": "w", "wrapper": "w.vhd"},
+                                    interface={"port_map": {"i.valid": "i_valid", "i.data": "i_data", "o.data": "q", "o.valid": "v"}}))
+    assert (res.is_error() and said in str(res.items)) if said else res.status == PASS, res.items
+
+
+@needs_yosys
+def test_map_against_the_names_is_refused(tmp_path):
+    files = {"g.v": "module m(input a, b, output x, y); assign x = a, y = ~b; endmodule\n"}
+    files["c.v"] = files["g.v"].replace("x = a, y = ~b", "y = !b, x = a")
+    _is(tmp_path, files, "g.v", "c.v", PASS, interface={"port_map": {"a": "a", "x": "x"}})
+    res = formal_equiv.prove(_write(tmp_path, files, "g.v", "c.v", interface={"port_map": {"a": "b", "b": "a"}}))
+    assert res.is_error() and "port_map says" in str(res.items), res.items
+
+
+# --- what only a simulator reads, and where headers are named ------------------------
+@needs_yosys
+@pytest.mark.parametrize("name", ("__ICARUS__", "VERILATOR"))
+def test_code_for_a_simulator_is_compared(tmp_path, name):
+    text = ("module m(input clk, d, output reg q);\nalways @(posedge clk)\n`ifdef %s\nq <= %s;\n`else\nq <= %s;\n"
+            "`endif\nendmodule\n")
+    files = {"g.v": text % (name, "d", "d"), "same.v": text % (name, "!(!d)", "d"), "other.v": text % (name, "!d", "d"),
+             "own.v": text % (name, "$no_such(d)", "d")}
+    _is(tmp_path, files, "g.v", "same.v", PASS)
+    _is(tmp_path, files, "g.v", "other.v", FAIL, f"with {name} defined")
+    _is(tmp_path, files, "g.v", "own.v", SKIP, f"what only {name} reads")
+
+
+@needs_yosys
+def test_header_named_after_other_code_counts(tmp_path):
+    files = {"g.v": 'module m(input a, output y); `include "h.vh"\nassign y = `F; endmodule\n',
+             "h.vh": "`ifdef SYNTHESIS\n`define F a\n`else\n`define F ~a\n`endif\n",
+             "c.v": "module m(input a, output y); assign y = a; endmodule\n"}
+    _is(tmp_path, files, "g.v", "c.v", FAIL, "without SYNTHESIS defined")
+
+
+# --- names of instances --------------------------------------------------------------
+GATED = ("module keep(input c, d, output reg q); always @(posedge c) q <= d; endmodule\n"
+         "module m(input clk, d, en, output q); keep %s(.c(clk), .d(%s), .q(q)); endmodule\n")
+
+
+@needs_yosys
+@pytest.mark.parametrize("instance", ("clk_gate", "clk_gold", "en_gate", "q_gate"))
+def test_instance_named_like_a_side_of_a_signal_is_compared(tmp_path, instance):
+    files = {"g.v": GATED % (instance, "d & en"), "same.v": GATED % ("other", "!(!d | !en)"),
+             "too.v": GATED % (instance, "en & d"), "not.v": GATED % (instance, "d | en")}
+    _is(tmp_path, files, "g.v", "same.v", PASS)
+    _is(tmp_path, files, "g.v", "too.v", PASS)
+    _is(tmp_path, files, "g.v", "not.v", FAIL, "counterexample")
+
+
+# --- ports that a directive makes, and names of any letters ---------------------------
+DIRECT = "module m(input clk, input [3:0] d, output [3:0] q); assign q = d; endmodule\n"
+MADE = {
+    "ifdef": "module m(input clk,\n`ifdef NO_SUCH\ninput scan, output so,\n`endif\ninput [3:0] d, output [3:0] q); assign q = d; endmodule\n",
+    "macro": "`define CLOCK input clk\nmodule m(`CLOCK, input [3:0] d, output [3:0] q); assign q = d; endmodule\n",
+    "width": "`define W 4\nmodule m(input clk, input [`W-1:0] d, output [`W-1:0] q); assign q = d; endmodule\n",
+    "header": '`include "h.vh"\nmodule m(`PORTS); assign q = d; endmodule\n',
+    "in the body": "module m(clk, d, q); input clk;\n`ifdef NO_SUCH\ninput [7:0] d;\n`else\ninput [3:0] d;\n`endif\noutput [3:0] q; assign q = d; endmodule\n",
+    "two modules": "`ifdef NO_SUCH\nmodule m(input scan); endmodule\n`else\n" + DIRECT + "`endif\n",
+}
+
+
+@needs_yosys
+@pytest.mark.parametrize("name", MADE)
+def test_ports_that_a_directive_makes_are_read(tmp_path, monkeypatch, capsys, name):
+    files = {"g.v": MADE[name], "h.vh": "`define PORTS input clk, input [3:0] d, output [3:0] q\n", "c.v": DIRECT,
+             "more.v": DIRECT.replace("input clk,", "input clk, scan,")}
+    man = _write(tmp_path, files, "g.v", "c.v")
+    res = iface_check.check(man)
+    assert res.status == PASS, res.items
+    assert iface_check.check(_write(tmp_path, files, "g.v", "more.v")).status == FAIL
+    monkeypatch.setenv("YOSYS", "no-such-yosys")
+    code, out = _run(monkeypatch, capsys, man, "--only", "L0")
+    assert code != 0 and "SKIP" in out and "FAIL" not in out.replace("RESULT: FAIL", ""), out
+
+
+@needs_yosys
+def test_ports_that_yosys_cannot_read_are_not_compared(tmp_path, monkeypatch, capsys):
+    """A port with a name of its own beside what it connects is Verilog, and not that of Yosys."""
+    text = "module m(.clk(clk), .d(d), .q(r)); input clk; input [3:0] d; output [3:0] r; assign r = d; endmodule\n"
+    code, out = _run(monkeypatch, capsys, _write(tmp_path, {"g.v": text, "c.v": DIRECT}, "g.v", "c.v"), "--only", "L0")
+    assert code == 77 and "could not read them" in out and "FAIL" not in out, out
+
+
+@needs_yosys
+@needs_ghdl
+def test_extended_identifiers_are_ports(tmp_path, monkeypatch, capsys):
+    files = {"g.v": "module m(input in, input [1:0] \\out , output y, z); assign y = in & out[0], z = out[1]; endmodule\n",
+             "c.vhd": USE + "entity m is port(\\in\\: in std_logic; \\out\\ : in std_logic_vector(1 downto 0); y, \\z\\: out std_logic); end;\n"
+                      "architecture r of m is begin y <= \\in\\ and \\out\\(0); \\z\\ <= \\out\\(1); end;\n"}
+    for given in {}, {"interface": {"port_map": {"in": "\\in\\", "\\out ": "\\out\\"}}}:
+        manifest = _write(tmp_path, files, "g.v", "c.vhd", **given)
+        assert iface_check.check(manifest).status == PASS
+        code, out = _run(monkeypatch, capsys, manifest, "--strict")
+        if "yosys could not build the candidate" in out:
+            pytest.skip("this GHDL writes such a name without the space that ends it in Verilog")
+        assert code == 0, out
+    files["c.vhd"] = files["c.vhd"].replace("and", "or")
+    _is(tmp_path, files, "g.v", "c.vhd", FAIL, "counterexample")
+
+
+# --- a search that does not end --------------------------------------------------------
+@needs_yosys
+def test_search_that_takes_too_long_is_stopped(tmp_path, monkeypatch):
+    """It is no proof, no bounded one either, and a difference that a shorter one finds counts."""
+    regs = ("module m(input clk, we, input [1:0] wa, ra, input [3:0] wd, output [3:0] rd); reg [3:0] r [0:3];\n"
+            "integer i; initial for (i = 0; i < 4; i = i + 1) r[i] = 0;\n"
+            "always @(posedge clk) if (we) r[wa] <= wd; assign rd = r[ra]; endmodule\n")
+    flat = ("module m(input clk, we, input [1:0] wa, ra, input [3:0] wd, output [3:0] rd); reg [15:0] s = 0;\n"
+            "always @(posedge clk) if (we) s[4*(3-wa) +: 4] <= wd; assign rd = s[4*(3-ra) +: 4]%s; endmodule\n")
+    real, seen = formal_equiv._run_logged, []
+
+    def slow(root, script, logs, timeout=None):
+        if "bounded" in logs:
+            seen.append(timeout)
+            if len(seen) < len(slow.stop) + 1:
+                return f"{formal_equiv._STOPPED} {timeout:g} s", dict.fromkeys(logs)
+        return real(root, script, logs, timeout)
+
+    monkeypatch.setattr(formal_equiv, "_run_logged", slow)
+    for tail, stop, depth, want, said in (("", 1, 0, SKIP, "stopped after 60 s"), ("", 1, 30, SKIP, "neither proven nor refuted"),
+                                          ("", 4, 30, SKIP, "shorter ones too"), (" ^ wd", 1, 30, FAIL, "counterexample")):
+        slow.stop, seen[:] = range(stop), []
+        man = _write(tmp_path, {"g.v": regs, "c.v": flat % tail}, "g.v", "c.v")
+        given = yaml.safe_load(Path(man).read_text(encoding="utf-8"))
+        given["formal"] |= {"bounded_depth": depth, "induct_depth": 2, "search_timeout_s": 300}
+        Path(man).write_text(yaml.safe_dump(given), encoding="utf-8")
+        res = formal_equiv.prove(man)
+        assert res.status == want and said in str(res.items), (tail, stop, depth, res.items)
+        assert seen[0] == (300 if depth else 60), seen

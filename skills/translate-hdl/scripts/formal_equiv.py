@@ -101,15 +101,18 @@ from __future__ import annotations
 import re
 import subprocess
 import tempfile
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, partial
 from pathlib import Path
 
 import languages
 import netlist_check
+import rtlil
 import source_check
+import wrapper_check
 from _common import (
     BOUNDED,
     COULD_NOT_RUN,
@@ -136,14 +139,15 @@ from _common import (
 @dataclass(frozen=True)
 class View:
     """What a Verilog or SystemVerilog source finds defined. Yosys defines both, another
-    synthesis tool only SYNTHESIS, and a simulator none."""
+    synthesis tool only SYNTHESIS, and a simulator none but a name of its own."""
     synthesis: bool = True
     yosys: bool = True
+    simulator: str = ""         # one of languages.SIMULATORS
 
     def text(self, asked: list[str]) -> str:
         """`asked`: the names that the sources ask for."""
-        defined = {"SYNTHESIS": self.synthesis, "YOSYS": self.yosys}
-        on, off = ([n for n in asked if defined[n] is is_on] for is_on in (True, False))
+        defined = {"SYNTHESIS": self.synthesis, "YOSYS": self.yosys, self.simulator: True}
+        on, off = ([n for n in asked if defined.get(n, False) is is_on] for is_on in (True, False))
         return (f"with {' and '.join(on)}" + (f" but not {' and '.join(off)}" if off else "")
                 if on else f"without {' and '.join(off)}") + " defined"
 
@@ -163,7 +167,7 @@ def _read_cmds(root: Path, side: dict, top: str, params: dict, tmp: Path,
     workdir.mkdir(exist_ok=True)
     return lang.yosys_read(root, top, sources, params=params, std=std, workdir=workdir,
                            include_dirs=resolve_include_dirs(root, side),
-                           synthesis=view.synthesis, yosys=view.yosys)
+                           synthesis=view.synthesis, yosys=view.yosys, simulator=view.simulator)
 
 
 CLOCK_MODELS = ("clk2fflogic", "global")
@@ -614,7 +618,9 @@ def _side_prep(cmds: list[str], top: str, name: str, clock_model: str,
     demote = ([f"cd {top}", *(f"rename {old} {new}" for old, new in renames), "cd .."]
               if renames else [])
     return [
-        *_normalize(cmds, top, clock_model, proc=proc), *demote, "rename -unescape", opt,
+        *_normalize(cmds, top, clock_model, proc=proc), *demote,
+        # equiv_make calls them `x_gold` and `x_gate`: an instance `clk_gate` would meet `clk`.
+        "rename -hide c:*", "rename -unescape", opt,
         f"rename {top} {name}", f"design -stash {name}",
     ]
 
@@ -692,6 +698,9 @@ def _point_miter(path: Path) -> list[str]:
 # Seconds for a search that knows x, which is far slower than one that does not.
 # A limit on the process: YoWASP ignores `sat -timeout`.
 _X_TIMEOUT = 60
+# For a search without x, if `formal.search_timeout_s` does not say. With many memories it may
+# never end.
+_SEARCH_TIMEOUT = 600
 # Solver steps to try when the full depth takes too long.
 _X_DEPTH = 20
 
@@ -897,6 +906,9 @@ _SAT_OK_RE = re.compile(r"^\s*SAT proof finished - no model found: SUCCESS!\s*$"
 _SAT_FAIL_RE = re.compile(r"^\s*SAT proof finished - model found: FAIL!\s*$", re.MULTILINE)
 
 
+_STOPPED = "stopped after"
+
+
 def _run_logged(root: Path, script: str, logs: dict[str, Path],
                 timeout: float | None = None) -> tuple[str, dict[str, str | None]]:
     # Run one yosys script; return its whole log (for error messages only) and
@@ -907,7 +919,7 @@ def _run_logged(root: Path, script: str, logs: dict[str, Path],
         _, log = run_output([tool("yosys"), "-"], root,
                             input_text=scratch_script(script, root), timeout=timeout)
     except subprocess.TimeoutExpired:
-        return f"stopped after {timeout:g} s", dict.fromkeys(logs)
+        return f"{_STOPPED} {timeout:g} s", dict.fromkeys(logs)
     return log, {k: f.read_text(encoding="utf-8") if f.exists() else None
                  for k, f in logs.items()}
 
@@ -930,8 +942,8 @@ def _final_port_mismatch(got: dict[str, str | None]) -> str | None:
 def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
                  gparams: dict, cparams: dict, tmp: Path,
                  wrapper: str | None, induct_depth: int,
-                 bounded_depth: int, clock_model: str,
-                 view: View = View()) -> tuple[str, str, dict[str, str]]:
+                 bounded_depth: int, clock_model: str, search_timeout: float = _SEARCH_TIMEOUT,
+                 view: View = View(), module: str = "") -> tuple[str, str, dict[str, str]]:
     """(status, detail, side -> why its netlist was not simulated next to its source)"""
     gold = _read_cmds(root, man["golden"], gold_top, gparams, tmp, wrapper, "gold", view)
     gate = _read_cmds(root, man["candidate"], gate_top, cparams, tmp, None, "gate", view)
@@ -954,13 +966,17 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
             gold, gold_names = cmds, names
         else:
             gate, gate_names = cmds, names
-    if (wrapper or gparams == cparams) and _same_source(root, man, wrapper, tmp, gate_top, gold_top):
-        raise ValueError(f"'{gate_top}' of the candidate comes from the same lines of the same file as "
+    if _same_source(root, man, wrapper, tmp, gate_top, gold_top, gparams, cparams, clock_model, view):
+        raise ValueError(f"'{gate_top}' of the candidate comes from the same lines of the same files as "
                          "the golden, so it would be compared with itself (set `candidate_top` to the "
                          "module of the translation)")
+    if why := _hidden_by_wrapper(root, man, gold_top, gate_top, tmp, wrapper, module):
+        raise ValueError(why)
     mismatch = _port_mismatch(gold_names, gate_names)
     if mismatch:
         return FAIL, mismatch, {}
+    if not wrapper and (why := _against_port_map(man, gold_top, gate_top, gold_names[1])):
+        raise ValueError(why)
     # equiv_make treats an inout as an output and leaves its external drive
     # undriven (x), so a side that reads the pin is never checked.
     inouts = sorted(_unescaped(p) for p, d in gold_names[1].items() if d == "io")
@@ -1003,7 +1019,7 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
                                   _suffix_renames(gate_names, gate_ren, stems),
                                   _unknowns(root, man["golden"], gold_top, tmp, "gold"),
                                   _unknowns(root, man["candidate"], gate_top, tmp, "gate"),
-                                  _any_source(root, man, wrapper, languages.uses_casex))
+                                  _any_source(root, man, wrapper, languages.uses_casex), search_timeout)
     if status in (PASS, BOUNDED):
         for side, (_, why) in checked.items():
             if why:
@@ -1014,6 +1030,46 @@ def _prove_yosys(root: Path, man: dict, gold_top: str, gate_top: str,
         return status, detail, {}
     # For a FAIL too: a wrong netlist may differ from a right one.
     return status, detail, {side: why for side, (_, why) in simulated.items() if why}
+
+
+def _map_of(man: dict, gold_top: str, gate_top: str) -> dict[str, str] | None:
+    """`interface.port_map`, if these are the modules that it is about."""
+    given = (man.get("interface") or {}).get("port_map")
+    if not given or str(man["golden"]["top"]) != gold_top or str(man["candidate"]["top"]) != gate_top:
+        return None
+    return {str(g): str(c) for g, c in given.items()}
+
+
+def _is_vhdl(man: dict, side: str) -> bool:
+    return str(man[side]["language"]).lower() == "vhdl"
+
+
+def _hidden_by_wrapper(root: Path, man: dict, gold_top: str, gate_top: str, tmp: Path,
+                       wrapper: str | None, module: str) -> str:
+    """What the wrapper keeps this proof from seeing (see wrapper_check); "" if nothing."""
+    if not wrapper:
+        return ""
+    text = netlist_check.apart_path(tmp, "gold").read_text(encoding="utf-8", errors="replace")
+    inner = str(man["golden"]["top"])
+    return wrapper_check.problem(text, gold_top, [module, inner], _map_of(man, inner, gate_top),
+                                 _is_vhdl(man, "golden") or _is_vhdl(man, "candidate"))
+
+
+def _against_port_map(man: dict, gold_top: str, gate_top: str, ports: dict[str, str]) -> str:
+    """Why `interface.port_map` says something else than this proof, which pairs ports by
+    their names; "" if it does not."""
+    vhdl = _is_vhdl(man, "golden") or _is_vhdl(man, "candidate")
+
+    def same(name: str) -> str:
+        return wrapper_check.plain(name).lower() if vhdl else wrapper_check.plain(name)
+
+    have_ports = {same(p) for p in ports}
+    for g, c in (_map_of(man, gold_top, gate_top) or {}).items():
+        if same(g) != same(c) and same(g) in have_ports:
+            return (f"interface.port_map says that '{g}' of the golden is '{c}' of the candidate, but both have a "
+                    f"port '{g}', and this layer compares ports of one name (set a `wrapper` that connects them as "
+                    "the map says, or correct the map)")
+    return ""
 
 
 def _vhdl_names(root: Path, side: dict, wrapper: str | None) -> frozenset[str] | None:
@@ -1027,14 +1083,15 @@ _WIRE_AT = re.compile(r'(?m)^  attribute \\src "([^"\n]*)"\n(?:  attribute .*\n)
 _VHDL_AT = re.compile(r'\bsrc="([^"\n]*)"|/\*# (.*?:\d+:\d+) \*/')
 
 
-def _same_source(root: Path, man: dict, wrapper: str | None, tmp: Path, gate_top: str, gold_top: str) -> bool:
-    """Whether everything in the candidate is at a place that the golden reads too: it is
-    then the golden's own module, and no translation of it."""
+def _places(root: Path, man: dict, wrapper: str | None, tmp: Path, gate_top: str, gold_top: str) -> bool:
+    """Whether everything in the candidate is at a place that the golden reads too."""
     seen = []
+    # The readers of two languages do not put a name at the same column.
+    exact = str(man["golden"]["language"]).lower() == str(man["candidate"]["language"]).lower()
     for side, tag, top in (("golden", "gold", gold_top), ("candidate", "gate", gate_top)):
         sources = [(Path(root) / s).resolve() for s in resolve_sources(root, man[side]["sources"])
                    + (resolve_sources(root, [wrapper]) if wrapper and side == "golden" else [])]
-        if str(man[side]["language"]).lower() == "vhdl":
+        if _is_vhdl(man, side):
             # Yosys knows the ports only by their place in GHDL's netlist.
             text = languages.vhdl_netlist_text(tmp / tag, top)
             found = ["".join(m) for m in _VHDL_AT.findall(text)]
@@ -1052,9 +1109,53 @@ def _same_source(root: Path, man: dict, wrapper: str | None, tmp: Path, gate_top
             if tmp.resolve() in file.parents:       # a copy with start values (vhdl_starts)
                 copied = [s for s in sources if s.name == re.sub(r"^starts_\d+_", "", file.name)]
                 file = copied[0] if len(copied) == 1 else Path(tag) / file.name
-            places.add((file, at))
+            places.add((file, at.partition("-")[0] if exact else at.partition(".")[0]))
         seen.append(places)
     return bool(seen[1]) and seen[1] <= seen[0]
+
+
+def _logic(path: Path) -> Counter:
+    """The lines of a netlist, without what differs from one run to the next."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    known = rtlil.names(text)
+    text = re.sub(r"\$(?:pub|priv)@\d+", lambda m: known.get(m[0], "$"), rtlil.uncomment(text))
+    # A name such as `$view_1/gate/m.v:8$not$1_Y` says where the file is.
+    text = re.sub(r"\$[^\s$]*:[\d.|-]+(?=\$)", "$", text[max(0, text.find("\nmodule ")):])
+    lines = re.sub(r"\$\d+", "$", text).splitlines()
+    return Counter(line for line in lines if not line.lstrip().startswith("attribute "))
+
+
+def _same_source(root: Path, man: dict, wrapper: str | None, tmp: Path, gate_top: str, gold_top: str,
+                 gparams: dict, cparams: dict, clock_model: str, view: View) -> bool:
+    """Whether the candidate is the golden's own module, and no translation of it: it stands
+    where the golden does, and what both sides read gives all of it. Sides that share a file may
+    still have a package, a header or an architecture of their own."""
+    if not _places(root, man, wrapper, tmp, gate_top, gold_top):
+        return False
+    vhdl = _is_vhdl(man, "golden")
+    if not wrapper_check.has_module(netlist_check.apart_path(tmp, "gold").read_text(
+            encoding="utf-8", errors="replace"), gate_top, vhdl):
+        return False
+    one, two = man["golden"], man["candidate"]
+    theirs = {(Path(root) / s).resolve() for s in [*one["sources"], *([wrapper] if wrapper else [])]}
+    dirs = {(Path(root) / d).resolve() for d in one.get("include_dirs") or []}
+    shared = {**two, "sources": [s for s in two["sources"] if (Path(root) / s).resolve() in theirs]}
+    if "include_dirs" in two:
+        shared["include_dirs"] = [d for d in two["include_dirs"] or [] if (Path(root) / d).resolve() in dirs]
+        if not shared["include_dirs"]:
+            del shared["include_dirs"]
+    if not shared["sources"]:
+        return False
+    work = tmp / "shared"
+    work.mkdir(exist_ok=True)
+    try:
+        # A wrapper sets the parameters of the golden itself.
+        cmds = _read_cmds(root, shared, gate_top, cparams if wrapper else gparams, work, None, "gate", view)
+        if isinstance(_list_names(root, cmds, gate_top, clock_model, work, "gate"), str):
+            return False
+    except (RuntimeError, ValueError, TypeError, subprocess.CalledProcessError):
+        return False                    # the candidate needs what only it has
+    return _logic(netlist_check.rtlil_path(work, "gate")) == _logic(netlist_check.rtlil_path(tmp, "gate"))
 
 
 def _simulated(root: Path, man: dict, wrapper: str | None, tmp: Path, view: View,
@@ -1066,7 +1167,8 @@ def _simulated(root: Path, man: dict, wrapper: str | None, tmp: Path, view: View
         extra = resolve_sources(root, [wrapper]) if wrapper and side == "golden" else []
         sides.append(source_check.Side(
             spec["language"].lower(), top, resolve_sources(root, spec["sources"]) + extra,
-            languages.side_std(spec), resolve_include_dirs(root, spec), params, view.synthesis, view.yosys))
+            languages.side_std(spec), resolve_include_dirs(root, spec), params, view.synthesis, view.yosys,
+            view.simulator))
     with ThreadPoolExecutor(2) as pool:
         return dict(zip(tops, pool.map(
             lambda side, tag: source_check.check(root, side, tmp, tag), sides, ("gold", "gate")),
@@ -1102,7 +1204,8 @@ def _unknowns(root: Path, side: dict, top: str, tmp: Path, tag: str) -> _Unknown
 def _equivalence(root: Path, gold: list[str], gate: list[str], gold_top: str, gate_top: str,
                  tmp: Path, induct_depth: int, bounded_depth: int, clock_model: str,
                  gold_ren: list, gate_ren: list, gold_own: list, gate_own: list,
-                 gold_is: _Unknowns, gate_is: _Unknowns, casex: bool = False) -> tuple[str, str]:
+                 gold_is: _Unknowns, gate_is: _Unknowns, casex: bool = False,
+                 search_timeout: float = _SEARCH_TIMEOUT) -> tuple[str, str]:
     """`gold_own`, `gate_own`: more renames, for equiv_make only. `casex`: a side uses it."""
     gold_x, gate_x = gold_is.x, gate_is.x
     cells = _write_cells(tmp)
@@ -1166,11 +1269,11 @@ def _equivalence(root: Path, gold: list[str], gate: list[str], gold_top: str, ga
             said, full = sat(name, lambda log: script_for(True, log), timeout)
         return said, full
 
-    def search(depth: int, with_x: bool, as_simulated: bool = True) -> tuple[str, str]:
+    def search(depth: int, with_x: bool, as_simulated: bool = True, limit: float = _X_TIMEOUT) -> tuple[str, str]:
         return sat_loop_free("bounded", lambda loops, log: _bounded_miter_script(
             preps(with_x, as_simulated, loops), depth, log, with_x,
             None if as_simulated else cells),
-            _X_TIMEOUT if with_x else None)
+            limit)
 
     def bounded(what: str, with_x: bool, passed: str | None = None) -> tuple[str, str]:
         """Look for a difference at the outputs. Without one: `passed`, or
@@ -1183,7 +1286,25 @@ def _equivalence(root: Path, gold: list[str], gate: list[str], gold_top: str, ga
                 "written, or that of a signal or variable nothing sets), which its netlist does "
                 "not compare as simulation does")
         depth = bounded_depth if bounded_depth > 0 else _CE_PROBE_DEPTH
-        out, full = search(depth, False)
+        # Without a depth in the manifest this only looks for a counterexample.
+        limit = search_timeout if bounded_depth > 0 else min(search_timeout, _X_TIMEOUT)
+        out, full = search(depth, False, limit=limit)
+        if full.startswith(_STOPPED):
+            tried, late = depth, f"a search of {depth} solver steps was stopped after {limit:g} s"
+            for depth in (d for d in (20, 10, 5) if d < tried):
+                out, full = search(depth, False, limit=min(search_timeout, _X_TIMEOUT))
+                if not full.startswith(_STOPPED):
+                    break
+            else:
+                return SKIP, (f"{what}; {late}, and shorter ones too: neither proven nor refuted "
+                              "(see `formal.search_timeout_s`)")
+            what += f"; {late}"
+            if _SAT_OK_RE.search(out) and not (with_x and (gate_x or gold_x)):
+                return SKIP, (f"{what}, and one of {depth} found no difference: neither proven nor refuted (set a "
+                              "smaller `formal.bounded_depth`, or a larger `formal.search_timeout_s`)")
+            late = True
+        else:
+            late = False
         differ, note = bool(_SAT_FAIL_RE.search(out)), ""
         # Without x a golden x gets a value of its own on each side, so that
         # search finds too much; and it sees neither an x of the candidate nor
@@ -1223,6 +1344,8 @@ def _equivalence(root: Path, gold: list[str], gate: list[str], gold_top: str, ga
             return SKIP, f"{what}; bounded check could not run — {_error_tail(full)}"
         if passed is not None:
             return SKIP, passed
+        if late:
+            return SKIP, f"{what}, and one of {depth} found no difference: neither proven nor refuted"
         if bounded_depth > 0:
             return BOUNDED, (f"{what}, but bounded-equivalent for {depth} solver steps from reset "
                              f"({_steps_note(depth, clock_model)}; no counterexample){note}; "
@@ -1324,22 +1447,28 @@ def _any_source(root: Path, man: dict, wrapper: str | None, has) -> bool:
 
 
 def _prove_views(root: Path, man: dict, gold_top: str, gate_top: str, gparams: dict,
-                 cparams: dict, tmp: Path, wrapper: str | None, *depths) -> tuple[str, str, dict[str, str]]:
-    """Prove the design as Yosys reads it and, if its sources ask for YOSYS or SYNTHESIS, also
-    as other synthesis tools and as simulation do. The worst verdict counts."""
-    asked = [name for name, asks in (("SYNTHESIS", languages.asks_for_synthesis), ("YOSYS", languages.asks_for_yosys))
-             if _any_source(root, man, wrapper, asks)]
+                 cparams: dict, tmp: Path, wrapper: str | None, *depths, module: str = "") -> tuple[str, str, dict[str, str]]:
+    """Prove the design as Yosys reads it and, if its sources ask for YOSYS, SYNTHESIS or the
+    name of a simulator, also as other synthesis tools and as simulation do. The worst verdict
+    counts."""
+    asked = [name for name in ("SYNTHESIS", "YOSYS", *languages.SIMULATORS)
+             if _any_source(root, man, wrapper, partial(languages.asks_for, name))]
     views = [View()]
     if "YOSYS" in asked:
         views.append(View(yosys=False))
     if "SYNTHESIS" in asked:
         views.append(View(synthesis=False, yosys="YOSYS" not in asked))
+    views += [View(synthesis="SYNTHESIS" not in asked, yosys="YOSYS" not in asked, simulator=name)
+              for name in languages.SIMULATORS if name in asked]
     found = []
     for view in views:
         # A folder of its own: nothing the other run left may be read.
         work = Path(tempfile.mkdtemp(prefix="view_", dir=tmp))
         status, detail, unchecked = _or_why_not(lambda view=view, work=work: _prove_yosys(
-            root, man, gold_top, gate_top, gparams, cparams, work, wrapper, *depths, view=view))
+            root, man, gold_top, gate_top, gparams, cparams, work, wrapper, *depths, view=view, module=module))
+        if view.simulator and (why := re.match(f"{COULD_NOT_RUN}|L2 could not run: ", detail)):
+            # Such code may call what only that simulator has.
+            status, detail = SKIP, f"what only {view.simulator} reads is not compared: {detail[why.end():]}"
         if len(views) > 1:
             detail = (COULD_NOT_RUN if detail.startswith(COULD_NOT_RUN) else "") \
                 + f"{view.text(asked)}: {detail.removeprefix(COULD_NOT_RUN)}"
@@ -1394,6 +1523,7 @@ def prove(manifest_path: str) -> LayerResult:
     engine = spec.get("engine", "yosys")
     induct_depth = int(spec.get("induct_depth", 20))
     bounded_depth = int(spec.get("bounded_depth", 0))
+    search_timeout = float(spec.get("search_timeout_s", _SEARCH_TIMEOUT))
     clock_model = str(spec.get("clock_model", "clk2fflogic")).lower()
     if clock_model not in CLOCK_MODELS:
         res.status = FAIL
@@ -1440,7 +1570,7 @@ def prove(manifest_path: str) -> LayerResult:
                 else:
                     status, detail, unchecked = _or_why_not(lambda: _prove_views(
                         root, man, gold_top, gate_top, gparams, cparams, tmp, wrapper,
-                        induct_depth, bounded_depth, clock_model))
+                        induct_depth, bounded_depth, clock_model, search_timeout, module=name))
                 if clock_model == "global":
                     detail += " [clock model: global - clock-domain/edge NOT checked]"
                 for side, why in unchecked.items():

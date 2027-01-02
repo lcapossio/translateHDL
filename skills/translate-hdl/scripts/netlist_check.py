@@ -43,7 +43,7 @@ _Z = re.compile(r"(?<![\w\\$.])\d+'[01xzm-]*z")
 
 
 def _files(tmp: Path, tag: str) -> dict[str, Path]:
-    return {k: tmp / f"{tag}_netlist_{k}" for k in ("stat", "check", "used", "loops", "before", "rtlil")}
+    return {k: tmp / f"{tag}_netlist_{k}" for k in ("stat", "check", "used", "loops", "before", "rtlil", "apart")}
 
 
 def commands(tmp: Path, tag: str, rtlil_file: str) -> list[str]:
@@ -70,7 +70,8 @@ def simplify_commands(tmp: Path, tag: str) -> list[str]:
     """The `opt_expr -keepdc` that ends `proc`, after a record of the flat design
     without it: it removes a clock such as `clk & ~clk`. Run them after `proc -noopt`
     and before `flatten`, as `proc` does: over module borders it also removes loops."""
-    return ["design -push-copy", "flatten",
+    return [f"write_rtlil {_files(tmp, tag)['apart'].as_posix()}",
+            "design -push-copy", "flatten",
             f"write_rtlil {_files(tmp, tag)['before'].as_posix()}",
             "design -pop", "opt_expr -keepdc"]
 
@@ -83,6 +84,11 @@ def has_loop(log: str) -> bool | None:
 def loop_commands(tmp: Path, tag: str) -> list[str]:
     """Yosys commands that record the loops; run them after the clock model."""
     return [f"tee -q -o {_files(tmp, tag)['loops'].as_posix()} check"]
+
+
+def apart_path(tmp: Path, tag: str) -> Path:
+    """The netlist before it was made flat."""
+    return _files(tmp, tag)["apart"]
 
 
 def rtlil_path(tmp: Path, tag: str) -> Path:

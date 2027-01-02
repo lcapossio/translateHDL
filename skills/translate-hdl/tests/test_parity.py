@@ -435,7 +435,7 @@ STRPARAM = ROOT / "tests" / "fixtures" / "strparam"
 
 
 def test_string_parameter_good_passes_formal_and_synth():
-    # MODE="ADD" is not the default: it must reach `chparam -set` on the
+    # MODE="ADD" is not the default: it must reach the parent of the top on the
     # Verilog side and `-gMODE=ADD` on the GHDL side.
     for fn in (formal_equiv.prove, synth_compare.compare):
         assert _run(fn, str(STRPARAM / "parity_good.yml")) in (PASS, SKIP)
@@ -452,7 +452,7 @@ def test_unsafe_string_parameter_is_rejected(val):
     with pytest.raises((ValueError, TypeError)):
         languages.verilog_param_cmds("top", {"MODE": val, "TAG": "RUN"})
     with pytest.raises((ValueError, TypeError)):
-        languages.ghdl_generic_args({"MODE": val}, {"mode"})
+        languages.ghdl_generic_args({"MODE": val}, {"mode": "string"})
 
 
 @pytest.mark.parametrize("val", ["1", "-3", "+1", "1_0", "1e1", "16#a#", ".5", "'1'", "",
@@ -464,8 +464,8 @@ def test_string_needs_a_string_generic(val):
     with pytest.raises(ValueError):
         languages.ghdl_generic_args({"MODE": val})
     with pytest.raises(ValueError):
-        languages.ghdl_generic_args({"MODE": val}, {"other"})
-    assert languages.ghdl_generic_args({"MODE": val}, {"mode"}) == [f"-gMODE={val}"]
+        languages.ghdl_generic_args({"MODE": val}, {"other": "string", "mode": "integer"})
+    assert languages.ghdl_generic_args({"MODE": val}, {"mode": "string"}) == [f"-gMODE={val}"]
 
 
 def test_verilog_include_beside_the_source(tmp_path):
@@ -647,7 +647,8 @@ def test_vhdl_string_generics(tmp_path):
     def gens(body: bytes, top: str = "t") -> set[str]:
         src = tmp_path / "g.vhd"
         src.write_bytes(body)
-        return languages.vhdl_string_generics(tmp_path, [src.name], top, "08")
+        kinds = languages.vhdl_generics(tmp_path, [src.name], top, "08")
+        return {name for name, kind in kinds.items() if kind == "string"}
 
     tail = b" port (y : out bit); end;\narchitecture a of t is begin y <= '0'; end;\n"
     assert gens(b"entity t is generic (A, B : string := \"1;2\"; S : string(1 to 3) := \"abc\";"
@@ -681,10 +682,9 @@ def test_vhdl_string_generics(tmp_path):
 
 
 def test_string_parameter_is_never_coerced():
-    cmds, suffix = languages.verilog_param_cmds("top", {"MODE": "ADD", "W": 3})
-    assert cmds == ['chparam -set MODE "ADD" top', "chparam -set W 3 top"] and suffix == ""
+    assert '; top #(.MODE("ADD"), .W(3)) dut ()' in languages.verilog_param_cmds("top", {"MODE": "ADD", "W": 3})[0]
     assert languages.ghdl_generic_args({"MODE": "ADD", "W": 3},
-                                       {"mode"}) == ["-gMODE=ADD", "-gW=3"]
+                                       {"mode": "string"}) == ["-gMODE=ADD", "-gW=3"]
 
 
 def test_numeric_looking_string_parameter_never_passes():

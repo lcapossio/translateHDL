@@ -998,7 +998,9 @@ def test_what_only_looks_like_a_port_or_a_parameter_is_left_out(tmp_path):
         ("module cnt #(parameter X = 4) (input a, output q); endmodule", SKIP),
         ("module cnt(a, q); parameter W = 4; input a; output q;\n"
          "function f; input b; f = b; endfunction\ntask t; output c; c = 1; endtask endmodule", PASS),
-        ("module cnt #(parameter W = 4) (input a,\n`ifdef SOME\n`else\n`endif\noutput q); endmodule", PASS)):
+        # Yosys reads the ports if a directive is among them.
+        *([("module cnt #(parameter W = 4) (input a,\n`ifdef SOME\n`else\n`endif\noutput q); endmodule", PASS)]
+          if have("yosys") else [])):
         res = _l0(tmp_path, plain, text)
         assert res.status == want, (text, res.items)
 

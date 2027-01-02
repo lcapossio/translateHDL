@@ -245,7 +245,7 @@ def test_bounded_proof_about_an_unchecked_netlist_stays_bounded(monkeypatch, tmp
 UNREAD = """`timescale 1ns/1ps
 `include "near.svh"
 `include "far.svh"
-`ifdef VERILATOR
+`ifdef verilator3
 `error "not the source of the proof"
 `endif
 `ifdef YOSYS
@@ -354,13 +354,12 @@ def test_wrong_netlist_is_not_confirmed_by_verilator(tmp_path, monkeypatch):
 @needs_all
 @needs_verilator
 def test_unknown_value_is_none_in_verilator_either(tmp_path):
-    """Nothing sets `r`, so each run of Verilator has another value: no difference, and if that
-    is all there is, no check."""
-    for name, more, checked in (("some", " assign y[3:1] = {3{o}};", True), ("none", "", False)):
+    """Nothing sets `r`, so each run of Verilator has another value: no difference, and no check."""
+    for name, more, said in (("some", " assign y[3:1] = {3{o}};", "y[0] is always x"), ("none", "", "")):
         text = ONLY_VERILATOR % f"logic r; always_ff @(posedge clk) if (0) r <= o; assign y[0] = r;{more}"
         res = _prove(tmp_path / name, ("g.sv", text), ("c.sv", text))
         assert UNLIKE not in str(res.items) and "may be its own" not in str(res.items), res.items
-        assert res.status != PASS or (not res.unchecked) == checked, res.items
+        assert res.status != PASS or (res.unchecked and said in str(res.unchecked)), res.items
 
 
 RICH = USE + """entity m is generic(W: natural := 8);
@@ -446,8 +445,15 @@ def test_unknown_values_agree_with_anything():
     todo = source_check.Plan([source_check.Port("q", False, 2)], {}, [{}])
     assert source_check._difference(todo, ["0x", "x1"], ["00", "11"]) == ""
     assert "q=2'b01 and its netlist 2'b11" in source_check._difference(todo, ["00", "01"], ["00", "11"])
-    with pytest.raises(source_check.NotChecked, match="never known"):
+    with pytest.raises(source_check.NotChecked, match=r"q is always x in simulation"):
         source_check._difference(todo, ["xx", "xx"], ["00", "11"])
+    # Each bit counts, and it must be known on both sides at once.
+    ports = [source_check.Port("a", False, 1), source_check.Port("b", False, 4)]
+    for source, netlist, said in ((["1xx00", "1xx00"], ["10000", "1xx00"], r"b\[3:2\] is"),
+                                  (["1000x", "1x000"], ["1x000", "10000"], r"b\[3\] is"),
+                                  (["x1111", "x1111"], ["11111", "11111"], "^a is"), (["xxxxx"] * 2, ["1" * 5] * 2, "a, b are")):
+        with pytest.raises(source_check.NotChecked, match=said):
+            source_check._difference(source_check.Plan(ports, {}, [{}]), source, netlist)
     with pytest.raises(source_check.NotChecked, match="stopped after 1"):
         source_check._difference(todo, ["00"], ["00", "11"])
 
@@ -581,3 +587,62 @@ def test_simulation_that_never_ends_is_stopped_with_all_it_started(tmp_path):
     time.sleep(4)
     assert not late.exists()
     assert run_for([sys.executable, "-c", "print(1)"], tmp_path, 30)[1]
+
+
+# --- what the two simulations could not compare ---------------------------------------
+
+
+@needs_all
+@pytest.mark.parametrize("start", ("", " = 0"))
+def test_output_that_is_never_known_is_named(tmp_path, start):
+    """The netlist of `ph` was compared with nothing, and the proof said no word of it."""
+    text = ("module m(input clk, input [7:0] step, output [9:0] ph, output reg [7:0] q); reg [9:0] acc%s;\n"
+            "always @(posedge clk) begin acc <= %s; q <= step; end assign ph = acc; endmodule\n")
+    manifest = _files(tmp_path, ("g.v", text % (start, "acc + step")), ("c.v", text % (start, "step + acc")))
+    res = formal_equiv.prove(manifest)
+    assert res.status == PASS, res.items
+    if start:
+        assert not res.unchecked, res.unchecked
+    else:
+        assert [u.side for u in res.unchecked] == ["golden", "candidate"] and "ph is always x" in res.gap() + str(res.unchecked)
+        code, out = _run_layers(manifest, "--only", "L2", "--strict")
+        assert code == 1 and "ph is always x" in out, out
+
+
+@needs_all
+def test_x_as_a_selector_stays_x_in_the_netlist(tmp_path):
+    """`t` has no start value, and the first choice made with it is x in the source too."""
+    text = ("module m(input clk, rst, car, ped, output yel, grn); reg [1:0] st = 0; reg [2:0] t;\n"
+            "always @(posedge clk) if (rst) begin st <= 2; t <= 0; end else begin t <= t + 1;\n"
+            "case (st) 0: if (%s) st <= 1; 1: if (t == %s) st <= 2; default: st <= 0; endcase end\n"
+            "assign yel = st == 1, grn = st == 0; endmodule\n")
+    for test, count, want in (("ped || !car && t >= 5", 1, PASS), ("t >= 5 && !car || ped", 2, FAIL)):
+        res = formal_equiv.prove(_files(tmp_path, ("g.v", text % ("t >= 5 && !car || ped", 1)), ("c.v", text % (test, count))))
+        assert res.status == want and not res.unchecked, res.items
+
+
+@needs_all
+def test_monitor_without_outputs_does_not_stop_the_simulation(tmp_path):
+    text = ("(* blackbox *) module mon #(parameter P = 1)(input a, b); endmodule\n"
+            "module m(input clk, d, output reg q); reg r = 0; mon #(.P(3)) u(r, q); mon v(d, q);\n"
+            "always @(posedge clk) begin r <= %s; q <= r; end endmodule\n")
+    for value, want in (("!(!d)", PASS), ("!d", FAIL)):
+        res = formal_equiv.prove(_files(tmp_path, ("g.v", text % "d"), ("c.v", text % value)))
+        assert res.status == want and not res.unchecked, (res.items, res.unchecked)
+
+
+@needs_all
+@needs_ghdl
+def test_vhdl_files_of_one_name_are_simulated(tmp_path):
+    for folder, text in (("a", "package pa is constant ka: integer := 1; end;\n"),
+                         ("b", USE + "use work.pa.all;\nentity m is port(a: in unsigned(3 downto 0); y: out unsigned(3 downto 0)); end;\n"
+                               "architecture r of m is begin y <= a + ka; end;\n")):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "m.vhd").write_text(text, encoding="utf-8")
+    manifest = _files(tmp_path, ("b/m.vhd", (tmp_path / "b" / "m.vhd").read_text(encoding="utf-8")),
+                      ("c.v", "module m(input [3:0] a, output [3:0] y); assign y = a + 1; endmodule\n"))
+    man = yaml.safe_load(Path(manifest).read_text())
+    man["golden"]["sources"].insert(0, "a/m.vhd")
+    Path(manifest).write_text(yaml.safe_dump(man))
+    res = formal_equiv.prove(manifest)
+    assert res.status == PASS and not res.unchecked, (res.items, res.unchecked)

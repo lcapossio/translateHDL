@@ -91,11 +91,12 @@ def _yosys_source(path: str | Path, root: Path) -> str:
     return yosys_path(scratch_path(path, root) if spaced else path)
 
 
-def _without_yosys(source: str, root: Path, out: Path) -> str:
+def _without_yosys(source: str, root: Path, out: Path, simulator: str = "") -> str:
     """A file that reads this source (see _yosys_source) without YOSYS, which read_verilog
-    defines again for each file, whatever its options are."""
+    defines again for each file, whatever its options are. `simulator`: defined instead."""
     name = source.strip('"')
-    out.write_text(f'`undef YOSYS\n`include "{name}"\n', encoding="utf-8", newline="\n")
+    own = f"`define {simulator} 1\n" if simulator else ""
+    out.write_text(f'`undef YOSYS\n{own}`include "{name}"\n', encoding="utf-8", newline="\n")
     return _yosys_source(out, root)
 
 
@@ -143,17 +144,18 @@ def ghdl_options(std: str, library: Path) -> list[str]:
     return [f"--std={std}", "-fsynopsys", f"--workdir={library}"]
 
 
-def vhdl_string_generics(root: Path, sources: list[str], top: str, std: str) -> set[str]:
-    """Lower-case names of `top`'s generics whose type is exactly STD.STANDARD.STRING.
+def vhdl_generics(root: Path, sources: list[str], top: str, std: str) -> dict[str, str]:
+    """Lower-case names of `top`'s generics -> string (exactly STD.STANDARD.STRING), boolean,
+    bit (also std_logic), integer, array or other.
 
     Read from GHDL's own analysed tree (`ghdl --file-to-xml`), so the answer
     is the type GHDL resolved, not a reading of the source text. Anything
     uncertain (GHDL error, no or several `top` entities, no unique STRING)
-    gives the empty set, which only makes ghdl_generic_args stricter.
+    gives nothing, which only makes ghdl_generic stricter.
     """
     tree = vhdl_tree(root, sources, std)
     if tree is None:
-        return set()
+        return {}
     units = list(tree.iter("library_unit"))
     string_ids = {d.get("id")
                   for u in units
@@ -168,27 +170,41 @@ def vhdl_string_generics(root: Path, sources: list[str], top: str, std: str) -> 
             and (u.get("identifier") or "").lower() == top.lower()]
     if (top.startswith("\\") or len(string_ids) != 1 or None in string_ids
             or len(ents) != 1):
-        return set()
+        return {}
+    by_id = {e.get("id"): e for e in tree.iter() if e.get("id")}
+
+    def kind_of(ref: str | None) -> str:
+        if ref in string_ids:
+            return "string"
+        typ = by_id.get(ref)
+        for _ in range(20):             # from a subtype to its type
+            parent = typ.find("parent_type") if typ is not None else None
+            if parent is None:
+                break
+            typ = by_id.get(parent.get("ref"))
+        if typ is None:
+            return "other"
+        name = typ.find("type_declarator")
+        name = by_id.get(name.get("ref"), name) if name is not None else None
+        name, file = ("", "") if name is None else ((name.get("identifier") or "").lower(), name.get("file") or "")
+        if (name, "*std_standard*" in file) in (("boolean", True), ("bit", True)):
+            return name
+        if name == "std_ulogic" and Path(file).stem.lower() == "std_logic_1164":
+            return "bit"
+        what = typ.get("kind") or ""
+        return "integer" if what.startswith("integer_") else "array" if what.startswith("array_") else "other"
+
     # Extended identifiers (\MODE\ and \mode\ are two generics) never count,
     # nor does any name that lower-cases onto another generic's.
     gens = ents[0].findall("generic_chain/el")
     folded = [(g.get("identifier") or "").lower() for g in gens]
-    names = set()
+    kinds = {}
     for g, name in zip(gens, folded):
         types = g.findall("type")
-        if (g.get("kind") == "interface_constant_declaration" and len(types) == 1
-                and types[0].get("ref") in string_ids and name
+        if (g.get("kind") == "interface_constant_declaration" and len(types) == 1 and name
                 and not name.startswith("\\") and folded.count(name) == 1):
-            names.add(name)
-    return names
-
-
-def _string_generics_needed(root: Path, sources: list[str], top: str, std: str,
-                            params: dict | None) -> set[str]:
-    # Only ask GHDL when a string is actually being set.
-    if not any(is_string_param(v) for v in (params or {}).values()):
-        return set()
-    return vhdl_string_generics(root, sources, top, std)
+            kinds[name] = kind_of(types[0].get("ref"))
+    return kinds
 
 
 def _int_param(key: str, val) -> int:
@@ -199,48 +215,83 @@ def _int_param(key: str, val) -> int:
     return int(val)
 
 
-def verilog_param_cmds(top: str, params: dict | None) -> tuple[list[str], str]:
-    """(commands before `hierarchy`, `-chparam` suffix for `hierarchy`).
+_PARENT = "translatehdl_sets_parameters"
+def _check_strings(root: Path, cmds: list[str], top: str, params: dict | None) -> None:
+    """Refuse a string for a Verilog parameter that is none: `W: 08` is one in YAML, and would
+    set W to the code of its letters."""
+    strings = {k: v for k, v in (params or {}).items() if is_string_param(v)}
+    if not strings:
+        return
+    with tempfile.TemporaryDirectory(prefix=".thdl_par_", dir=root) as tmp:
+        out = Path(tmp) / "params.json"
+        rel = yosys_path(os.path.relpath(out, root))
+        run_output([tool("yosys"), "-"], root,      # no JSON of a module that has processes
+                   input_text="\n".join([*cmds, f"cd {top}", "delete p:*", f"write_json -selected {rel}"]) + "\n")
+        found = json.loads(out.read_text(encoding="utf-8"))["modules"] if out.exists() else {}
+    defaults = found.get(top, {}).get("parameter_default_values", {})
+    for key, val in strings.items():
+        # Yosys names one that is not there, and ends a text of such digits in a space.
+        if re.fullmatch("[01xz]+", str(defaults.get(key, ""))):
+            raise ValueError(not_a_string(key, val))
 
-    `hierarchy -chparam` only decodes numbers, so when any value is a string
-    every parameter is set with `chparam -set` on the already-read top instead
-    (setting them all in one place keeps a later re-derive from dropping one).
+
+def not_a_string(key: str, val: str) -> str:
+    return (f"parameter {key}={val!r}: the manifest gives a string, and the default of this parameter is a number "
+            "(write the number without quotes and without a 0 before it, and not as 8'hFF)")
+
+
+def verilog_param_cmds(top: str, params: dict | None) -> list[str]:
+    """What sets the parameters of the top that was read, before `hierarchy`.
+
+    A module that instantiates the top does, as in any design: `-chparam` and `chparam -set`
+    have no negative numbers, and take the others for unsigned (`a < K` then differs). What
+    Yosys makes of the top gets its name.
     """
-    params = params or {}
-    if not any(is_string_param(v) for v in params.values()):
-        return [], "".join(f" -chparam {k} {_int_param(k, v)}" for k, v in params.items())
-    cmds = []
+    if not params:
+        return []
+    given = []
     for key, val in params.items():
         if is_string_param(val):
             _check_string_param(key, val)
-            cmds.append(f'chparam -set {key} "{val}" {top}')
-        else:
-            cmds.append(f"chparam -set {key} {_int_param(key, val)} {top}")
-    return cmds, ""
+        given.append(f'.{key}("{val}")' if is_string_param(val) else f".{key}({_int_param(key, val)})")
+    return [f"read_verilog <<EOT\nmodule {_PARENT}; {top} #({', '.join(given)}) dut (); endmodule\nEOT",
+            f"hierarchy -check -top {_PARENT}", f"delete {_PARENT}", "hierarchy -check -auto-top",
+            f"rename -top {top}"]
 
 
-def ghdl_generic_args(params: dict | None,
-                      string_generics: set[str] | None = None) -> list[str]:
-    """`-g` overrides for ghdl; strings pass through unquoted (ghdl -gK=V).
+def ghdl_generic(key: str, val, kinds: dict[str, str]) -> str:
+    """The value of a generic as VHDL writes it, a string without its quotes. `kinds`: see
+    vhdl_generics.
 
     GHDL reads -gK=V by the generic's type ("1", "+1", "16#a#" become numbers,
     "true" a boolean, "LF" a character, "Run" the enum literal RUN) while
     Verilog always gets the string, so the two sides could elaborate
     different configurations. A string is accepted only for a generic
-    declared unconstrained `string` (`string_generics`, lower-case names).
+    declared unconstrained `string`.
     """
-    args = []
-    for key, val in (params or {}).items():
-        if is_string_param(val):
-            _check_string_param(key, val)
-            if key.lower() not in (string_generics or set()):
-                raise ValueError(f"parameter {key}={val!r}: a string needs a VHDL generic "
-                                 "declared `string` (GHDL reads -g values by the generic's "
-                                 "type); write numbers and booleans unquoted")
-            args.append(f"-g{key}={val}")
-        else:
-            args.append(f"-g{key}={_int_param(key, val)}")
-    return args
+    kind = kinds.get(key.lower())
+    if is_string_param(val):
+        _check_string_param(key, val)
+        if kind != "string":
+            raise ValueError(f"parameter {key}={val!r}: a string needs a VHDL generic "
+                             "declared `string` (GHDL reads -g values by the generic's "
+                             "type); write numbers and booleans unquoted")
+        return val
+    num = _int_param(key, val)
+    if kind in ("boolean", "bit"):
+        if num not in (0, 1):
+            raise ValueError(f"parameter {key}={val!r}: this VHDL generic takes only 0 and 1, or false and true")
+        return ("false", "true")[num] if kind == "boolean" else f"'{num}'"
+    if kind == "array":
+        # GHDL would read 1010 as four bits, and Verilog as a thousand and ten.
+        raise ValueError(f"parameter {key}={val!r}: a number cannot set a VHDL generic that is an array "
+                         "(set it in a wrapper)")
+    return str(num)
+
+
+def ghdl_generic_args(params: dict | None, kinds: dict[str, str] | None = None) -> list[str]:
+    """`-g` overrides for ghdl; strings pass through unquoted (ghdl -gK=V)."""
+    return [f"-g{key}={ghdl_generic(key, val, kinds or {})}" for key, val in (params or {}).items()]
 
 
 _CASE_ATTRIBUTES = re.compile(r"(?m)^\s*attribute \\(?:full|parallel)_case\b.*\n")
@@ -441,22 +492,17 @@ def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | No
 
 
 _COMMENT = re.compile(r'"(?:[^"\\\n]|\\.)*"|//[^\n]*|/\*.*?\*/', re.DOTALL)
-_INCLUDE = re.compile(r'(?m)^\s*`include\s+(?:"([^"]+)"|<([^>]+)>|(\S+))')
-_SYNTHESIS, _YOSYS = (re.compile(rf"`(?:ifdef|ifndef|elsif|undef|define)\s+{name}\b|`{name}\b")
-                      for name in ("SYNTHESIS", "YOSYS"))
+_INCLUDE = re.compile(r'`include\s+(?:"([^"]+)"|<([^>]+)>|(\S+))')
+# What each simulator that runs here defines.
+SIMULATORS = ("__ICARUS__", "VERILATOR")
 _CASEX = re.compile(r"\bcasex\b")
 
 
-def asks_for_synthesis(root: Path, sources: list[str], include_dirs: list[str] | None) -> bool:
-    """Whether these Verilog sources may differ between synthesis and simulation:
-    Yosys defines SYNTHESIS, simulators do not."""
-    return _mentions(_SYNTHESIS, root, sources, include_dirs)
-
-
-def asks_for_yosys(root: Path, sources: list[str], include_dirs: list[str] | None) -> bool:
-    """Whether these Verilog sources may differ between Yosys and every other tool:
-    only Yosys defines YOSYS."""
-    return _mentions(_YOSYS, root, sources, include_dirs)
+def asks_for(name: str, root: Path, sources: list[str], include_dirs: list[str] | None) -> bool:
+    """Whether these Verilog sources may differ where `name` is defined. Yosys defines YOSYS,
+    which no other tool does, and SYNTHESIS, which simulators do not."""
+    return _mentions(re.compile(rf"`(?:ifdef|ifndef|elsif|undef|define)\s+{name}\b|`{name}\b"),
+                     root, sources, include_dirs)
 
 
 def uses_casex(root: Path, sources: list[str], include_dirs: list[str] | None) -> bool:
@@ -593,6 +639,23 @@ class Language:
         """What reading this language into Yosys needs and the machine lacks."""
         return [] if have("yosys") else ["yosys"]
 
+    def ports(self, root: Path, top: str, sources: list[str], *, params: dict | None = None,
+              std: str | None = None,
+              include_dirs: list[str] | None = None) -> dict[str, tuple[str, int]]:
+        """Ports of `top` as elaborated: name -> (direction, width in bits)."""
+        with tempfile.TemporaryDirectory(prefix=".thdl_sv_", dir=root) as tmp:
+            cmds = self.yosys_read(root, top, sources, params=params, std=std or self.default_std,
+                                   workdir=Path(tmp), include_dirs=include_dirs)
+            out_json = Path(tmp) / "ports.json"
+            rel = Path(os.path.relpath(out_json, root)).as_posix()
+            _, out = run_output([tool("yosys"), "-"], root,
+                                input_text="\n".join([*cmds, "proc", f"write_json {rel}"]) + "\n")
+            if not out_json.exists():
+                raise RuntimeError(f"yosys wrote no port list for '{top}': {out[-300:]}")
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+        return {name: (p["direction"], len(p["bits"]))
+                for name, p in data["modules"][top]["ports"].items()}
+
     # include_dirs: a side's resolved `include_dirs` (Verilog only; the
     # manifest check refuses them on a VHDL side).
 
@@ -614,8 +677,9 @@ class Language:
                    params: dict[str, int] | None = None, std: str = "08",
                    workdir: Path | None = None,
                    include_dirs: list[str] | None = None,
-                   synthesis: bool = True, yosys: bool = True) -> list[str]:
+                   synthesis: bool = True, yosys: bool = True, simulator: str = "") -> list[str]:
         # synthesis, yosys: whether SYNTHESIS and YOSYS are defined (Verilog only).
+        # simulator: what this one defines is defined too (one of SIMULATORS).
         raise NotImplementedError
 
     def yosys_read_formal(self, root: Path, top: str, sources: list[str], *,
@@ -717,16 +781,16 @@ class Verilog(Language):
              *icarus_include_args(include_dirs), *icarus_sources(sources)], root)
 
     def yosys_read(self, root, top, sources, *, params=None, std="2001", workdir=None,
-                   include_dirs=None, synthesis=True, yosys=True) -> list[str]:
+                   include_dirs=None, synthesis=True, yosys=True, simulator="") -> list[str]:
         require("yosys")
         files = [_yosys_source(s, root) for s in sources]
         if not yosys:
             files = [_without_yosys(f, root, Path(workdir or root) / f"_not_yosys_{top}_{i}.v")
                      for i, f in enumerate(files)]
-        cmds = [f"read_verilog{'' if synthesis else ' -nosynthesis'}{_yosys_incdirs(root, include_dirs)} "
-                + " ".join(files)]
-        pre, chparam = verilog_param_cmds(top, params)
-        cmds += [*pre, f"hierarchy -check -top {top}{chparam}"]
+        cmds = [f"read_verilog{'' if synthesis else ' -nosynthesis'}{f' -D{simulator}=1' if simulator else ''}"
+                f"{_yosys_incdirs(root, include_dirs)} " + " ".join(files)]
+        _check_strings(root, cmds, top, params)
+        cmds += [*verilog_param_cmds(top, params), f"hierarchy -check -top {top}"]
         return _case_as_simulated(root, cmds, top, workdir)
 
     def yosys_read_formal(self, root, top, sources, *, props=None, params=None,
@@ -739,9 +803,8 @@ class Verilog(Language):
         # to use for both the RTL and the property harness.
         require("yosys")
         files = " ".join(_yosys_source(s, root) for s in [*sources, *(props or [])])
-        pre, chparam = verilog_param_cmds(top, params)
-        cmds = [f"read_verilog -sv -formal{_yosys_incdirs(root, include_dirs)} {files}", *pre,
-                f"hierarchy -check -top {top}{chparam}"]
+        cmds = [f"read_verilog -sv -formal{_yosys_incdirs(root, include_dirs)} {files}",
+                *verilog_param_cmds(top, params), f"hierarchy -check -top {top}"]
         return _case_as_simulated(root, cmds, top, workdir)
 
 
@@ -885,7 +948,7 @@ class SystemVerilog(Verilog):
         """
         what = f"parameters {vals} of '{top}'"
 
-        def probe(over: dict[str, str], relax: str = "") -> dict[str, str | None]:
+        def dump(over: dict[str, str], relax: str = "") -> dict | None:
             text = ", ".join(f".{k}({v})" for k, v in over.items())
             with tempfile.TemporaryDirectory(prefix=".thdl_sv_", dir=root) as tmp:
                 src = Path(tmp) / "param_probe.sv"
@@ -895,8 +958,19 @@ class SystemVerilog(Verilog):
                 out = _run_slang(root, [*setup, f"{base} --ast-compilation-only --dump-ast{relax} "
                                                 f"--top translatehdl_param_probe {files} "
                                                 f"{self._path(root, src)}"], what)
-            return sv_ast.check_params(sv_ast.split_dump(out)[0], "translatehdl_dut", params)
+            return sv_ast.split_dump(out)[0]
 
+        def probe(over: dict[str, str], relax: str = "") -> dict[str, str | None]:
+            return sv_ast.check_params(dump(over, relax), "translatehdl_dut", params)
+
+        if strings := [k for k, v in params.items() if is_string_param(v)]:
+            try:
+                numbers = sv_ast.number_params(
+                    dump({k: v for k, v in vals.items() if k not in strings}), "translatehdl_dut", strings)
+            except RuntimeError:
+                numbers = []            # such as one without a default, which is no number either
+            if numbers:
+                raise ValueError(not_a_string(numbers[0], params[numbers[0]]))
         try:
             return bool(probe(vals))
         except RuntimeError as exc:
@@ -1008,34 +1082,17 @@ class SystemVerilog(Verilog):
         _run_slang(root, [*setup, f"{read} --ast-compilation-only"], "lint")
 
     def yosys_read(self, root, top, sources, *, params=None, std="2017", workdir=None,
-                   include_dirs=None, synthesis=True, yosys=True) -> list[str]:
+                   include_dirs=None, synthesis=True, yosys=True, simulator="") -> list[str]:
         # Assertions are L2b's business; read_verilog drops them here too.
         return self._read(root, top, sources, params, std, include_dirs, workdir,
                           " --ignore-assertions" + ("" if synthesis else " --no-synthesis-define")
-                          + ("" if yosys else " -U YOSYS"))
+                          + ("" if yosys else " -U YOSYS") + (f" -D {simulator}=1" if simulator else ""))
 
     def yosys_read_formal(self, root, top, sources, *, props=None, params=None,
                           std="2017", workdir=None, include_dirs=None) -> list[str]:
         # Same defines as `read_verilog -formal`: FORMAL, and not SYNTHESIS.
         return self._read(root, top, [*sources, *(props or [])], params, std, include_dirs,
                           workdir, " --no-synthesis-define -D FORMAL")
-
-    def ports(self, root: Path, top: str, sources: list[str], *, params: dict | None = None,
-              std: str = "2017",
-              include_dirs: list[str] | None = None) -> dict[str, tuple[str, int]]:
-        """Ports of `top` as elaborated: name -> (direction, width in bits)."""
-        with tempfile.TemporaryDirectory(prefix=".thdl_sv_", dir=root) as tmp:
-            cmds = self.yosys_read(root, top, sources, params=params, std=std,
-                                   workdir=Path(tmp), include_dirs=include_dirs)
-            out_json = Path(tmp) / "ports.json"
-            rel = Path(os.path.relpath(out_json, root)).as_posix()
-            _, out = run_output([tool("yosys"), "-"], root,
-                                input_text="\n".join([*cmds, "proc", f"write_json {rel}"]) + "\n")
-            if not out_json.exists():
-                raise RuntimeError(f"yosys wrote no port list for '{top}': {out[-300:]}")
-            data = json.loads(out_json.read_text(encoding="utf-8"))
-        return {name: (p["direction"], len(p["bits"]))
-                for name, p in data["modules"][top]["ports"].items()}
 
 
 def _rtlil_parts(sig: str) -> list[str]:
@@ -1298,8 +1355,7 @@ class Vhdl(Language):
         with tempfile.TemporaryDirectory(prefix=".ghdl_", dir=root) as tmp:
             library = Path(tmp)
             self._with_starts(root, sources, std, out.parent, library)
-            gen = ghdl_generic_args(params,
-                                    _string_generics_needed(root, sources, top, std, params))
+            gen = ghdl_generic_args(params, vhdl_generics(root, sources, top, std) if params else {})
 
             def synth(kind: str) -> str:
                 res = subprocess.run(
@@ -1330,7 +1386,7 @@ class Vhdl(Language):
         out.write_text(_named_as(text, top), encoding="utf-8", errors="surrogateescape", newline="\n")
 
     def yosys_read(self, root, top, sources, *, params=None, std="08", workdir=None,
-                   include_dirs=None, synthesis=True, yosys=True) -> list[str]:
+                   include_dirs=None, synthesis=True, yosys=True, simulator="") -> list[str]:
         require("ghdl", "yosys")
         workdir = workdir or root
         net = _vhdl_netlist(workdir, top)
@@ -1365,7 +1421,7 @@ class Vhdl(Language):
         # order of the `ghdl --synth` call in netlist() above, which is the one
         # shape proven to work against the pinned toolchain.
         gen = "".join(" " + g for g in ghdl_generic_args(
-            params, _string_generics_needed(root, sources, top, std, params)))
+            params, vhdl_generics(root, sources, top, std) if params else {}))
         return [f"ghdl --std={std} -fsynopsys --workdir={scratch_path(library, root)} "
                 f"-fpsl{gen} {' '.join(files)} -e {top}",
                 f"hierarchy -check -top {top}"]
