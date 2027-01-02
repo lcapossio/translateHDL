@@ -147,7 +147,8 @@ divergence into a silent one. Identify and match across sides:
     `unique if`, or none, when two apply. So it cannot vouch for code that does either. If the source does neither, look at the step it names: the netlist may be wrong.
   - Outputs that are x are not compared. One that is x all the time, or a bit of one, counts as
     not checked too, and is named ("always x in simulation"). Often a register has neither a
-    reset nor a start value. Give it one on both sides, in a copy of the golden.
+    reset nor a start value. Give it one on both sides, in a copy of the golden. A state machine
+    that leaves an unknown state by its `default` needs none.
   - How a simulation starts is mostly left out, as the proof does not model it. A difference
     that stays can still SKIP a correct design: one reset pin used as `posedge` and as
     `negedge` is active for one of the two from the start.

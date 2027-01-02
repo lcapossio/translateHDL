@@ -96,7 +96,8 @@ and still compile on both sides. An explicit contract — checked by Layer 0 and
 enforced by Layer 2's name-based port matching — turns that silent failure mode
 into a hard error. Limits:
 
-- L2 recognises a wrapper by `formal.modules[].wrapper`, or by `golden_top` and `candidate_top`.
+- L2 recognises a wrapper by `formal.modules[].wrapper`, or by a `golden_top` that instantiates the
+  golden.
   One that is given as `golden.top` is a design like any other, which may leave an output of
   what it instantiates open on purpose. Name the real module in `golden.top`.
 - A wrapper on the golden side only adds names that the candidate has not, so a proof through one

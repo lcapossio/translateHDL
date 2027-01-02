@@ -91,7 +91,8 @@ be read is an error (exit 2). A manifest key that no layer reads or that is give
 and `params` of a side that no proven configuration has, are errors too. So are two sides
 that are the same files and top, a simulation with the other side's files, a simulation
 without a proof whose bench does not set the `params`, an entity in two files, a proof of a
-module of the golden against itself (a forgotten `candidate_top`), and a header in the
+module of the golden against itself (a forgotten `candidate_top`; sides that share
+a file with that module must name it there or in `candidate.top`), and a header in the
 manifest's folder that differs from the one of that name that the source would get. A
 property-only run (`--only L2b`) is INCOMPLETE by construction - assert it with
 `--expect incomplete --strict`, which still fails if L2b itself proved nothing.
