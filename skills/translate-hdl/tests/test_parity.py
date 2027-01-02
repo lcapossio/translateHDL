@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2026 Leonardo Capossio - bard0 design
+# Copyright (C) 2026-2027 Leonardo Capossio - bard0 design
 # Author: Leonardo Capossio - bard0 design - hello@bard0.com
 """Self-tests for the translateHDL parity ladder.
 
@@ -262,8 +262,8 @@ def test_disabled_formal_does_not_produce_a_proof_verdict(stripped_manifest):
 
 
 def test_simulation_only_run_is_not_called_a_proof():
-    # A manifest with sim layers but no `formal:` section still exits 0 - the
-    # layers that ran did agree - but the wording must not claim a proof.
+    # A manifest with sim layers but no `formal:` section: the layers that ran
+    # did agree, but that is no PASS, and no exit 0.
     man = yaml.safe_load(Path(GOOD).read_text(encoding="utf-8"))
     man.pop("formal", None)
     man.pop("properties", None)
@@ -273,8 +273,10 @@ def test_simulation_only_run_is_not_called_a_proof():
         path = fh.name
     try:
         out = _parity_out(path, "--only", "L3a")
-        assert "RESULT: PASS" in out, out
+        assert "RESULT: SIMULATED" in out, out
         assert "simulation evidence only" in out, out
+        assert _parity(path, "--only", "L3a") == 77
+        assert _parity(path, "--only", "L3a", "--strict") == 1
     finally:
         Path(path).unlink(missing_ok=True)
 
@@ -328,7 +330,8 @@ def test_expect_flag_matches_and_mismatches():
     # so the result is deterministic with just Icarus present.
     assert _parity(BAD, "--only", "L3a", "--expect", "fail") == 0
     assert _parity(BAD, "--only", "L3a", "--expect", "pass") == 1
-    assert _parity(GOOD, "--only", "L3a", "--expect", "pass") == 0
+    assert _parity(GOOD, "--only", "L3a", "--expect", "simulated") == 0
+    assert _parity(GOOD, "--only", "L3a", "--expect", "pass") == 1
 
 
 # --- two clocks + generate-scoped state (Verilog golden, VHDL candidate) ------

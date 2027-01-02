@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2026 Leonardo Capossio - bard0 design
+# Copyright (C) 2026-2027 Leonardo Capossio - bard0 design
 # Author: Leonardo Capossio - bard0 design - hello@bard0.com
 """Shared helpers for the translateHDL parity ladder.
 
@@ -113,6 +113,8 @@ class LayerResult:
         if not self.items:
             return self.status
         statuses = {status for _, status, _ in self.items}
+        if unknown := statuses - EXIT.keys():
+            raise ValueError(f"no such status: {', '.join(sorted(map(str, unknown)))}")
         if statuses == {N_A}:
             return N_A
         statuses.discard(N_A)

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2026 Leonardo Capossio - bard0 design
+# Copyright (C) 2026-2027 Leonardo Capossio - bard0 design
 # Author: Leonardo Capossio - bard0 design - hello@bard0.com
 """What surrounds the proof: other runs in the same folder, the path of that
 folder, tools that cannot build a design, the waveform window, the options."""
@@ -609,7 +609,10 @@ def test_strict_wants_a_formal_section_to_prove_something(tmp_path, monkeypatch,
         man.write_text(yaml.safe_dump(data), encoding="utf-8")
         for expected in ([], ["--expect", "pass"]):
             code, out = _parity(monkeypatch, capsys, str(man), "--only", "L2,L3a", "--strict", *expected)
-            assert code != 0, out
+            assert code != 0 and "RESULT: PASS" not in out, out
+        # Who asks for no more than simulations gets that, and it is not called a proof.
+        code, out = _parity(monkeypatch, capsys, str(man), "--only", "L2,L3a", "--strict", "--expect", "simulated")
+        assert code == 0 and "RESULT: SIMULATED" in out, out
 
 
 @pytest.mark.parametrize("args", ([], ["--strict"], ["--expect", "fail"]))
@@ -1114,12 +1117,16 @@ def test_cocotb_that_fails_is_an_error(tmp_path, monkeypatch):
     ({"L2": PASS, "L2b": SKIP}, "PASS", 1), ({"L2": PASS, "L2b": BOUNDED}, "PASS", 1),
     ({"L2": PASS, "L2b": FAIL}, "FAIL", 1), ({"L2b": PASS}, "INCOMPLETE", 1), ({"L2": [PASS, BOUNDED]}, "BOUNDED", 1),
     ({"L2": [PASS, SKIP]}, "INCOMPLETE", 1), ({"L2": [BOUNDED, SKIP]}, "BOUNDED", 1),
-    ({"L2": [PASS, N_A]}, "PASS", 0), ({"L2": [N_A, N_A]}, "INCOMPLETE", 1)), ids=str)
+    ({"L2": [PASS, N_A]}, "PASS", 0), ({"L2": [N_A, N_A]}, "INCOMPLETE", 1),
+    ({"L3a": PASS}, "SIMULATED", 1), ({"L0": PASS, "L3b": PASS}, "SIMULATED", 1), ({"L2": N_A, "L3a": PASS}, "SIMULATED", 1),
+    ({"L2": [], "L3a": PASS}, "SIMULATED", 1), ({"L2": []}, "INCOMPLETE", 1), ({"L3a": PASS, "L3b": SKIP}, "INCOMPLETE", 1),
+    ({"L3a": PASS, "L3b": FAIL}, "FAIL", 1), ({"L3a": PASS, "MAN": FAIL}, "ERROR", 1),
+    ({"L2b": PASS, "L3a": PASS}, "SIMULATED", 1), ({"L2b": FAIL, "L3a": PASS}, "FAIL", 1)), ids=str)
 def test_only_a_full_proof_is_strictly_a_pass(tmp_path, monkeypatch, capsys, layers, says, strict):
     def layer(statuses):
         def run(_):
             many = statuses if isinstance(statuses, list) else [statuses]
-            res = LayerResult("x", many[0])
+            res = LayerResult("x", many[0] if many else PASS)      # [] claims it with nothing to show
             for n, status in enumerate(many):
                 res.add(f"m{n}", status, "")
             return res
@@ -1131,6 +1138,37 @@ def test_only_a_full_proof_is_strictly_a_pass(tmp_path, monkeypatch, capsys, lay
     assert f"RESULT: {says} " in out and (code == 0) == (says == "PASS"), out
     code, out = _parity(monkeypatch, capsys, man, "--strict")
     assert code == strict, out
+
+
+@pytest.mark.parametrize(("layers", "expect", "code"), (
+    ({"L3a": PASS, "L3b": PASS}, "simulated", 0), ({"L2": PASS, "L3a": PASS}, "simulated", 1),
+    ({"L3a": PASS}, "pass", 1), ({"L3a": PASS, "L3b": SKIP}, "simulated", 1), ({"L3a": SKIP}, "simulated", 1),
+    ({"L3a": SKIP, "L3b": PASS}, "incomplete", 1), ({"L0": PASS}, "incomplete", 0), ({"L2": BOUNDED}, "bounded", 0),
+    ({"L2": BOUNDED, "L3a": SKIP}, "bounded", 1), ({"L2": [BOUNDED, SKIP]}, "bounded", 1),
+    ({"L2": FAIL, "L3a": SKIP}, "fail", 0)), ids=str)
+def test_strict_takes_no_skipped_layer_whatever_is_expected(tmp_path, monkeypatch, capsys, layers, expect, code):
+    def layer(statuses):
+        res = LayerResult("x", N_A)
+        for n, status in enumerate(statuses if isinstance(statuses, list) else [statuses]):
+            res.add(f"m{n}", status, "")
+        return lambda _: res
+
+    monkeypatch.setattr(parity, "LAYERS", [(tag, tag, layer(status)) for tag, status in layers.items()])
+    man = _manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 1)
+    got, out = _parity(monkeypatch, capsys, man, "--strict", "--expect", expect)
+    assert got == code, out
+
+
+def test_status_that_nobody_knows_is_no_pass(tmp_path, monkeypatch, capsys):
+    def layer(_):
+        res = LayerResult("x", PASS)
+        res.add("m", "OVER")
+        res.status = res.rollup()
+        return res
+
+    monkeypatch.setattr(parity, "LAYERS", [("L2", "L2", layer)])
+    code, out = _parity(monkeypatch, capsys, _manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 1))
+    assert code == 1 and "RESULT: ERROR" in out and "no such status: OVER" in out, out
 
 
 def test_error_beside_a_divergence_is_a_divergence():

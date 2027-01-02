@@ -48,7 +48,7 @@ interface:
 formal:
   enabled: true              # false (or omitting the section) -> the layer reports
                              # N/A, never PASS: a proof you switched off is not a
-                             # proof. The run then says "NO formal proof ran".
+                             # proof. The RESULT is then SIMULATED at best.
   engine: yosys              # yosys (built-in equiv_induct); eqy = experimental/untested
   clock_model: clk2fflogic   # clk2fflogic (default): clocks/async resets are solver
                              #   inputs, so clock-domain/edge mistakes are caught; one
