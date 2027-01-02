@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # translateHDL self-test: L4 matched the top ignoring case and counted the
-# kept child L4case on both sides (0 vs 0) instead of the tops (0 vs 1). Must
-# FAIL at 5%. Needs yosys.
+# kept child L4case on both sides (0 vs 0) instead of the tops. Must count
+# 0 vs 1 cells. Needs yosys.
 version: 1
 name: l4case_bad_parity
 description: l4case.v vs l4case_big.v, synth counts only

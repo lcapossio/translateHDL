@@ -41,6 +41,10 @@ Triggers: *"translate/port/convert this VHDL to Verilog"* (or the reverse),
 6. **Report** per [rules/proof_discipline.md](rules/proof_discipline.md): state
    the assumptions, deliver the evidence packet, and never present simulation
    alone or BOUNDED as a full proof.
+7. **Check area separately.** A proof says nothing about area: a proven translation can need
+   several times the LUTs of the original. L4's cell counts do not show it. Synthesise both sides
+   with the target's tool, block by block from the smallest up, and report the numbers with the
+   tool, its version and the part, or say that area was not checked.
 
 ## The parity ladder
 
@@ -52,7 +56,7 @@ Triggers: *"translate/port/convert this VHDL to Verilog"* (or the reverse),
 | L2b properties *(optional)* | `properties.py` | **proof**: stated properties hold on *each side* — a **contract** claim, outside the equivalence verdict |
 | L3a trace | `compare_traces.py` | matched benches emit identical `TRACE` lines |
 | L3b waveform | `compare_waveforms.py` | normalized VCDs of observables agree |
-| L4 synth | `synth_compare.py` | similar cell counts (sanity, not proof) |
+| L4 synth | `synth_compare.py` | nothing: unmapped cell counts for information (neither proof nor area) |
 
 **Clock model.** L2 defaults to `formal.clock_model: clk2fflogic`: clocks and
 async resets become solver inputs, so a register on the wrong clock, edge or
@@ -75,12 +79,13 @@ source says. Quote that.
 
 | Verdict | Exit | Meaning |
 | --- | --- | --- |
-| **PASS** | 0 | L2 proved the listed modules, each side was simulated next to its netlist, and every other executed layer agrees. A *closed* `equiv_induct` (or the induction that replaces it, see [`proof_discipline.md`](rules/proof_discipline.md)) plus its base case (checked from the initial values) is **unbounded** — holds for all time. |
+| **PASS** | 0 | L2 proved the listed modules, each side was simulated next to its netlist, and every other executed layer that judges agrees. A *closed* `equiv_induct` (or the induction that replaces it, see [`proof_discipline.md`](rules/proof_discipline.md)) plus its base case (checked from the initial values) is **unbounded** — holds for all time. |
 | **BOUNDED** | 77 | induction did not close, but no counterexample within `formal.bounded_depth` solver steps (2 steps per clock edge under the default `clk2fflogic` clock model). Strong evidence, **not a full proof**. |
 | **SIMULATED** | 77 | the simulations (L3a, L3b) agree, and L2 did not run or proves nothing. Evidence for the stimulus that ran, **not a proof**. |
-| **FAIL** | 1 | a real divergence: L2 has a counterexample (cycle + input vectors), or the ports, a trace or a waveform differ. If only L4 fails, the size differs, which says nothing about behaviour. |
+| **FAIL** | 1 | a real divergence: L2 has a counterexample (cycle + input vectors), or the ports, a trace or a waveform differ. |
 | **ERROR** | 1 | a layer could not run (a crash, a wrong manifest, a bench that stops with an error). Says nothing about equivalence. |
 | **INCOMPLETE** | 77 | a layer SKIPped (a missing tool, a design it cannot judge, a proof that did not close without `formal.bounded_depth`), or no layer that compares behaviour (L2, L3a, L3b) ran, or L2 proved a netlist that no simulator confirmed. Never a false PASS. |
+| **INFO** | — | of a layer (L4): a measurement that decides nothing. No evidence, and never the RESULT. |
 | **N/A** | — | an *optional* layer had nothing configured. Carries no evidence, so it can never produce a PASS on its own. |
 
 `--strict` turns BOUNDED, INCOMPLETE and SIMULATED into FAIL (use in CI). It also fails on a

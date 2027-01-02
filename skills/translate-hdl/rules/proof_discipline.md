@@ -303,8 +303,14 @@ unreachable or don't-care space. **Record it, don't hide it.**
   L2 SKIPs. Use a newer build, such as that of the OSS CAD Suite.
 - A port of another width, or a parameter in the manifest that the design does not have,
   SKIPs L2, and the RESULT is INCOMPLETE if no other layer FAILs.
-- **L4** compares the number of cells, not of wires or memories, and a cell counts as one
-  however wide it is. A FAIL there says nothing about behaviour.
+- **Area**: a proof says nothing about it. A proven translation can need several times the LUTs of
+  the original (see [vhdl_to_verilog.md](vhdl_to_verilog.md), section 2). Synthesise both sides,
+  from their own sources, with the tool of your target.
+- **L4** counts cells, not wires or memories, for information (INFO): the counts never decide a RESULT.
+  It is not area either. Nothing is mapped to a technology, a cell counts as one however wide it is, and
+  a VHDL side is counted as GHDL's netlist, which can itself be several times larger than what
+  the target's tool makes of the VHDL. A side that cannot be synthesised is still an ERROR, and a
+  missing tool a SKIP.
 - **Record-flattened interfaces** need a wrapper — see
   [interface_contract.md](interface_contract.md).
 - **`eqy` engine** is disabled: every proof SKIPs until it is verified.

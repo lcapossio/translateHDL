@@ -14,6 +14,7 @@ status to a process exit code:
 * ``SKIP``    -> 77  (a required external tool is not installed, or the tool
   stopped before reaching a verdict: no evidence either way)
 * ``BOUNDED`` -> 77  (no divergence up to a depth; NOT a full proof)
+* ``INFO``    -> 0   (this layer measured something, and judges nothing by it)
 * ``N/A``     -> 0   (this layer had nothing to check for this manifest)
 
 The SKIP code (77, the autotools convention) lets the orchestrator and CI tell
@@ -23,7 +24,8 @@ masquerades as a passing proof.
 ``N/A`` exists so an OPTIONAL layer that was never asked to do anything cannot
 be read as evidence. A layer returning PASS asserts "I checked, and it holds";
 a layer with nothing configured must say N/A instead, or an unconfigured
-optional layer would silently contribute a passing verdict.
+optional layer would silently contribute a passing verdict. ``INFO`` is no evidence
+either: L4 counts cells, which says nothing about behaviour and little about area.
 """
 
 from __future__ import annotations
@@ -61,12 +63,14 @@ PASS = "PASS"
 FAIL = "FAIL"
 SKIP = "SKIP"
 BOUNDED = "BOUNDED"   # equivalent up to a bounded depth, but not fully proven
+INFO = "INFO"         # a measurement that decides nothing; NOT evidence
 N_A = "N/A"           # layer not configured for this manifest; NOT evidence
 
 # BOUNDED and SKIP both mean "not a full proof, but no divergence found" -> 77.
 # N_A is 0: nothing was asked of the layer, so it is not a failure - but the
 # orchestrator must not fold it into a PASS verdict either (see parity.py).
-EXIT = {PASS: 0, FAIL: 1, SKIP: 77, BOUNDED: 77, N_A: 0}
+# INFO is 0 for the same reason: nothing was judged.
+EXIT = {PASS: 0, FAIL: 1, SKIP: 77, BOUNDED: 77, INFO: 0, N_A: 0}
 
 
 class ToolMissing(Exception):
@@ -104,7 +108,7 @@ class LayerResult:
         return EXIT[self.status]
 
     def rollup(self) -> str:
-        """Derive overall status from sub-items (FAIL > BOUNDED > SKIP > PASS).
+        """Derive overall status from sub-items (FAIL > BOUNDED > SKIP > PASS > INFO).
 
         N_A items are neutral: they carry no evidence either way, so they are
         ignored unless EVERY item is N_A (then the layer as a whole did
@@ -126,7 +130,8 @@ class LayerResult:
         if SKIP in statuses:
             # any skip -> partial; never mistaken for a full proof.
             return SKIP
-        return PASS
+        # Nothing but measurements: no pass, as nothing was judged.
+        return INFO if statuses == {INFO} else PASS
 
     def gap(self) -> str:
         """What the proofs of this layer leave open about their netlists; "" if nothing."""

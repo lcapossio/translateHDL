@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2026 Leonardo Capossio - bard0 design
+# Copyright (C) 2026-2027 Leonardo Capossio - bard0 design
 # Author: Leonardo Capossio - bard0 design - hello@bard0.com
-"""Layer 4 — synthesis resource sanity.
+"""Layer 4 — cell counts of both sides, for information.
 
-Generalized from spacewire_light's scripts/synth_resource_compare.py. This is
-NOT an equivalence proof — Layer 2 is. It synthesizes both sides with Yosys and
-compares cell/wire/memory counts per parameter set, flagging gross structural
-divergence and documenting area parity. A delta beyond ``synth.tolerance_pct``
-(default 5%) is reported as FAIL; otherwise PASS with the table.
+Generalized from spacewire_light's scripts/synth_resource_compare.py. It
+synthesizes both sides with Yosys and prints their cell counts per parameter
+set. This is no equivalence proof (Layer 2 is) and no measure of area: nothing is
+mapped to a technology, a cell counts as one however wide it is, and a VHDL side
+is counted as GHDL's netlist, which may already cost several times what the
+VHDL does. So a count is INFO and never fails a run; one beyond
+``synth.tolerance_pct`` (default 5%) only says so. A side that cannot be
+synthesized is still a FAIL ("could not run"), and a missing tool a SKIP.
 """
 
 from __future__ import annotations
@@ -23,8 +26,8 @@ import languages
 from _common import (
     COULD_NOT_RUN,
     FAIL,
+    INFO,
     N_A,
-    PASS,
     SKIP,
     LayerResult,
     ToolMissing,
@@ -137,18 +140,19 @@ def compare(manifest_path: str) -> LayerResult:
             except (RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
                 res.add(label, FAIL, f"{COULD_NOT_RUN}{exc}")
                 continue
-            ref = g["cells"] or 1
-            delta = 100.0 * (c["cells"] - g["cells"]) / ref
-            rows.append((label, g["cells"], c["cells"], delta))
-            status = FAIL if abs(delta) > tol else PASS
-            res.add(label, status, f"cells golden={g['cells']} candidate={c['cells']} "
-                                   f"({delta:+.1f}%)")
+            gold, cand = g["cells"], c["cells"]
+            # No percentage of nothing.
+            delta = 100.0 * (cand - gold) / gold if gold else float("inf") if cand else 0.0
+            percent = f"{delta:+.1f}%" if gold or not cand else "from 0"
+            note = f", beyond tolerance_pct {tol}" if abs(delta) > tol else ""
+            rows.append((label, gold, cand, percent, note))
+            res.add(label, INFO, f"cells golden={gold} candidate={cand} ({percent}{note})")
 
-    print("\nSynthesis resource comparison (cells)")
+    print("\nCells of both sides (not mapped to a technology: this is not area)")
     print(f"{'config':<28} {'golden':>8} {'candidate':>10} {'delta':>8}")
-    for label, gc, cc, d in rows:
-        print(f"{label:<28} {gc:>8} {cc:>10} {d:>+7.1f}%")
-    res.detail = f"tolerance {tol}%"
+    for label, gold, cand, percent, note in rows:
+        print(f"{label:<28} {gold:>8} {cand:>10} {percent:>8}{note}")
+    res.detail = "cell counts for information: no verdict, and not area"
     res.status = res.rollup()
     return res
 

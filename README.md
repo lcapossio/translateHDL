@@ -122,7 +122,7 @@ was not checked against its source) or SIMULATED (the simulations agree, no proo
 | **L2b properties** *(optional)* | **proof** that stated properties hold on each side — a contract claim, not an equivalence claim |
 | L3a trace | matched deterministic benches emit identical `TRACE` lines |
 | L3b waveform | normalized VCDs of observables agree |
-| L4 synth | similar cell counts (sanity, not proof) |
+| L4 synth | nothing: unmapped cell counts for information (neither proof nor area) |
 
 **Certainty:** L2 PASS means *formally proven equivalent* — a closed
 `equiv_induct` proof, plus its base case checked from the declared initial
@@ -138,6 +138,10 @@ net and the only evidence for code formal can't reach (testbenches,
 non-synthesizable constructs). Missing tools yield SKIP, never a false PASS;
 `--strict` makes BOUNDED, INCOMPLETE and SIMULATED failures (use it in CI). A layer that could not run
 gives `RESULT: ERROR`, which says nothing about equivalence.
+
+**Area is not covered.** A proven translation can need several times the LUTs of the original, and
+L4's cell counts do not show it. Synthesise both sides with your target's tool. Patterns that cost
+area are in [vhdl_to_verilog.md](skills/translate-hdl/rules/vhdl_to_verilog.md), section 2.
 
 **L2b (optional)** answers a different question from the rest of the ladder.
 Every other layer asks *"is the candidate the same as the golden?"*; L2b asks

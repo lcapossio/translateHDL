@@ -42,6 +42,7 @@ import synth_compare  # noqa: E402
 from _common import (  # noqa: E402
     BOUNDED,
     FAIL,
+    INFO,
     N_A,
     PASS,
     SKIP,
@@ -401,7 +402,7 @@ def test_l4_counts_the_flattened_top():
     res = parity._run_layer(synth_compare.compare, HIER_L4, "compare")
     if res.rollup() == SKIP:
         pytest.skip("ghdl/yosys not present")
-    assert res.rollup() == PASS, res.items
+    assert res.rollup() == INFO and "beyond" not in str(res.items), res.items
     assert all("golden=0 " not in item[2] and "candidate=0 " not in item[2]
                for item in res.items), res.items
 
@@ -414,7 +415,7 @@ def test_l4_counts_kept_hierarchy():
                             "compare")
     if res.rollup() == SKIP:
         pytest.skip("yosys not present")
-    assert res.rollup() == FAIL, res.items
+    assert res.rollup() == INFO and "golden=1 candidate=3 " in res.items[0][2], res.items
 
 
 def test_l4_top_matches_by_exact_name():
@@ -424,7 +425,7 @@ def test_l4_top_matches_by_exact_name():
                             "compare")
     if res.rollup() == SKIP:
         pytest.skip("yosys not present")
-    assert res.rollup() == FAIL, res.items
+    assert res.rollup() == INFO and "golden=0 candidate=1 " in res.items[0][2], res.items
 
 
 def test_l4_totals_add_kept_submodules():
@@ -440,8 +441,8 @@ STRPARAM = ROOT / "tests" / "fixtures" / "strparam"
 def test_string_parameter_good_passes_formal_and_synth():
     # MODE="ADD" is not the default: it must reach the parent of the top on the
     # Verilog side and `-gMODE=ADD` on the GHDL side.
-    for fn in (formal_equiv.prove, synth_compare.compare):
-        assert _run(fn, str(STRPARAM / "parity_good.yml")) in (PASS, SKIP)
+    for fn, want in ((formal_equiv.prove, PASS), (synth_compare.compare, INFO)):
+        assert _run(fn, str(STRPARAM / "parity_good.yml")) in (want, SKIP)
 
 
 def test_string_parameter_reaches_both_sides():
@@ -636,7 +637,8 @@ def test_include_dirs_through_the_ladder(tmp_path):
 
     out = _parity_out(str(manifest("gen")), "--only", "MAN,L1,L2,L4", "--strict")
     assert "RESULT: PASS" in out, out
-    assert all(re.search(rf"^  {tag}\s+PASS", out, re.MULTILINE) for tag in ("L1", "L2", "L4")), out
+    assert all(re.search(rf"^  {tag}\s+PASS", out, re.MULTILINE) for tag in ("L1", "L2")), out
+    assert re.search(r"^  L4\s+INFO", out, re.MULTILINE), out
     out = _parity_out(str(manifest("gen2")), "--only", "MAN,L1,L2")
     assert re.search(r"^  L1\s+PASS", out, re.MULTILINE) and re.search(r"^  L2\s+FAIL", out, re.MULTILINE), out
 
@@ -1114,9 +1116,9 @@ endmodule
 def test_sv_source_is_proven(name):
     if "vhdl" in name and not have("ghdl"):
         pytest.skip("ghdl not present")
-    for layer in (manifest_mod.run, iface_check.check, lint.lint, formal_equiv.prove,
-                  synth_compare.compare):
+    for layer in (manifest_mod.run, iface_check.check, lint.lint, formal_equiv.prove):
         assert _run(layer, str(SVPKT / name)) == PASS, layer
+    assert _run(synth_compare.compare, str(SVPKT / name)) == INFO
 
 
 @needs_slang
@@ -1345,8 +1347,9 @@ def test_sv_state_named_error_is_not_a_tool_error(tmp_path):
                    "always_ff @(posedge clk) case (s)\nIDLE: s <= ERROR;\n"
                    "ERROR: begin y <= 4'd99; s <= IDLE; end\nendcase endmodule\n")
     man = _sv_manifest(tmp_path, fsm, ("c.sv", fsm[1]))
-    for layer in (iface_check.check, lint.lint, formal_equiv.prove, synth_compare.compare):
+    for layer in (iface_check.check, lint.lint, formal_equiv.prove):
         assert _run(layer, man) == PASS, layer
+    assert _run(synth_compare.compare, man) == INFO
 
 
 @needs_slang
@@ -1413,8 +1416,9 @@ def test_sv_interface_top_through_a_wrapper_as_top(tmp_path):
                  "module m (input logic x_v, output logic y); i_f x (); assign x.v = x_v;\n"
                  "core u (.x(x), .y(y)); endmodule\n"),
         ("c.v", "module m (input x_v, output y); assign y = x_v; endmodule\n"))
-    for layer in (iface_check.check, lint.lint, formal_equiv.prove, synth_compare.compare):
+    for layer in (iface_check.check, lint.lint, formal_equiv.prove):
         assert _run(layer, man) == PASS, layer
+    assert _run(synth_compare.compare, man) == INFO
 
 
 # --- SystemVerilog: what the proof may rely on (sv_ast.py) --------------------
@@ -2018,7 +2022,7 @@ def test_unprovable_module_does_not_hide_a_divergence(tmp_path, order):
     assert {n: s for n, s, _ in res.items} == {"bad": FAIL, "rom": SKIP}
 
 
-def test_unprovable_config_does_not_hide_a_synth_difference(tmp_path, monkeypatch):
+def test_config_that_cannot_run_does_not_hide_the_cells_of_another(tmp_path, monkeypatch):
     def stats(root, side, params, tmp, tag):
         if params["W"] == 1:
             raise languages.ToolMissing(["x"])
@@ -2032,8 +2036,9 @@ def test_unprovable_config_does_not_hide_a_synth_difference(tmp_path, monkeypatc
         monkeypatch.setattr(synth_compare, "load_manifest",
                             lambda p: yaml.safe_load(Path(p).read_text()))
         res = synth_compare.compare(str(path))
-        assert res.status == FAIL
-        assert sorted(s for _, s, _ in res.items) == [FAIL, SKIP]
+        assert res.status == SKIP
+        assert sorted(s for _, s, _ in res.items) == [INFO, SKIP]
+        assert "golden=10 candidate=20 " in str(res.items)
 
 
 @needs_slang

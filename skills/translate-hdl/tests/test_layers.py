@@ -6,6 +6,7 @@ folder, tools that cannot build a design, the waveform window, the options."""
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import types
@@ -28,6 +29,7 @@ from _common import (
     BOUNDED,
     COULD_NOT_RUN,
     FAIL,
+    INFO,
     N_A,
     PASS,
     SKIP,
@@ -126,7 +128,8 @@ def test_run_leaves_the_folder_as_it_was(tmp_path):
     for _, name, layer in parity.LAYERS:
         if name != "properties":
             res = parity._run_layer(layer, man, name)
-            assert res.rollup() == PASS, (name, res.detail, res.items)
+            want = INFO if name == "synth" else PASS
+            assert res.rollup() == want, (name, res.detail, res.items)
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
 
 
@@ -140,7 +143,7 @@ def test_folder_with_a_space_in_its_path(tmp_path, candidate):
     for add, want in ((1, PASS), (2, FAIL)):
         man = _manifest(work, ADD_VERILOG % 1, candidate % add)
         assert formal_equiv.prove(man).status == want, (add, want)
-        assert synth_compare.compare(man).status == PASS
+        assert synth_compare.compare(man).status == INFO
         assert lint.lint(man).status == PASS
 
 
@@ -714,16 +717,20 @@ def test_proof_that_does_not_close_is_no_difference(tmp_path, monkeypatch, capsy
 
 
 @needs_yosys
-def test_other_cell_count_is_a_difference_in_size_only(tmp_path, monkeypatch, capsys):
-    man = _manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % "~(~4'd1) + (a ^ a)", synth={"tolerance_pct": 0})
-    code, out = _parity(monkeypatch, capsys, man, "--only", "L2,L4")
-    if "L4   FAIL" not in out:          # this Yosys simplifies it
-        monkeypatch.setattr(synth_compare, "_stats", lambda *a: {"cells": 1 + ("c" in a[-1])})
-        code, out = _parity(monkeypatch, capsys, man, "--only", "L2,L4")
-    assert code != 0 and "NOT equivalent" not in out and "difference in size" in out, out
+def test_other_cell_count_decides_nothing(tmp_path, monkeypatch, capsys):
+    """Neither against a proof nor, if the counts are the same, for a wrong design."""
+    monkeypatch.setattr(synth_compare, "_stats", lambda *a: {"cells": 128 if a[-1][0] == "c" else 5})
+    man = _manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 1, synth={"tolerance_pct": 0})
+    _, alone = _parity(monkeypatch, capsys, man, "--only", "L2")
+    for strict in ((), ("--strict",)):
+        want, _ = _parity(monkeypatch, capsys, man, "--only", "L2", *strict)
+        code, out = _parity(monkeypatch, capsys, man, "--only", "L2,L4", *strict)
+        assert re.search(r"^  L4\s+INFO", out, re.MULTILINE) and "+2460.0%, beyond" in out, out
+        assert code == want and re.search("RESULT: .*", out)[0] == re.search("RESULT: .*", alone)[0], out
+    monkeypatch.setattr(synth_compare, "_stats", lambda *a: {"cells": 5})
     man = _manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % "(a ^ 3)", synth={"tolerance_pct": 0})
     code, out = _parity(monkeypatch, capsys, man, "--only", "L2,L4")
-    assert code != 0 and "NOT equivalent" in out, out
+    assert code == 1 and "NOT equivalent" in out, out
 
 
 def test_property_layer_that_cannot_run_hides_no_divergence(tmp_path, monkeypatch, capsys):
@@ -1107,6 +1114,41 @@ def test_cocotb_that_fails_is_an_error(tmp_path, monkeypatch):
                 start(tmp_path, side, *args, tmp_path / "b.py", tmp_path / "build", "golden")
 
 
+# --- arrays of records, as rules/vhdl_to_verilog.md translates them --------------
+ARRAY_VHDL = """library ieee; use ieee.std_logic_1164.all;
+package p is
+  type words_t is array (0 to 1) of std_logic_vector(7 downto 0);
+  type rec_t is record cfg : words_t; pad : std_logic_vector(2 downto 0); end record;
+  type recs_t is array (%s) of rec_t;
+end package;
+library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all; use work.p.all;
+entity cnt is port (b : in recs_t; n : in unsigned(1 downto 0); w : in unsigned(0 downto 0);
+                    q : out std_logic_vector(7 downto 0)); end;
+architecture rtl of cnt is begin q <= b(to_integer(n)).cfg(to_integer(w)); end;
+"""
+ARRAY_HEAD = "module cnt (input wire [4*19-1:0] b, input wire [1:0] n, input wire [0:0] w, output wire [7:0] q);\n"
+ARRAY_SELECTS = ARRAY_HEAD + """wire [18:0] r = b[(%s)*7'd19 +: 19];
+assign q = r[(1'd1 - w)*4'd8 +: 8]; endmodule
+"""
+ARRAY_TABLE = ARRAY_HEAD + """wire [7:0] word [0:7]; genvar i, j;
+generate for (i = 0; i < 4; i = i + 1) begin : rec for (j = 0; j < 2; j = j + 1) begin : wrd
+  assign word[2*i+j] = b[(3-i)*19 + (1-j)*8 +: 8];
+end end endgenerate
+assign q = word[{n, w}]; endmodule
+"""
+
+
+@needs_yosys
+@needs_ghdl
+@pytest.mark.parametrize(("order", "candidate", "want"), (
+    ("0 to 3", ARRAY_SELECTS % "2'd3 - n", PASS), ("0 to 3", ARRAY_TABLE, PASS),
+    ("0 to 3", ARRAY_SELECTS % "n", FAIL), ("3 downto 0", ARRAY_SELECTS % "n", PASS)),
+    ids=("selects", "table", "numbers-copied", "downto"))
+def test_array_of_records_has_its_leftmost_element_in_the_top_bits(tmp_path, order, candidate, want):
+    res = formal_equiv.prove(_manifest(tmp_path, ARRAY_VHDL % order, candidate))
+    assert res.status == want, res.items
+
+
 # --- the verdict ----------------------------------------------------------------
 @pytest.mark.parametrize(("layers", "says", "strict"), (
     ({"L2": PASS}, "PASS", 0), ({"L2": BOUNDED}, "BOUNDED", 1), ({"L2": SKIP}, "INCOMPLETE", 1),
@@ -1121,7 +1163,13 @@ def test_cocotb_that_fails_is_an_error(tmp_path, monkeypatch):
     ({"L3a": PASS}, "SIMULATED", 1), ({"L0": PASS, "L3b": PASS}, "SIMULATED", 1), ({"L2": N_A, "L3a": PASS}, "SIMULATED", 1),
     ({"L2": [], "L3a": PASS}, "SIMULATED", 1), ({"L2": []}, "INCOMPLETE", 1), ({"L3a": PASS, "L3b": SKIP}, "INCOMPLETE", 1),
     ({"L3a": PASS, "L3b": FAIL}, "FAIL", 1), ({"L3a": PASS, "MAN": FAIL}, "ERROR", 1),
-    ({"L2b": PASS, "L3a": PASS}, "SIMULATED", 1), ({"L2b": FAIL, "L3a": PASS}, "FAIL", 1)), ids=str)
+    ({"L2b": PASS, "L3a": PASS}, "SIMULATED", 1), ({"L2b": FAIL, "L3a": PASS}, "FAIL", 1),
+    ({"L4": INFO}, "INCOMPLETE", 1), ({"L0": PASS, "L4": INFO}, "INCOMPLETE", 1),
+    ({"L2": PASS, "L4": INFO}, "PASS", 0), ({"L2": PASS, "L4": [INFO, N_A]}, "PASS", 0),
+    ({"L2": FAIL, "L4": INFO}, "FAIL", 1), ({"L2": BOUNDED, "L4": INFO}, "BOUNDED", 1),
+    ({"L2": SKIP, "L4": INFO}, "INCOMPLETE", 1), ({"L2": N_A, "L4": INFO}, "INCOMPLETE", 1),
+    ({"L2": PASS, "L4": [INFO, SKIP]}, "INCOMPLETE", 1),
+    ({"L3a": PASS, "L4": INFO}, "SIMULATED", 1), ({"L3a": FAIL, "L4": INFO}, "FAIL", 1)), ids=str)
 def test_only_a_full_proof_is_strictly_a_pass(tmp_path, monkeypatch, capsys, layers, says, strict):
     def layer(statuses):
         def run(_):
@@ -1186,12 +1234,25 @@ def test_design_that_nests_too_deeply_is_skipped():
     assert parity._run_layer(deep, "m.yml", "x").status == SKIP
 
 
-@pytest.mark.parametrize(("golden", "candidate", "want"), ((100, 106, FAIL), (100, 94, FAIL), (100, 104, PASS), (100, 96, PASS)))
-def test_fewer_cells_count_as_more_do(tmp_path, monkeypatch, golden, candidate, want):
+@pytest.mark.parametrize(("golden", "candidate", "says"), (
+    (100, 106, "(+6.0%, beyond tolerance_pct 5.0)"), (100, 94, "(-6.0%, beyond tolerance_pct 5.0)"),
+    (100, 104, "(+4.0%)"), (100, 96, "(-4.0%)"), (0, 0, "(+0.0%)"), (0, 1, "(from 0, beyond tolerance_pct 5.0)")))
+def test_cell_counts_are_information(tmp_path, monkeypatch, capsys, golden, candidate, says):
     monkeypatch.setattr(synth_compare, "have", lambda _: True)
     monkeypatch.setattr(synth_compare, "_stats", lambda *a: {"cells": golden if a[-1][0] == "g" else candidate})
     res = synth_compare.compare(_manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 1, synth={"tolerance_pct": 5}))
-    assert res.status == want, res.items
+    assert res.status == INFO and res.exit_code == 0, res.items
+    assert [i[1:] for i in res.items] == [(INFO, f"cells golden={golden} candidate={candidate} {says}")]
+    assert says.strip("()") in capsys.readouterr().out      # also for a run of this layer alone
+
+
+def test_cells_that_cannot_be_counted_stop_the_run(tmp_path, monkeypatch, capsys):
+    def broken(*_):
+        raise RuntimeError("no stats")
+    monkeypatch.setattr(synth_compare, "have", lambda _: True)
+    monkeypatch.setattr(synth_compare, "_stats", broken)
+    code, out = _parity(monkeypatch, capsys, _manifest(tmp_path, ADD_VERILOG % 1, ADD_VERILOG % 1), "--only", "L4")
+    assert code == 1 and "RESULT: ERROR" in out, out
 
 
 def test_cells_are_counted_with_the_parameters_of_each_side(tmp_path, monkeypatch):
