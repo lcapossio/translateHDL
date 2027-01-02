@@ -661,10 +661,6 @@ def _icarus(files: list[str], options: list[str], old_keywords: bool, bench: Cal
         return _shown(out) or _nothing(what, out)
 
 
-# What Verilator defines and Icarus does not. A source may ask for it.
-_VERILATOR_DEFINES = ("VERILATOR", "VERILATOR_TIMING", "verilator", "verilator3", "SYSTEMVERILOG")
-
-
 def _verilator(files: list[str], defines: list[str], include_dirs: list[str],
                bench: Callable[[str], str], todo: Plan, root: Path) -> list[str]:
     """The samples of the source. Verilator has no x: it runs with other values in place of
@@ -672,7 +668,7 @@ def _verilator(files: list[str], defines: list[str], include_dirs: list[str],
     with tempfile.TemporaryDirectory(prefix="thdl_check_") as name:
         tmp = Path(name)
         for file, text in ((_TABLE, _table(todo)), ("bench.v", bench((tmp / _TABLE).as_posix())),
-                           ("before.v", "".join(f"`undef {d}\n" for d in _VERILATOR_DEFINES if f"-D{d}=1" not in defines))):
+                           ("before.v", "".join(f"`undef {d}\n" for d in languages.SIMULATORS["VERILATOR"] if f"-D{d}=1" not in defines))):
             (tmp / file).write_text(text, encoding="utf-8", newline="\n")
         build = tmp / "build"
         said = _run([tool("verilator"), "--binary", "--timing", "--sched-zero-delay", "-j", "1",
@@ -755,7 +751,7 @@ class Side:
     params: dict
     synthesis: bool = True
     yosys: bool = True
-    simulator: str = ""         # what this one defines is defined
+    simulator: str = ""         # what this one (of languages.SIMULATORS) defines is defined
 
 
 def check(root: Path, side: Side, tmp: Path, tag: str) -> tuple[str, str]:
@@ -810,7 +806,8 @@ def _compare(root: Path, side: Side, tmp: Path, tag: str) -> str:
         # The same names as in the proof. Only SystemVerilog gives a variable its
         # start value without an edge at time 0, which the proof does not have either.
         defines = [f"-D{name}=1" for name, on in (
-            ("YOSYS", side.yosys), ("SYNTHESIS", side.synthesis), (side.simulator, side.simulator)) if on]
+            ("YOSYS", side.yosys), ("SYNTHESIS", side.synthesis),
+            *((name, True) for name in languages.SIMULATORS.get(side.simulator, ()))) if on]
         files, old = languages.icarus_sources(side.sources), side.language == "verilog"
 
         def source() -> list[str]:

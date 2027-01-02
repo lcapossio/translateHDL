@@ -7,6 +7,7 @@ designs are called must not keep them from being compared."""
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 
@@ -18,7 +19,7 @@ import parity
 import pytest
 import source_check
 import yaml
-from _common import COULD_NOT_RUN, FAIL, PASS, SKIP, have
+from _common import COULD_NOT_RUN, FAIL, PASS, SKIP, have, tool
 from test_parity import needs_slang
 
 needs_yosys = pytest.mark.skipif(not (have("yosys") and have("iverilog") and have("vvp")),
@@ -449,6 +450,11 @@ OWN = {
     "architecture": ({"e.vhd": USE + "entity m is port(a: in unsigned(3 downto 0); y: out unsigned(3 downto 0)); end;\n",
                       "a1.vhd": USE + "architecture r of m is begin y <= a + 1; end;\n",
                       "a2.vhd": USE + "architecture r of m is begin y <= a + %d; end;\n"}, ["e.vhd", "a1.vhd"], ["e.vhd", "a2.vhd"]),
+    # Nothing but wires, which no line of the source is known for.
+    "architecture of wires": ({"e.vhd": USE + "entity m is port(a: in unsigned(3 downto 0); y: out unsigned(3 downto 0)); end;\n",
+                               "a1.vhd": "architecture r of m is begin y <= a; end;\n",
+                               "a2.vhd": "architecture r of m is begin y <= shift_left(a, %d - 1); end;\n"},
+                              ["e.vhd", "a1.vhd"], ["e.vhd", "a2.vhd"]),
 }
 
 
@@ -567,15 +573,16 @@ def test_map_against_the_names_is_refused(tmp_path):
 
 # --- what only a simulator reads, and where headers are named ------------------------
 @needs_yosys
-@pytest.mark.parametrize("name", ("__ICARUS__", "VERILATOR"))
+@pytest.mark.parametrize("name", [name for names in languages.SIMULATORS.values() for name in names])
 def test_code_for_a_simulator_is_compared(tmp_path, name):
+    simulator = "VERILATOR" if name != "__ICARUS__" else name
     text = ("module m(input clk, d, output reg q);\nalways @(posedge clk)\n`ifdef %s\nq <= %s;\n`else\nq <= %s;\n"
             "`endif\nendmodule\n")
     files = {"g.v": text % (name, "d", "d"), "same.v": text % (name, "!(!d)", "d"), "other.v": text % (name, "!d", "d"),
              "own.v": text % (name, "$no_such(d)", "d")}
     _is(tmp_path, files, "g.v", "same.v", PASS)
-    _is(tmp_path, files, "g.v", "other.v", FAIL, f"with {name} defined")
-    _is(tmp_path, files, "g.v", "own.v", SKIP, f"what only {name} reads")
+    _is(tmp_path, files, "g.v", "other.v", FAIL, f"with {simulator} defined")
+    _is(tmp_path, files, "g.v", "own.v", SKIP, f"what only {simulator} reads")
 
 
 @needs_yosys
@@ -635,6 +642,10 @@ def test_ports_that_yosys_cannot_read_are_not_compared(tmp_path, monkeypatch, ca
     assert code == 77 and "could not read them" in out and "FAIL" not in out, out
 
 
+def _ghdl_6() -> bool:
+    return subprocess.run([tool("ghdl"), "--version"], capture_output=True, text=True, check=False).stdout.startswith("GHDL 6.0.0")
+
+
 @needs_yosys
 @needs_ghdl
 def test_extended_identifiers_are_ports(tmp_path, monkeypatch, capsys):
@@ -645,7 +656,7 @@ def test_extended_identifiers_are_ports(tmp_path, monkeypatch, capsys):
         manifest = _write(tmp_path, files, "g.v", "c.vhd", **given)
         assert iface_check.check(manifest).status == PASS
         code, out = _run(monkeypatch, capsys, manifest, "--strict")
-        if "yosys could not build the candidate" in out:
+        if "yosys could not build the candidate" in out and "syntax error" in out and _ghdl_6():
             pytest.skip("this GHDL writes such a name without the space that ends it in Verilog")
         assert code == 0, out
     files["c.vhd"] = files["c.vhd"].replace("and", "or")

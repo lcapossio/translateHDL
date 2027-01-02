@@ -246,9 +246,11 @@ divergence into a silent one. Identify and match across sides:
 - **`SYNTHESIS` and `YOSYS`**: Yosys defines both, simulators neither, and other synthesis
   tools only the first. If the sources ask for one of them, L2 proves the design with and
   without it, and reports the worst verdict and which version it was. If they ask for
-  `__ICARUS__` or `VERILATOR`, which those simulators define, L2 also proves the design with that
-  one. Code that only the simulator can read SKIPs ("what only VERILATOR reads"). The other layers
-  read the design with `SYNTHESIS` and `YOSYS` defined.
+  `__ICARUS__`, or for a name that Verilator defines (`VERILATOR`, `VERILATOR_TIMING`,
+  `verilator`, `verilator3`, `SYSTEMVERILOG`; all are set together), L2 also proves the design as
+  that simulator reads it. Code that only the simulator can read SKIPs ("what only VERILATOR
+  reads"). Names of other simulators (`MODEL_TECH`, `VCS`) are never set. The other layers read
+  the design with `SYNTHESIS` and `YOSYS` defined.
 - **Libraries**: all VHDL of a side is analysed into `work`. A design that names another library of
   its own (`library mylib; use mylib.pkg.all;`) cannot be read. On a copy, replace that name
   by `work`.

@@ -441,7 +441,7 @@ def check(manifest_path: str) -> LayerResult:
                         cmds = lang.yosys_read_formal(root, top, sources, props=props,
                                                       params=params, std=std, workdir=tmp,
                                                       include_dirs=incdirs)
-                    except (ToolMissing, RuntimeError) as exc:
+                    except (ToolMissing, RuntimeError, ValueError) as exc:
                         # This side only: the other one's evidence still counts.
                         res.add(tag, *((SKIP, str(exc)) if isinstance(exc, ToolMissing)
                                        else (FAIL, f"{COULD_NOT_RUN}{exc}")))

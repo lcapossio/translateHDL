@@ -95,7 +95,7 @@ def _without_yosys(source: str, root: Path, out: Path, simulator: str = "") -> s
     """A file that reads this source (see _yosys_source) without YOSYS, which read_verilog
     defines again for each file, whatever its options are. `simulator`: defined instead."""
     name = source.strip('"')
-    own = f"`define {simulator} 1\n" if simulator else ""
+    own = "".join(f"`define {name} 1\n" for name in SIMULATORS.get(simulator, ()))
     out.write_text(f'`undef YOSYS\n{own}`include "{name}"\n', encoding="utf-8", newline="\n")
     return _yosys_source(out, root)
 
@@ -493,15 +493,18 @@ def _case_as_simulated(root: Path, cmds: list[str], top: str, workdir: Path | No
 
 _COMMENT = re.compile(r'"(?:[^"\\\n]|\\.)*"|//[^\n]*|/\*.*?\*/', re.DOTALL)
 _INCLUDE = re.compile(r'`include\s+(?:"([^"]+)"|<([^>]+)>|(\S+))')
-# What each simulator that runs here defines.
-SIMULATORS = ("__ICARUS__", "VERILATOR")
+# What each simulator that runs here defines. A source may ask for any of them.
+SIMULATORS = {"__ICARUS__": ("__ICARUS__",),
+              "VERILATOR": ("VERILATOR", "VERILATOR_TIMING", "verilator", "verilator3", "SYSTEMVERILOG")}
 _CASEX = re.compile(r"\bcasex\b")
 
 
 def asks_for(name: str, root: Path, sources: list[str], include_dirs: list[str] | None) -> bool:
     """Whether these Verilog sources may differ where `name` is defined. Yosys defines YOSYS,
-    which no other tool does, and SYNTHESIS, which simulators do not."""
-    return _mentions(re.compile(rf"`(?:ifdef|ifndef|elsif|undef|define)\s+{name}\b|`{name}\b"),
+    which no other tool does, and SYNTHESIS, which simulators do not. A simulator stands for
+    all that it defines."""
+    names = "|".join(SIMULATORS.get(name, (name,)))
+    return _mentions(re.compile(rf"`(?:ifdef|ifndef|elsif|undef|define)\s+(?:{names})\b|`(?:{names})\b"),
                      root, sources, include_dirs)
 
 
@@ -787,7 +790,7 @@ class Verilog(Language):
         if not yosys:
             files = [_without_yosys(f, root, Path(workdir or root) / f"_not_yosys_{top}_{i}.v")
                      for i, f in enumerate(files)]
-        cmds = [f"read_verilog{'' if synthesis else ' -nosynthesis'}{f' -D{simulator}=1' if simulator else ''}"
+        cmds = [f"read_verilog{'' if synthesis else ' -nosynthesis'}{''.join(f' -D{d}=1' for d in SIMULATORS.get(simulator, ()))}"
                 f"{_yosys_incdirs(root, include_dirs)} " + " ".join(files)]
         _check_strings(root, cmds, top, params)
         cmds += [*verilog_param_cmds(top, params), f"hierarchy -check -top {top}"]
@@ -803,8 +806,9 @@ class Verilog(Language):
         # to use for both the RTL and the property harness.
         require("yosys")
         files = " ".join(_yosys_source(s, root) for s in [*sources, *(props or [])])
-        cmds = [f"read_verilog -sv -formal{_yosys_incdirs(root, include_dirs)} {files}",
-                *verilog_param_cmds(top, params), f"hierarchy -check -top {top}"]
+        cmds = [f"read_verilog -sv -formal{_yosys_incdirs(root, include_dirs)} {files}"]
+        _check_strings(root, cmds, top, params)
+        cmds += [*verilog_param_cmds(top, params), f"hierarchy -check -top {top}"]
         return _case_as_simulated(root, cmds, top, workdir)
 
 
@@ -1086,7 +1090,7 @@ class SystemVerilog(Verilog):
         # Assertions are L2b's business; read_verilog drops them here too.
         return self._read(root, top, sources, params, std, include_dirs, workdir,
                           " --ignore-assertions" + ("" if synthesis else " --no-synthesis-define")
-                          + ("" if yosys else " -U YOSYS") + (f" -D {simulator}=1" if simulator else ""))
+                          + ("" if yosys else " -U YOSYS") + "".join(f" -D {d}=1" for d in SIMULATORS.get(simulator, ())))
 
     def yosys_read_formal(self, root, top, sources, *, props=None, params=None,
                           std="2017", workdir=None, include_dirs=None) -> list[str]:

@@ -1153,8 +1153,8 @@ def _same_source(root: Path, man: dict, wrapper: str | None, tmp: Path, gate_top
         cmds = _read_cmds(root, shared, gate_top, cparams if wrapper else gparams, work, None, "gate", view)
         if isinstance(_list_names(root, cmds, gate_top, clock_model, work, "gate"), str):
             return False
-    except (RuntimeError, ValueError, TypeError, subprocess.CalledProcessError):
-        return False                    # the candidate needs what only it has
+    except (ToolMissing, RuntimeError, ValueError, TypeError, subprocess.CalledProcessError):
+        return False                    # the candidate needs what only it has, as an architecture
     return _logic(netlist_check.rtlil_path(work, "gate")) == _logic(netlist_check.rtlil_path(tmp, "gate"))
 
 

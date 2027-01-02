@@ -8,6 +8,7 @@ from __future__ import annotations
 import formal_equiv
 import iface_check
 import languages
+import properties
 import pytest
 import source_check
 from _common import FAIL, PASS, have
@@ -90,6 +91,17 @@ def test_number_given_as_text_is_refused(tmp_path, value, kind):
         files = {f"g.{kind}": text % (typ, ""), f"c.{kind}": text % (typ, " + 0")}
         res = formal_equiv.prove(_write(tmp_path, files, f"g.{kind}", f"c.{kind}", module={"param_sets": [{"W": value}]}))
         assert res.is_error() and "W=" in str(res.items), (typ, res.items)
+
+
+@needs_yosys
+def test_number_given_as_text_is_refused_for_properties_too(tmp_path):
+    text = "module m #(parameter W = 8)(input [7:0] a); always @* assert (a < 1 << W); endmodule\n"
+    for value, want in ((8, PASS), ("08", FAIL)):
+        man = _write(tmp_path, {"g.v": text}, "g.v", "g.v", properties={
+            "enabled": True, "single_clock": True, "mode": "bmc", "depth": 3,
+            "modules": [{"name": "m", "expect_asserts": 1, "param_sets": [{"W": value}]}]})
+        res = properties.check(man)
+        assert ("W='08'" in str(res.items)) == (want == FAIL) and res.is_error() == (want == FAIL), res.items
 
 
 @needs_yosys

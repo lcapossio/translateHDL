@@ -245,9 +245,6 @@ def test_bounded_proof_about_an_unchecked_netlist_stays_bounded(monkeypatch, tmp
 UNREAD = """`timescale 1ns/1ps
 `include "near.svh"
 `include "far.svh"
-`ifdef verilator3
-`error "not the source of the proof"
-`endif
 `ifdef YOSYS
 `define HIT 1
 `else
@@ -331,6 +328,18 @@ def test_verilator_alone_accuses_no_netlist(tmp_path, golden, candidate, want):
                  ("c.v", f"module m(input clk, input [3:0] a, b, output [3:0] y);\n{wires}{candidate} endmodule\n"))
     assert res.status == want and UNLIKE not in str(res.items), res.items
     assert "may be its own" in res.items[0][2] and [u.side for u in res.unchecked] == ["golden"] * (want == PASS)
+
+
+@needs_slang
+@needs_all
+@needs_verilator
+@pytest.mark.parametrize("name", ("VERILATOR", "VERILATOR_TIMING", "verilator3", "SYSTEMVERILOG"))
+def test_verilator_defines_its_names_only_where_the_proof_does(tmp_path, name):
+    """Only Verilator can run this golden, and it must read what the netlist was made of."""
+    choice = f"\n`ifdef {name}\nassign y = {{4{{o}}}} ^ b;\n`else\nassign y = {{4{{o}}}} & b;\n`endif\n"
+    res = _prove(tmp_path, ("g.sv", ONLY_VERILATOR % choice),
+                 ("c.v", f"module m(input clk, input [3:0] a, b, output [3:0] y);\nwire o = a >= 3 && a <= 5;{choice}endmodule\n"))
+    assert res.status == PASS and not res.unchecked, res.items
 
 
 @needs_slang
