@@ -40,7 +40,8 @@ Triggers: *"translate/port/convert this VHDL to Verilog"* (or the reverse),
 5. **Run**: `python scripts/parity.py path/to/parity.yml --strict`
 6. **Report** per [rules/proof_discipline.md](rules/proof_discipline.md): state
    the assumptions, deliver the evidence packet, and never present simulation
-   alone or BOUNDED as a full proof.
+   alone or BOUNDED as a full proof. Proofs of single modules do not cover the connections
+   between them: prove the real top too, or say that it is not proven.
 7. **Check area separately.** A proof says nothing about area: a proven translation can need
    several times the LUTs of the original. L4's cell counts do not show it. Synthesise both sides
    with the target's tool, block by block from the smallest up, and report the numbers with the

@@ -121,6 +121,13 @@ tool: measure yours. L2 proves the three Verilog reads; the SystemVerilog one wa
 An index outside the array is an error in VHDL. In the flat vector it can read a part of another
 element without a sign of it. Keep the guards of the VHDL.
 
+**Arrays sized for the maximum** (reported in issue #3; no small example shows it yet). The VHDL
+loops over `0 to nslaves-1`; a translation that declares and indexes all 16 slots gave an APB
+bridge with 2 slaves 415 LUTs against 159 (Vivado 2024.2), and 173 with the loop over `nslaves`
+and the unused slots tied to 0. So keep the bounds of the VHDL loops. Tie off a slot only where the
+VHDL cannot read it: with overlapping address ranges it may. Prove every configuration again
+after that, and measure it.
+
 ## 3. Types and arithmetic
 
 | VHDL | Verilog-2001 |
