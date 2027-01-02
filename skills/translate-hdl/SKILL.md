@@ -66,9 +66,10 @@ needs a newer one (0.72 tested): 0.63 misreads some of it, so it SKIPs.
 
 **Netlist check.** L2 also simulates each side next to the netlist that the proof reads, with
 random inputs, and SKIPs if they differ. That is a sample, not a proof. Where Icarus cannot
-read a SystemVerilog side, Verilator simulates it. If no simulator confirms a side,
-L2 still says PASS, "was not simulated next to its source" with the reason, and the RESULT is
-INCOMPLETE: the netlists are proven equal, but one may not be what its source says. Quote that.
+read a SystemVerilog side, Verilator simulates it. If no simulator confirms a side, or an
+output is x all the time, L2 still says PASS, "was not simulated next to its source" with the
+reason, and the RESULT is INCOMPLETE: the netlists are proven equal, but one may not be what its
+source says. Quote that.
 
 ## Verdicts
 

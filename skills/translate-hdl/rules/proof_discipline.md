@@ -136,7 +136,7 @@ divergence into a silent one. Identify and match across sides:
     INCOMPLETE and `--strict` fails. A FAIL says it too, as a wrong netlist may
     differ from a right one. Quote it. Usual reasons are a missing
     simulator, Verilog that Icarus does not compile, SystemVerilog that Verilator does not
-    either, outputs that are never known, an array port (`input logic [1:0] s [2]`), and a VHDL
+    either, an array port (`input logic [1:0] s [2]`), and a VHDL
     port of a type of its own (use a wrapper with plain ports for these two). Icarus wants a
     size on a number in `{a, 1}`, and a wire or register declared above its first use.
   - Verilator simulates the SystemVerilog that Icarus cannot compile. Not Verilog: it runs a
@@ -145,7 +145,9 @@ divergence into a silent one. Identify and match across sides:
     counts as not checked ("may be its own"), as it
     writes to another bit or word when an index is out of range, and takes a wrong branch of a
     `unique if`, or none, when two apply. So it cannot vouch for code that does either. If the source does neither, look at the step it names: the netlist may be wrong.
-  - Outputs that are x are not compared.
+  - Outputs that are x are not compared. One that is x all the time, or a bit of one, counts as
+    not checked too, and is named ("always x in simulation"). Often a register has neither a
+    reset nor a start value. Give it one on both sides, in a copy of the golden.
   - How a simulation starts is mostly left out, as the proof does not model it. A difference
     that stays can still SKIP a correct design: one reset pin used as `posedge` and as
     `negedge` is active for one of the two from the start.
@@ -154,7 +156,8 @@ divergence into a silent one. Identify and match across sides:
   - L2b has no such check.
   Known cases: a negative VHDL constant next to a signed vector of more than 32 bits, signed
   `rem` and `mod`, a rotation by more than the length, and a Verilog literal without a size
-  whose bit 31 is set (`32'h80000000` is fine) in an expression of more than 32 bits.
+  whose bit 31 is set (`32'h80000000` is fine) in an expression of more than 32 bits, and a
+  comparison with an integer that the vector beside it cannot hold (`a < -200` for 8 bits).
   A SystemVerilog `unique`/`priority` is compared as it simulates, never as a
   don't-care. A construct slang is not known to represent SKIPs.
 - A Verilog latch read in the block that holds it
@@ -242,8 +245,15 @@ divergence into a silent one. Identify and match across sides:
   simulation differs, so run L3 too. In SystemVerilog the first four SKIP.
 - **`SYNTHESIS` and `YOSYS`**: Yosys defines both, simulators neither, and other synthesis
   tools only the first. If the sources ask for one of them, L2 proves the design with and
-  without it, and reports the worst verdict and which version it was. The other layers
-  read the design with both defined.
+  without it, and reports the worst verdict and which version it was. If they ask for
+  `__ICARUS__` or `VERILATOR`, which those simulators define, L2 also proves the design with that
+  one. Code that only the simulator can read SKIPs ("what only VERILATOR reads"). The other layers
+  read the design with `SYNTHESIS` and `YOSYS` defined.
+- **Libraries**: all VHDL of a side is analysed into `work`. A design that names another library of
+  its own (`library mylib; use mylib.pkg.all;`) cannot be read. On a copy, replace that name
+  by `work`.
+- **`$error` and `$fatal`** as a statement in a Verilog module: Yosys has neither, so L1 and L2
+  stop. `` `ifndef SYNTHESIS `` does not help, as L2 reads that version too. Use `$display` on a copy.
 - **X / undefined**: faithful synthesizable RTL must not depend on `x` / `'U'`. Where
   the golden is x (a division by zero, an index out of range), the candidate may be
   anything. If the candidate has an x of its own, PASS also needs a proof that it is x
@@ -279,6 +289,17 @@ unreachable or don't-care space. **Record it, don't hide it.**
   counter-gated FSMs and differing state encodings may not close under
   `equiv_induct`. Without a counterexample that is a SKIP, neither proven nor refuted; set
   `formal.bounded_depth` for a BOUNDED result.
+- **A search for a counterexample** stops after `formal.search_timeout_s` (600 s, and at most
+  60 s without `formal.bounded_depth`). Shorter ones then look for a difference; if they find none,
+  that is a SKIP which names the time. Memories with byte enables are slow. Raise the time, or
+  lower `formal.bounded_depth`.
+- **A comparison of an input written in two ways** (`i > 3` here, `i <= 3` with the arms swapped
+  there) may SKIP: an x in the input gives x in one and not in the other. Write it as the golden
+  does.
+- **Extended identifiers** (`\in\`): GHDL 6.0.0 writes them as Verilog that no tool can read, and
+  L2 SKIPs. Use a newer build, such as that of the OSS CAD Suite.
+- A port of another width, or a parameter in the manifest that the design does not have,
+  SKIPs L2, and the RESULT is INCOMPLETE if no other layer FAILs.
 - **L4** compares the number of cells, not of wires or memories, and a cell counts as one
   however wide it is. A FAIL there says nothing about behaviour.
 - **Record-flattened interfaces** need a wrapper — see

@@ -64,6 +64,9 @@ candidate's flat port names. Concretely, for a VHDL golden with record ports:
    Verilog one-for-one; assemble the records from them (inputs) and split them
    out (outputs); instantiate the real entity. Pass generics via per-side
    `configs` (VHDL `reset_time` vs Verilog `RESET_TIME`).
+4. **Connect every output to a port.** L2 compares the ports of the wrapper, so it refuses
+   one that leaves an output of the design open, in whole or in part, and one that connects a
+   port otherwise than `interface.port_map` says.
 
 After `hierarchy -top <golden_top>; flatten`, the golden top exposes the flat
 names, so `equiv_make` pairs ports by name and the inner record machinery becomes
@@ -91,5 +94,16 @@ until it is verified.
 The flattening is the one place a translation can silently drop or swap a signal
 and still compile on both sides. An explicit contract — checked by Layer 0 and
 enforced by Layer 2's name-based port matching — turns that silent failure mode
-into a hard error. Layer 2 alone would not: it sees the ports of the wrapper, and a
-wrapper may leave a port of the golden open (`err => open`).
+into a hard error. Limits:
+
+- L2 recognises a wrapper by `formal.modules[].wrapper`, or by `golden_top` and `candidate_top`.
+  One that is given as `golden.top` is a design like any other, which may leave an output of
+  what it instantiates open on purpose. Name the real module in `golden.top`.
+- A wrapper on the golden side only adds names that the candidate has not, so a proof through one
+  more often ends as BOUNDED.
+- Layer 0 compares `golden.top` and `candidate.top`; `interface.top` is only a comment.
+- Layer 0 says where the parameters of the two sides differ. Other names in one language are a
+  SKIP; other defaults, and other names in two languages, are a `NOTE:`. Quote it: only the
+  values in the manifest are proven.
+- Yosys reads the ports of a Verilog module that depend on a directive. It cannot read one with
+  a name of its own (`.q(r)`): Layer 0 SKIPs.

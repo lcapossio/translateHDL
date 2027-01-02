@@ -37,7 +37,7 @@ candidate:                   # the translation under test
 
 # ---- Layer 0: interface check ------------------------------------------------
 interface:
-  top: mymod
+  top: mymod                 # only a comment: L0 compares golden.top and candidate.top
   # Only needed when port names differ across the two sides (e.g. VHDL records
   # flattened in Verilog). golden_name: candidate_name. A port that is not
   # listed keeps its name; one that the other side does not have FAILs.
@@ -59,6 +59,8 @@ formal:
   bounded_depth: 0           # >0: if induction can't close, run an N-step miter
                              #     check -> BOUNDED (proof limitation) vs FAIL (real bug).
                              # 0: a short search only -> SKIP, or FAIL if it finds a bug
+  # search_timeout_s: 600    # when that search stops, which is a SKIP (at most 60 if
+                             #   bounded_depth is 0)
   modules:
     - name: mymod
       # Prove every configuration that is actually used (same params both sides;
@@ -66,14 +68,16 @@ formal:
       param_sets:
         - {}                 # default params
         # - {WIDTH: 16, MODE: 1}
-        # - {PHY: "RGMII"}   # string parameter/generic (no quotes/spaces inside)
+        # - {PHY: "RGMII"}   # string parameter/generic (no quotes/spaces inside). Numbers
+                             #   without quotes: 8, not 08 or 8'hFF, which are strings
 
     # Record-flattened interface? Use a wrapper in the GOLDEN side's language
     # (see rules/interface_contract.md). Example:
     # - name: mymod
     #   golden_top: mymod_flat        # synth the wrapper, not the record-port entity
     #   candidate_top: mymod      # the module of the translation, if `name` is not
-    #   wrapper: mymod_flat.vhd       # VHDL wrapper for a VHDL golden (NOT .v)
+    #   wrapper: mymod_flat.vhd       # VHDL wrapper for a VHDL golden (NOT .v). It must
+    #                                 # connect every output of the design to a port
     #   configs:                      # per-side params, under golden and candidate only
     #     - golden: {reset_time: 640}
     #       candidate: {RESET_TIME: 640}
